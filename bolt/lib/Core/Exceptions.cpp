@@ -15,6 +15,7 @@
 #include "bolt/Core/Exceptions.h"
 #include "bolt/Core/BinaryFunction.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/DebugInfo/DWARF/DWARFDebugFrame.h"
@@ -112,16 +113,21 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
   uint64_t Offset = getLSDAAddress() - LSDASectionAddress;
   assert(Data.isValidOffset(Offset) && "wrong LSDA address");
 
+  auto reportError = [&](const Twine &Message) {
+    BC.errs() << "BOLT-ERROR: " << Message << " (LSDA at 0x"
+              << Twine::utohexstr(getLSDAAddress()) << " for function " << *this
+              << ")\n";
+    return createFatalBOLTError("");
+  };
+
   const uint8_t LPStartEncoding = Data.getU8(&Offset);
   uint64_t LPStart = Address;
   if (LPStartEncoding != dwarf::DW_EH_PE_omit) {
     std::optional<uint64_t> MaybeLPStart = Data.getEncodedPointer(
         &Offset, LPStartEncoding, Offset + LSDASectionAddress);
-    if (!MaybeLPStart) {
-      BC.errs() << "BOLT-ERROR: unsupported LPStartEncoding: "
-                << (unsigned)LPStartEncoding << '\n';
-      return createFatalBOLTError("");
-    }
+    if (!MaybeLPStart)
+      return reportError("unsupported LPStartEncoding: " +
+                         Twine(static_cast<unsigned>(LPStartEncoding)));
     LPStart = *MaybeLPStart;
   }
 
@@ -174,13 +180,23 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
   this->HasEHRanges = CallSitePtr < CallSiteTableEnd;
   const uint64_t RangeBase = getAddress();
   while (CallSitePtr < CallSiteTableEnd) {
-    uint64_t Start = *Data.getEncodedPointer(&CallSitePtr, CallSiteEncoding,
-                                             CallSitePtr + LSDASectionAddress);
-    uint64_t Length = *Data.getEncodedPointer(&CallSitePtr, CallSiteEncoding,
-                                              CallSitePtr + LSDASectionAddress);
-    uint64_t LandingPad = *Data.getEncodedPointer(
-        &CallSitePtr, CallSiteEncoding, CallSitePtr + LSDASectionAddress);
+    const uint64_t RecordStart = CallSitePtr;
+    auto readValue = [&]() {
+      return Data.getEncodedPointer(&CallSitePtr, CallSiteEncoding,
+                                    CallSitePtr + LSDASectionAddress);
+    };
+    const std::optional<uint64_t> MaybeStart = readValue();
+    const std::optional<uint64_t> MaybeLength = readValue();
+    const std::optional<uint64_t> MaybeLandingPad = readValue();
+    if (!MaybeStart || !MaybeLength || !MaybeLandingPad)
+      return reportError("unsupported CallSiteEncoding: " +
+                         Twine(static_cast<unsigned>(CallSiteEncoding)));
+    uint64_t Start = *MaybeStart;
+    uint64_t Length = *MaybeLength;
+    uint64_t LandingPad = *MaybeLandingPad;
     uint64_t ActionEntry = Data.getULEB128(&CallSitePtr);
+    if (CallSitePtr == RecordStart)
+      return reportError("the call site table cannot be read to its end");
     if (LandingPad)
       LandingPad += LPStart;
 
@@ -202,8 +218,8 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
       if (LandingPad < Address || LandingPad > Address + getSize()) {
         BinaryFunction *Fragment =
             BC.getBinaryFunctionContainingAddress(LandingPad);
-        assert(Fragment != nullptr &&
-               "BOLT-ERROR: cannot find landing pad fragment");
+        if (!Fragment)
+          return reportError("a landing pad is outside of all functions");
         BC.addInterproceduralReference(this, Fragment->getAddress());
         BC.processInterproceduralReferences();
         assert(BC.areRelatedFragments(this, Fragment) &&
@@ -254,8 +270,13 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
         assert(Index > 0 && "only positive indices are valid");
         uint64_t TTEntry = TypeTableStart - Index * TTypeEncodingSize;
         const uint64_t TTEntryAddress = TTEntry + LSDASectionAddress;
-        uint64_t TypeAddress =
-            *Data.getEncodedPointer(&TTEntry, TTypeEncoding, TTEntryAddress);
+        std::optional<uint64_t> MaybeTypeAddress =
+            Data.getEncodedPointer(&TTEntry, TTypeEncoding, TTEntryAddress);
+        if (!MaybeTypeAddress) {
+          OS << "<unsupported encoding>";
+          return;
+        }
+        uint64_t TypeAddress = *MaybeTypeAddress;
         if ((TTypeEncoding & DW_EH_PE_pcrel) && TypeAddress == TTEntryAddress)
           TypeAddress = 0;
         if (TypeAddress == 0) {
@@ -277,8 +298,11 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
       uint64_t ActionPtr = ActionTableStart + ActionEntry - 1;
       int64_t ActionType;
       int64_t ActionNext;
+      SmallDenseSet<uint64_t, 8> VisitedActions;
       const char *Sep = "";
       do {
+        if (!VisitedActions.insert(ActionPtr).second)
+          return reportError("a list of actions has no end");
         ActionType = Data.getSLEB128(&ActionPtr);
         const uint32_t Self = ActionPtr;
         ActionNext = Data.getSLEB128(&ActionPtr);
@@ -339,8 +363,12 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
     for (unsigned Index = 1; Index <= MaxTypeIndex; ++Index) {
       uint64_t TTEntry = TypeTableStart - Index * TTypeEncodingSize;
       const uint64_t TTEntryAddress = TTEntry + LSDASectionAddress;
-      uint64_t TypeAddress =
-          *Data.getEncodedPointer(&TTEntry, TTypeEncoding, TTEntryAddress);
+      std::optional<uint64_t> MaybeTypeAddress =
+          Data.getEncodedPointer(&TTEntry, TTypeEncoding, TTEntryAddress);
+      if (!MaybeTypeAddress)
+        return reportError("unsupported TTypeEncoding: " +
+                           Twine(static_cast<unsigned>(TTypeEncoding)));
+      uint64_t TypeAddress = *MaybeTypeAddress;
       if ((TTypeEncoding & DW_EH_PE_pcrel) && (TypeAddress == TTEntryAddress))
         TypeAddress = 0;
       if (TTypeEncoding & DW_EH_PE_indirect) {
