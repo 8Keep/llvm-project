@@ -41,7 +41,7 @@ cl::opt<std::string> InstrumentationBinpath(
 
 cl::opt<bool> InstrumentationFileAppendPID(
     "instrumentation-file-append-pid",
-    cl::desc("append PID to saved profile file name (default: false)"),
+    cl::desc("append .PID.fdata to saved profile file name (default: false)"),
     cl::init(false), cl::cat(BoltInstrCategory));
 
 cl::opt<bool> ConservativeInstrumentation(
@@ -822,7 +822,9 @@ void Instrumentation::setupRuntimeLibrary(BinaryContext &BC) {
                     sizeof(IndCallTargetDescription))
             << " bytes in file\n";
   BC.outs() << "BOLT-INSTRUMENTER: Profile will be saved to file "
-            << opts::InstrumentationFilename << "\n";
+            << opts::InstrumentationFilename
+            << (opts::InstrumentationFileAppendPID ? ".<pid>.fdata" : "")
+            << "\n";
 
   InstrumentationRuntimeLibrary *RtLibrary =
       static_cast<InstrumentationRuntimeLibrary *>(BC.getRuntimeLibrary());

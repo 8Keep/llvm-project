@@ -974,7 +974,7 @@
 
 - `--instrumentation-file-append-pid`
 
-  Append PID to saved profile file name (default: false)
+  Append .PID.fdata to saved profile file name (default: false)
 
 - `--instrumentation-no-counters-clear`
 
