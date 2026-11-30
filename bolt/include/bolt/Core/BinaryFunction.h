@@ -1948,6 +1948,13 @@ public:
     return *this;
   }
 
+  /// Exclude a pseudo function without scanning its code for references.
+  void ignorePseudoFunction() {
+    assert(isPseudo() && "expected a pseudo function");
+    IsIgnored = true;
+    HasExternalRefRelocations = true;
+  }
+
   /// Mark function that should not be emitted.
   void setIgnored();
 

@@ -3889,8 +3889,7 @@ void RewriteInstance::selectFunctionsToProcess() {
 
     // Pseudo functions are explicitly marked by us not to be processed.
     if (Function.isPseudo()) {
-      Function.IsIgnored = true;
-      Function.HasExternalRefRelocations = true;
+      Function.ignorePseudoFunction();
       continue;
     }
 
@@ -3925,7 +3924,7 @@ void RewriteInstance::selectFunctionsToProcess() {
     if (!Function.isFragment())
       continue;
     if (mustSkip(Function)) {
-      for (BinaryFunction *Parent : Function.ParentFragments) {
+      for (BinaryFunction *Parent : *Function.getParentFragments()) {
         if (opts::Verbosity >= 1) {
           BC->outs() << "BOLT-INFO: skipping processing " << *Parent
                      << " together with fragment function\n";
@@ -3937,10 +3936,9 @@ void RewriteInstance::selectFunctionsToProcess() {
       continue;
     }
 
-    bool IgnoredParent =
-        llvm::any_of(Function.ParentFragments, [&](BinaryFunction *Parent) {
-          return Parent->isIgnored();
-        });
+    bool IgnoredParent = llvm::any_of(
+        *Function.getParentFragments(),
+        [&](BinaryFunction *Parent) { return Parent->isIgnored(); });
     if (IgnoredParent) {
       if (opts::Verbosity >= 1) {
         BC->outs() << "BOLT-INFO: skipping processing " << Function
@@ -4481,7 +4479,7 @@ void RewriteInstance::emitAndLink() {
     if (Section)
       BC->deregisterSection(*Section);
     assert(Function->getOriginSectionName() && "expected origin section");
-    Function->CodeSectionName = Function->getOriginSectionName()->str();
+    Function->setCodeSectionName(*Function->getOriginSectionName());
     for (const FunctionFragment &FF :
          Function->getLayout().getSplitFragments()) {
       if (ErrorOr<BinarySection &> ColdSection =
