@@ -1,0 +1,4 @@
+## This is a valid object file, but the tool has no analysis for its format.
+# RUN: yaml2obj %S/../X86/MachO/Inputs/external_symbol.yaml -o %t.macho
+# RUN: not llvm-bolt-binary-analysis %t.macho 2>&1 | FileCheck %s
+# CHECK: llvm-bolt-binary-analysis: '{{.*}}.macho': The file was not recognized as a valid object file.

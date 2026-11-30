@@ -118,6 +118,8 @@ int main(int argc, char **argv) {
     RewriteInstance &RI = *RIOrErr.get();
     if (Error E = RI.run())
       report_error(opts::InputFilename, std::move(E));
+  } else {
+    report_error(opts::InputFilename, object_error::invalid_file_type);
   }
 
   return EXIT_SUCCESS;
