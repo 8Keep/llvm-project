@@ -1,7 +1,9 @@
 # Check that BOLT marks segment containing .bolt_reserved as executable
 
 # RUN: split-file %s %t
-# RUN: %clang %cflags %t/src.c -Wl,--script=%t/ld.script -Wl,-q -o %t.exe
+## At clang's default -O0, _start calls main so .text keeps a relocation
+## for BOLT's relocation mode.
+# RUN: %clang %cflags -nostdlib %t/src.c -Wl,--script=%t/ld.script -Wl,-q -o %t.exe
 
 # Confirm the segment is not executable
 # RUN: llvm-readelf -We %t.exe | FileCheck %s --check-prefix=CHECK-SEG-BEFORE
@@ -18,6 +20,7 @@
 # Confirm the segment is now marked as executable
 # RUN: llvm-readelf -We %t.bolt | FileCheck %s --check-prefix=CHECK-SEG-AFTER
 # CHECK-SEG-AFTER: .bolt.reserved PROGBITS [[#ADDR:]] [[#OFF:]]
+# CHECK-SEG-AFTER: ] .text PROGBITS {{0*}}[[#ADDR]] {{0*}}[[#OFF]]{{ }}
 # CHECK-SEG-AFTER: LOAD 0x{{0*}}[[#OFF]] 0x{{0*}}[[#ADDR]] {{.*}} R E 0x200000
 
 ## Check that mismatched syms don't trip perf2bolt
@@ -32,6 +35,7 @@
 
 #--- src.c
 int main() { return 0; }
+int _start() { return main(); }
 
 #--- ld.script
 SECTIONS {
