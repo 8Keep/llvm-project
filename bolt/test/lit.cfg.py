@@ -89,6 +89,7 @@ config.substitutions.append(("%cflags", ""))
 config.substitutions.append(("%cxxflags", ""))
 
 link_fdata_cmd = os.path.join(config.test_source_root, "link_fdata.py")
+llvm_nm = llvm_config.use_llvm_tool("llvm-nm", required=True, quiet=True)
 
 tool_dirs = [config.llvm_tools_dir, config.test_source_root]
 
@@ -128,7 +129,7 @@ tools = [
         "link_fdata",
         command=sys.executable,
         unresolved="fatal",
-        extra_args=[link_fdata_cmd],
+        extra_args=[link_fdata_cmd, "--nmtool", llvm_nm],
     ),
     ToolSubst("process-debug-line", unresolved="fatal"),
     ToolSubst("merge-fdata", unresolved="fatal"),

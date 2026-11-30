@@ -91,9 +91,12 @@ with open(args.input, "r") as f:
             exit("ERROR: unexpected input:\n%s" % line)
 
 # Read nm output: <symbol value> <symbol type> <symbol name>
-# Ignore .exe on Windows host.
-is_llvm_nm = os.path.basename(os.path.realpath(shutil.which(args.nmtool))).startswith(
-    "llvm-nm"
+# llvm-nm can be a symlink to the llvm multicall tool, and nm can be a symlink
+# to llvm-nm. Ignore .exe on Windows host.
+nm_path = shutil.which(args.nmtool)
+is_llvm_nm = any(
+    os.path.basename(path).startswith("llvm-nm")
+    for path in (nm_path, os.path.realpath(nm_path))
 )
 nm_output = subprocess.run(
     [
