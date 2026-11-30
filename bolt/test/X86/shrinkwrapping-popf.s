@@ -1,6 +1,6 @@
 ## This test checks that POPF will not crash our frame analysis pass
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: link_fdata %s %t.o %t.fdata

@@ -8,7 +8,7 @@
 # the symbols profile matches both via the restored name. foo (global) is also
 # listed; bar (global) is omitted and stays cold.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: rm -rf %t && split-file %s %t
 # RUN: %clang %cflags %t/main.s %t/other.s -o %t/main.exe -Wl,-q

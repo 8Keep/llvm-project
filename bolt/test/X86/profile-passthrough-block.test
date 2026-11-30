@@ -1,7 +1,7 @@
 ## Test YAMLProfileReader support for pass-through blocks in non-matching edges:
 ## match the profile edge A -> C to the CFG with blocks A -> B -> C.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 # RUN: split-file %s %t
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %t/main.s -o %t.o
 # RUN: %clang %cflags %t.o -o %t.exe -Wl,-q -nostdlib

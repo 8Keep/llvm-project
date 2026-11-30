@@ -9,7 +9,7 @@
 ##   cluster 3: E
 ##   cluster 4: F
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -Wl,-q -Wl,-e,A %s -o %t -nostdlib
 # RUN: link_fdata --no-lbr %s %t %t.fdata

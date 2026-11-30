@@ -22,7 +22,7 @@
 ##
 ## The fix keeps the block because its predecessor ends in an indirect branch.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: llvm-strip --strip-unneeded %t.o

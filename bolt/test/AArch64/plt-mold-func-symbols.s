@@ -1,7 +1,7 @@
 ## Test that BOLT correctly handles mold-style STT_FUNC symbols in PLT
 ## sections.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 ## Build a shared library from the common stubs.
 # RUN: %clang %cflags %p/../Inputs/stub.c -fPIC -shared -o %t.so

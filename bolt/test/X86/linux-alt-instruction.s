@@ -1,4 +1,4 @@
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 ## Check that BOLT correctly parses the Linux kernel .altinstructions section
 ## and annotates alternative instructions.

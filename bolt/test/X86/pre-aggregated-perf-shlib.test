@@ -1,7 +1,7 @@
 ## Test that perf2bolt correctly detects shared objects using identify_magic
 ## and activates build ID filtering for pre-aggregated profiles.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: %clang %cflags %t.o -o %t.so -shared -Wl,-q -Wl,--build-id=0xaabb1122 -nostdlib

@@ -2,7 +2,7 @@
 ## section (result of __builtin_unreachable()) is treated as a nop instead of
 ## an interprocedural reference to an address outside of any section.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: %clang %cflags %t.o -o %t.exe -Wl,-q

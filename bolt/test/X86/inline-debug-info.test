@@ -1,7 +1,7 @@
 ## Check that BOLT correctly prints and updates debug info for inlined
 ## functions.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -O1 -g %p/Inputs/inline-main.c %p/Inputs/inline-foo.c \
 # RUN:   -I%p/../Inputs -o %t.exe -Wl,-q

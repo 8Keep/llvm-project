@@ -1,7 +1,7 @@
 ## Check that references to local (unnamed) objects below are not
 ## treated as references relative to zero-sized A object.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown \
 # RUN:   %s -o %t.o

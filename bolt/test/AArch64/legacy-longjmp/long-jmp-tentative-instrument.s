@@ -2,7 +2,7 @@
 ## functions injected by instrumentation, which are emitted into their own code
 ## section after .text, or before it with --hot-functions-at-end.
 
-# REQUIRES: system-linux,asserts
+# REQUIRES: system-linux || system-darwin,asserts
 
 ## The runtime library configured for the test suite is built for the host, so
 ## link against a stub AArch64 one instead.

@@ -157,3 +157,4 @@ llvm_config.feature_config(
 )
 
 config.targets = frozenset(config.targets_to_build.split(";"))
+config.available_features.update(f"bolt-{target.lower()}" for target in config.targets)

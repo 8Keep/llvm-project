@@ -1,7 +1,7 @@
 ## This reproduces a bug with shrink wrapping when trying to split critical
 ## edges originating at the same basic block.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown \
 # RUN:   %s -o %t.o

@@ -3,7 +3,7 @@
 ## output layout, so cluster relaxation needs that annotation for a long thunk.
 ## The unresolved indirect branch makes the caller non-simple.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -Wl,-q -Wl,-e,non_simple %s -o %t -nostdlib
 # RUN: llvm-bolt %t -o %t.bolt --relax-exp --skip-funcs='^skipped$' \

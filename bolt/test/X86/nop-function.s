@@ -1,7 +1,7 @@
 ## Check that BOLT preserves nop instruction if it's the only instruction
 ## in a function.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %s -o %t.o
 # RUN: ld.lld %t.o -o %t.exe -q

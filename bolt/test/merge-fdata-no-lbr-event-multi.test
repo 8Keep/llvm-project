@@ -2,7 +2,7 @@
 ## the "no_lbr" header line, deduplicating across input files, when combined
 ## with boltedcollection.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: split-file %s %t
 # RUN: merge-fdata %t/a.fdata %t/b.fdata -o %t/merged.fdata

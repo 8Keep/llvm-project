@@ -3,7 +3,7 @@
 ## Cover both assembler-resolved references and a relocation-backed first
 ## reference, which takes the older ADR handling path.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -triple=aarch64 -filetype=obj %s -o %t.adr.o
 # RUN: llvm-mc -triple=aarch64 -filetype=obj --defsym=GLOBAL=1 %s -o %t.adr-rel.o

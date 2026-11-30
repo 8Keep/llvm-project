@@ -1,7 +1,7 @@
 ## Check that BOLT folds functions with jump tables and does not report
 ## undefined symbols.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -O1 -g %p/../Inputs/icf-jump-tables.c -o %t.exe -Wl,-q
 # RUN: llvm-bolt %t.exe --icf -o %t.bolt 2>&1 | FileCheck %s

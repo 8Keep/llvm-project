@@ -1,6 +1,6 @@
 ## Check that merge-fdata tool doesn't falsely print no_lbr when merging brstack profiles
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: split-file %s %t
 # RUN: merge-fdata %t/a.fdata %t/b.fdata -o %t/merged.fdata

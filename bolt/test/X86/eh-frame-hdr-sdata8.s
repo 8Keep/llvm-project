@@ -1,7 +1,7 @@
 ## Check that llvm-bolt uses 8-byte encodings in .eh_frame_hdr when an offset
 ## does not fit into 32 bits, and keeps 4-byte encodings otherwise.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: split-file %s %t
 ## Use 8-byte FDE pointers so that the original FDEs can be moved far away from

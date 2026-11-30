@@ -1,7 +1,7 @@
 ## Check that merge-fdata preserves and propagates event names from the
 ## "no_lbr" header line to the merged output.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: split-file %s %t
 # RUN: merge-fdata %t/a.fdata %t/b.fdata -o %t/merged.fdata

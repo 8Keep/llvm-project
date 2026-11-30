@@ -2,7 +2,7 @@
 # when splitting a region with signed RA state.
 # We split at the fallthrough label.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %s %cflags -march=armv8.3-a -Wl,-q -o %t
 # RUN: link_fdata --no-lbr %s %t %t.fdata

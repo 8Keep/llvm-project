@@ -1,6 +1,6 @@
 ## Verifies basic functioning of heatmap mode
 
-REQUIRES: system-linux
+REQUIRES: system-linux || system-darwin
 
 RUN: llvm-bolt-heatmap --help | FileCheck %s
 CHECK: USAGE: llvm-bolt-heatmap [options] <executable>

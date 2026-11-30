@@ -22,7 +22,7 @@
 ## Landing pads .Ltmp2 and .Ltmp5 in call site record are offset to foo start.
 
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: %clang++ %cxxflags %t.o -o %t.exe -Wl,-q
 # RUN: llvm-bolt -v=3 %t.exe -o %t.out 2>&1 | FileCheck %s

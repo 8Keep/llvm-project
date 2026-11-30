@@ -3,7 +3,7 @@
 ## re-analyzed afterwards. Check that BOLT skips the function instead of aborting
 ## with "jump table heuristic failure".
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: %clang %cflags %t.o -o %t.exe -no-pie -Wl,-q

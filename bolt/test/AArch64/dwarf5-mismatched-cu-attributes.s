@@ -4,7 +4,7 @@
 /// To test this, the .file directive was modified below to point to /foo/bar.c
 /// instead of the original /root/main.c.
 
-// REQUIRES: system-linux
+// REQUIRES: system-linux || system-darwin
 // RUN: %clang %cflags %s -o %t.exe -Wl,-q
 // RUN: llvm-bolt %t.exe -o %t.bolt --update-debug-sections 2>&1 | \
 // RUN:     FileCheck %s --check-prefix=BOLT -DINPUT=%t.exe

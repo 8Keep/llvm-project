@@ -6,7 +6,7 @@
 
 # CHECK-NOT: error: DIE address ranges are not contained in its parent's ranges
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang++ %cflags -gdwarf-4 %s -o %t.exe -Wl,-q
 # RUN: llvm-bolt %t.exe -o %t.bolt --update-debug-sections

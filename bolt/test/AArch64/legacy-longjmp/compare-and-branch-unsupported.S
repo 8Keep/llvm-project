@@ -1,7 +1,7 @@
 # This test checks that the stub-insertion pass does not support
 # splitting functions containing short range conditional branches.
 
-# REQUIRES: system-linux, asserts
+# REQUIRES: system-linux || system-darwin, asserts
 
 # RUN: %clang %cflags -march=armv9-a+cmpbr -Wl,-q %s -o %t -DNUM_NOPS=0 -DRESERVE_SPACE=0
 # RUN: link_fdata --no-lbr %s %t %t.fdata

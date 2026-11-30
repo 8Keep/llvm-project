@@ -1,7 +1,7 @@
 ## This reproduces a bug with not processing interprocedural references from
 ## ignored functions.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: %clang %cflags %t.o -o %t.exe -nostdlib -Wl,-q

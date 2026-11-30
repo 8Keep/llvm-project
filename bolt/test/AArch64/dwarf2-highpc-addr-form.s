@@ -11,7 +11,7 @@
 # go_dwarf.test covers the same form, but there the function keeps its input
 # address. Here it is relocated, so the address arithmetic is covered too.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc --filetype=obj --triple aarch64-unknown-linux %s -o %t.o
 # RUN: ld.lld --no-pie %t.o -o %t.exe -q

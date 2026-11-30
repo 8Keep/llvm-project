@@ -1,7 +1,7 @@
 ## Check that jump table detection does not fail on a false
 ## reference to a jump table.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown \
 # RUN:   %s -o %t.o

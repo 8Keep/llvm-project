@@ -1,6 +1,6 @@
 # This test checks long call negative offset boundary(0x8000000) for aarch64.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown \
 # RUN:   %s -o %t.o

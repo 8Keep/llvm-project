@@ -1,6 +1,6 @@
 # This test checks that BOLT can generate BTI landing pads for targets of stubs inserted in LongJmp.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %s %cflags -Wl,-q -o %t -mbranch-protection=bti -Wl,-z,force-bti
 # RUN: link_fdata --no-lbr %s %t %t.fdata

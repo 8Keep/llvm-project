@@ -1,6 +1,6 @@
 # Check that we correctly handle arm64 fp register spills in
 # bolt when we are processing jump tables.
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 # RUN: llvm-mc -filetype=obj -triple=aarch64 %s -o %t.o
 # RUN: ld.lld --emit-relocs %t.o -o %t.elf
 # RUN: llvm-bolt --jump-tables=move %t.elf -o %t.bolt

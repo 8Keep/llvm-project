@@ -4,7 +4,7 @@
 # If the functions are close, the original constant islands are used instead of
 # the generated ones (no binary difference in this case).
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %s %cflags -no-pie -o %t.exe -Wl,-q
 # RUN: llvm-bolt %t.exe -o %t.bolt --lite=0

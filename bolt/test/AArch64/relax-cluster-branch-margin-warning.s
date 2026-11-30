@@ -2,7 +2,7 @@
 ## 126 MiB cluster-size ceiling. A call outside the emitted layout adds a
 ## long thunk, so the pass warns and still completes.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -shared -Wl,-q %s -o %t
 # RUN: llvm-bolt %t -o %t.bolt --relax-exp \

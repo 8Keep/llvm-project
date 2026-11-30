@@ -1,7 +1,7 @@
 ## Verify that BOLT does not crash while encountering instruction sequence that
 ## does not perfectly match jump table pattern.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown %s -o %t.o
 # RUN: %clang %cflags --target=aarch64-unknown-linux %t.o -o %t.exe -Wl,-q

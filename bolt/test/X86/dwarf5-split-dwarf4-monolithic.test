@@ -1,4 +1,4 @@
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 ; RUN: rm -rf %t
 ; RUN: mkdir %t

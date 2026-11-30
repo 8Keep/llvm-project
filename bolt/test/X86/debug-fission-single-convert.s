@@ -1,6 +1,6 @@
 ## Checks debug fission support in BOLT
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -g \
 # RUN:   --filetype=obj \

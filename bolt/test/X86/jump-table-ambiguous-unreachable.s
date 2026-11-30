@@ -2,7 +2,7 @@
 ## can correspond to either builtin_unreachable() or could be a pointer to
 ## the next function.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: %clang %cflags %t.o -o %t.exe -no-pie -Wl,-q

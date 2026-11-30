@@ -23,7 +23,7 @@ int main() {
   processAddr(&extstruct.b);
 }
 
-// REQUIRES: system-linux
+// REQUIRES: system-linux || system-darwin
 // RUN: %clang %cflags -no-pie %s -o %t.exe -Wl,-q \
 // RUN:   -Wl,--unresolved-symbols=ignore-all \
 // RUN:   -fuse-ld=lld \

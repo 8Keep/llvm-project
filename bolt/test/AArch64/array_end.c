@@ -2,7 +2,7 @@
 // Linker script contains gap after destructor array, so
 // __init_array_end address would not be owned by any section.
 
-// REQUIRES: system-linux
+// REQUIRES: system-linux || system-darwin
 // RUN: %clang %cflags -no-pie %s -o %t.exe -Wl,-q \
 // RUN:   -Wl,-T %S/Inputs/array_end.lld_script
 // RUN: llvm-bolt %t.exe -o %t.bolt --print-disasm \

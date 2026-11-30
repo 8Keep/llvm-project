@@ -1,6 +1,6 @@
 ## Experimental relaxation rejects cluster sizes above 126 MiB.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -Wl,-q -Wl,-e,A %s -o %t -nostdlib
 # RUN: not llvm-bolt %t -o %t.bolt --relax-exp \

@@ -5,7 +5,7 @@
 # DW_FORM_addrx2, and gives "foo" an indexed DW_AT_high_pc so the read side has
 # to resolve an index there too.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc --filetype=obj --triple aarch64-unknown-linux %s -o %t.o
 # RUN: ld.lld --no-pie %t.o -o %t.exe -q

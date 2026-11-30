@@ -1,7 +1,7 @@
 # This test checks that inlining functions with fused pointer-auth-and-return
 # instructions is properly handled by BOLT.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown -mattr=+v8.3a %s -o %t.o
 # RUN: %clang %cflags -O0 %t.o -o %t.exe -Wl,-q

@@ -1,7 +1,7 @@
 # This test checks that tentative code layout for cold blocks always runs.
 # It commonly happens when using lite mode with split functions.
 
-# REQUIRES: system-linux, asserts
+# REQUIRES: system-linux || system-darwin, asserts
 
 # RUN: %clang %cflags -o %t %s
 # RUN: %clang %s %cflags -Wl,-q -o %t

@@ -7,7 +7,7 @@
 ## 5) fixed indirect branch
 ## 6) normal jt
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: rm -rf %t && split-file %s %t
 

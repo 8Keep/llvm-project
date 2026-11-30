@@ -22,7 +22,7 @@
 ## these dynamic relocs against the original .rodata, and not the new
 ## one it just created.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux \
 # RUN:   %s -o %t.o

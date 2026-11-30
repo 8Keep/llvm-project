@@ -1,7 +1,10 @@
 // Check that llvm-bolt pushes code to higher addresses under
 // --hot-functions-at-end when rewriting code in-place.
 
-// REQUIRES: system-linux
+// REQUIRES: system-linux || system-darwin
+// REQUIRES: !system-darwin || \
+// REQUIRES:   ((target={{(arm64|aarch64)-.*}} && bolt-aarch64) || \
+// REQUIRES:    (target={{x86_64-.*}} && bolt-x86))
 
 // RUN: %clang %cflags -O0 %s -o %t -no-pie -Wl,-q -falign-functions=64 \
 // RUN:   -nostartfiles -nostdlib -ffreestanding

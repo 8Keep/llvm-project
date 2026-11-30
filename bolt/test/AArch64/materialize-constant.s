@@ -1,6 +1,6 @@
 // this test checks a load literal instructions changed to movk
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags %s -Wa,--defsym,CIBIGFUNC=1 -Wl,-q -o %t.exe
 # RUN: llvm-bolt %t.exe -o %t.bolt --simplify-rodata-loads \

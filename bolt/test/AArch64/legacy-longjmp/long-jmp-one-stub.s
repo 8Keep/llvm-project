@@ -1,6 +1,6 @@
 ## This test verifies that no unnecessary stubs are inserted when each DotAddress increases during a lookup.
 
-# REQUIRES: system-linux, asserts
+# REQUIRES: system-linux || system-darwin, asserts
 
 # RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown %s -o %t.o
 # RUN: %clang %cflags -O0 %t.o -o %t.exe -Wl,-q

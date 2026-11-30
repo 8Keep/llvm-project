@@ -1,7 +1,7 @@
 ## This checks that we don't create an invalid CFG when there is an
 ## unreachable direct jump right after an indirect one.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown \
 # RUN:   %s -o %t.o

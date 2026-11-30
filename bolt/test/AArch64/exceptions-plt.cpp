@@ -1,6 +1,6 @@
 // Verify that PLT optimization in BOLT preserves exception-handling info.
 
-// REQUIRES: system-linux
+// REQUIRES: system-linux || system-darwin
 
 // RUN: %clang %cflags -fpic -shared -xc /dev/null -o %t.so
 // Link against a DSO to ensure PLT entries.

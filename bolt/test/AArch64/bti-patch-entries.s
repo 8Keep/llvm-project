@@ -1,6 +1,6 @@
 # This test checks that BOLT can add BTI to targets at patched entries.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown \
 # RUN:   %s -o %t.o

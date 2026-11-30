@@ -31,7 +31,7 @@
 ##     cluster 2 (~84MiB), .text:       A, B
 ##     cluster 3 (~84MiB), .text:       C, D
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -Wl,-q -Wl,-e,A %s -o %t -nostdlib
 # RUN: link_fdata --no-lbr %s %t %t.fdata

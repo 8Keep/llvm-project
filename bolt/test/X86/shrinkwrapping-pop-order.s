@@ -2,7 +2,7 @@
 ## incorrectly put a store after a load (instead of before) when having multiple
 ## insertions at the same point. Check that the order is correct in this test.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: link_fdata %s %t.o %t.fdata

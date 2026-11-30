@@ -2,7 +2,7 @@
 ## text section will be reused for new code: the patches would be lost.
 ## --force-patch makes PatchEntries patch every function whenever it runs.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -pie %s -o %t.exe -Wl,-q
 # RUN: llvm-bolt %t.exe -o %t.bolt --lite=0 --force-patch -v=1 \

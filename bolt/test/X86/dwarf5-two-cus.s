@@ -1,7 +1,7 @@
 ## Check that BOLT correctly handles two CUs with DWARF-5 debug info (does not crash), when
 ## a function from one CU is forced to be inlined into another.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -dwarf-version=5 -filetype=obj -triple x86_64-unknown-linux %s -o %t-main.o
 # RUN: llvm-mc -dwarf-version=5 -filetype=obj -triple x86_64-unknown-linux %p/Inputs/dwarf5_helper.s -o %thelper.o

@@ -1,7 +1,7 @@
 ## Check that unclaimed PC-relative relocation from data to code is detected
 ## and reported to the user.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -no-pie %s -o %t.exe -Wl,-q -nostartfiles
 # RUN: not llvm-bolt %t.exe -o %t.bolt --strict 2>&1 | FileCheck %s

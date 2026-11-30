@@ -4,7 +4,7 @@
 ## accesses, e.g. "mov sym-0x3fe00(,%rax,8)", and the unbiased address is never
 ## used on its own.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: ld.lld %t.o -o %t.exe -q --nostdlib -e _start --image-base=0x200000 \
