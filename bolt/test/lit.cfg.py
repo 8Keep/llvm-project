@@ -69,7 +69,7 @@ else:
 if config.bolt_enable_runtime:
     config.available_features.add("bolt-runtime")
 
-if config.gnu_ld:
+if config.gnu_ld and not config.gnu_ld.endswith("-NOTFOUND"):
     config.available_features.add("gnu_ld")
 
 if lit.util.which("fuser"):
