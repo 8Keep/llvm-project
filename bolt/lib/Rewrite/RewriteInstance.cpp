@@ -3765,32 +3765,63 @@ void RewriteInstance::selectFunctionsToPrint() {
   populateFunctionNames(opts::PrintOnlyFile, opts::PrintOnly);
 }
 
-void RewriteInstance::selectFunctionsToProcess() {
+namespace {
+class FunctionSelection {
+  std::unordered_set<std::string> ForceFunctionsNR;
+  uint64_t LiteThresholdExecCount = 0;
+  StringSet<> ReorderFunctionsUserSet;
+  StringSet<> ReorderFunctionsLTOCommonSet;
+  ProfileReaderBase *ProfileReader;
+
+  explicit FunctionSelection(ProfileReaderBase *ProfileReader)
+      : ProfileReader(ProfileReader) {}
+
+public:
+  /// Read selection options and prepare the name and profile lookups.
+  static FunctionSelection fromCommandLine(BinaryContext &BC,
+                                           ProfileReaderBase *ProfileReader);
+
+  /// Select primary functions; fragments are left to their rewriter.
+  uint64_t selectPrimaryFunctions(BinaryContext &BC) const;
+
+  /// Whether a fragment brings the selected count to the nonzero limit.
+  bool atFragmentLimit(uint64_t NumFunctionsToProcess) const;
+
+  bool mustSkip(const BinaryFunction &Function,
+                uint64_t NumFunctionsToProcess) const;
+  bool shouldProcess(const BinaryFunction &Function,
+                     uint64_t NumFunctionsToProcess) const;
+};
+} // namespace
+
+FunctionSelection
+FunctionSelection::fromCommandLine(BinaryContext &BC,
+                                   ProfileReaderBase *ProfileReader) {
+  FunctionSelection Selection(ProfileReader);
   // Extend the list of functions to process or skip from a file.
   populateFunctionNames(opts::FunctionNamesFile, opts::ForceFunctionNames);
   populateFunctionNames(opts::SkipFunctionNamesFile, opts::SkipFunctionNames);
   populateFunctionNames(opts::FunctionNamesFileNR, opts::ForceFunctionNamesNR);
 
   // Make a set of functions to process to speed up lookups.
-  std::unordered_set<std::string> ForceFunctionsNR(
-      opts::ForceFunctionNamesNR.begin(), opts::ForceFunctionNamesNR.end());
+  Selection.ForceFunctionsNR.insert(opts::ForceFunctionNamesNR.begin(),
+                                    opts::ForceFunctionNamesNR.end());
 
   if ((!opts::ForceFunctionNames.empty() ||
        !opts::ForceFunctionNamesNR.empty()) &&
       !opts::SkipFunctionNames.empty()) {
-    BC->errs()
+    BC.errs()
         << "BOLT-ERROR: cannot select functions to process and skip at the "
            "same time. Please use only one type of selection.\n";
     exit(1);
   }
 
-  uint64_t LiteThresholdExecCount = 0;
   if (opts::LiteThresholdPct) {
     if (opts::LiteThresholdPct > 100)
       opts::LiteThresholdPct = 100;
 
     std::vector<const BinaryFunction *> TopFunctions;
-    for (auto &BFI : BC->getBinaryFunctions()) {
+    for (auto &BFI : BC.getBinaryFunctions()) {
       const BinaryFunction &Function = BFI.second;
       if (ProfileReader->mayHaveProfileData(Function))
         TopFunctions.push_back(&Function);
@@ -3803,88 +3834,94 @@ void RewriteInstance::selectFunctionsToProcess() {
     size_t Index = TopFunctions.size() * opts::LiteThresholdPct / 100;
     if (Index)
       --Index;
-    LiteThresholdExecCount = TopFunctions[Index]->getKnownExecutionCount();
-    BC->outs() << "BOLT-INFO: limiting processing to functions with at least "
-               << LiteThresholdExecCount << " invocations\n";
+    Selection.LiteThresholdExecCount =
+        TopFunctions[Index]->getKnownExecutionCount();
+    BC.outs() << "BOLT-INFO: limiting processing to functions with at least "
+              << Selection.LiteThresholdExecCount << " invocations\n";
   }
-  LiteThresholdExecCount = std::max(
-      LiteThresholdExecCount, static_cast<uint64_t>(opts::LiteThresholdCount));
+  Selection.LiteThresholdExecCount =
+      std::max(Selection.LiteThresholdExecCount,
+               static_cast<uint64_t>(opts::LiteThresholdCount));
 
-  StringSet<> ReorderFunctionsUserSet;
-  StringSet<> ReorderFunctionsLTOCommonSet;
   if (opts::ReorderFunctions == ReorderFunctions::RT_USER) {
     std::vector<std::string> FunctionNames;
-    BC->logBOLTErrorsAndQuitOnFatal(
+    BC.logBOLTErrorsAndQuitOnFatal(
         ReorderFunctions::readFunctionOrderFile(FunctionNames));
     for (const std::string &Function : FunctionNames) {
-      ReorderFunctionsUserSet.insert(Function);
+      Selection.ReorderFunctionsUserSet.insert(Function);
       if (std::optional<StringRef> LTOCommonName = getLTOCommonName(Function))
-        ReorderFunctionsLTOCommonSet.insert(*LTOCommonName);
+        Selection.ReorderFunctionsLTOCommonSet.insert(*LTOCommonName);
     }
   }
+  return Selection;
+}
 
-  uint64_t NumFunctionsToProcess = 0;
-  auto mustSkip = [&](const BinaryFunction &Function) {
-    if (opts::MaxFunctions.getNumOccurrences() &&
-        NumFunctionsToProcess >= opts::MaxFunctions)
+bool FunctionSelection::mustSkip(const BinaryFunction &Function,
+                                 uint64_t NumFunctionsToProcess) const {
+  if (opts::MaxFunctions.getNumOccurrences() &&
+      NumFunctionsToProcess >= opts::MaxFunctions)
+    return true;
+  for (std::string &Name : opts::SkipFunctionNames)
+    if (Function.hasNameRegex(Name))
       return true;
-    for (std::string &Name : opts::SkipFunctionNames)
+
+  return false;
+}
+
+bool FunctionSelection::shouldProcess(const BinaryFunction &Function,
+                                      uint64_t NumFunctionsToProcess) const {
+  if (mustSkip(Function, NumFunctionsToProcess))
+    return false;
+
+  // Include veneer functions as we want to replace veneer calls with direct
+  // ones.
+  if (Function.isPossibleVeneer())
+    return true;
+
+  // If the list is not empty, only process functions from the list.
+  if (!opts::ForceFunctionNames.empty() || !ForceFunctionsNR.empty()) {
+    // Regex check (-funcs and -funcs-file options).
+    for (std::string &Name : opts::ForceFunctionNames)
       if (Function.hasNameRegex(Name))
         return true;
 
+    // Non-regex check (-funcs-no-regex and -funcs-file-no-regex).
+    for (const StringRef Name : Function.getNames())
+      if (ForceFunctionsNR.count(Name.str()))
+        return true;
+
     return false;
-  };
+  }
 
-  auto shouldProcess = [&](const BinaryFunction &Function) {
-    if (mustSkip(Function))
-      return false;
-
-    // Include veneer functions as we want to replace veneer calls with direct
-    // ones.
-    if (Function.isPossibleVeneer())
-      return true;
-
-    // If the list is not empty, only process functions from the list.
-    if (!opts::ForceFunctionNames.empty() || !ForceFunctionsNR.empty()) {
-      // Regex check (-funcs and -funcs-file options).
-      for (std::string &Name : opts::ForceFunctionNames)
-        if (Function.hasNameRegex(Name))
-          return true;
-
-      // Non-regex check (-funcs-no-regex and -funcs-file-no-regex).
+  if (opts::Lite) {
+    // Forcibly include functions specified in the -function-order file.
+    if (opts::ReorderFunctions == ReorderFunctions::RT_USER) {
       for (const StringRef Name : Function.getNames())
-        if (ForceFunctionsNR.count(Name.str()))
+        if (ReorderFunctionsUserSet.contains(Name))
           return true;
-
-      return false;
-    }
-
-    if (opts::Lite) {
-      // Forcibly include functions specified in the -function-order file.
-      if (opts::ReorderFunctions == ReorderFunctions::RT_USER) {
-        for (const StringRef Name : Function.getNames())
-          if (ReorderFunctionsUserSet.contains(Name))
+      for (const StringRef Name : Function.getNames())
+        if (std::optional<StringRef> LTOCommonName = getLTOCommonName(Name))
+          if (ReorderFunctionsLTOCommonSet.contains(*LTOCommonName))
             return true;
-        for (const StringRef Name : Function.getNames())
-          if (std::optional<StringRef> LTOCommonName = getLTOCommonName(Name))
-            if (ReorderFunctionsLTOCommonSet.contains(*LTOCommonName))
-              return true;
-      }
-
-      if (ProfileReader && !ProfileReader->mayHaveProfileData(Function))
-        return false;
-
-      if (Function.getKnownExecutionCount() < LiteThresholdExecCount)
-        return false;
     }
 
-    return true;
-  };
+    if (ProfileReader && !ProfileReader->mayHaveProfileData(Function))
+      return false;
 
-  if (BinaryFunction *Init = getInitFunctionIfStaticBinary(*BC))
-    Init->setIgnored();
+    if (Function.getKnownExecutionCount() < LiteThresholdExecCount)
+      return false;
+  }
 
-  for (auto &BFI : BC->getBinaryFunctions()) {
+  return true;
+}
+
+bool FunctionSelection::atFragmentLimit(uint64_t NumFunctionsToProcess) const {
+  return opts::MaxFunctions && NumFunctionsToProcess == opts::MaxFunctions;
+}
+
+uint64_t FunctionSelection::selectPrimaryFunctions(BinaryContext &BC) const {
+  uint64_t NumFunctionsToProcess = 0;
+  for (auto &BFI : BC.getBinaryFunctions()) {
     BinaryFunction &Function = BFI.second;
 
     // Pseudo functions are explicitly marked by us not to be processed.
@@ -3897,37 +3934,40 @@ void RewriteInstance::selectFunctionsToProcess() {
     if (Function.isFragment())
       continue;
 
-    if (!shouldProcess(Function)) {
+    if (!shouldProcess(Function, NumFunctionsToProcess)) {
       if (opts::Verbosity >= 1) {
-        BC->outs() << "BOLT-INFO: skipping processing " << Function
-                   << " per user request\n";
+        BC.outs() << "BOLT-INFO: skipping processing " << Function
+                  << " per user request\n";
       }
       Function.setIgnored();
     } else {
       ++NumFunctionsToProcess;
       if (opts::MaxFunctions.getNumOccurrences() &&
           NumFunctionsToProcess == opts::MaxFunctions)
-        BC->outs() << "BOLT-INFO: processing ending on " << Function << '\n';
+        BC.outs() << "BOLT-INFO: processing ending on " << Function << '\n';
     }
   }
 
-  if (!BC->HasSplitFunctions)
-    return;
+  return NumFunctionsToProcess;
+}
 
+static void selectFunctionFragments(BinaryContext &BC,
+                                    const FunctionSelection &Selection,
+                                    uint64_t NumFunctionsToProcess) {
   // Fragment overrides:
   // - If the fragment must be skipped, then the parent must be skipped as well.
   // Otherwise, fragment should follow the parent function:
   // - if the parent is skipped, skip fragment,
   // - if the parent is processed, process the fragment(s) as well.
-  for (auto &BFI : BC->getBinaryFunctions()) {
+  for (auto &BFI : BC.getBinaryFunctions()) {
     BinaryFunction &Function = BFI.second;
     if (!Function.isFragment())
       continue;
-    if (mustSkip(Function)) {
+    if (Selection.mustSkip(Function, NumFunctionsToProcess)) {
       for (BinaryFunction *Parent : *Function.getParentFragments()) {
         if (opts::Verbosity >= 1) {
-          BC->outs() << "BOLT-INFO: skipping processing " << *Parent
-                     << " together with fragment function\n";
+          BC.outs() << "BOLT-INFO: skipping processing " << *Parent
+                    << " together with fragment function\n";
         }
         Parent->setIgnored();
         --NumFunctionsToProcess;
@@ -3941,20 +3981,31 @@ void RewriteInstance::selectFunctionsToProcess() {
         [&](BinaryFunction *Parent) { return Parent->isIgnored(); });
     if (IgnoredParent) {
       if (opts::Verbosity >= 1) {
-        BC->outs() << "BOLT-INFO: skipping processing " << Function
-                   << " together with parent function\n";
+        BC.outs() << "BOLT-INFO: skipping processing " << Function
+                  << " together with parent function\n";
       }
       Function.setIgnored();
     } else {
       ++NumFunctionsToProcess;
       if (opts::Verbosity >= 1) {
-        BC->outs() << "BOLT-INFO: processing " << Function
-                   << " as a sibling of non-ignored function\n";
+        BC.outs() << "BOLT-INFO: processing " << Function
+                  << " as a sibling of non-ignored function\n";
       }
-      if (opts::MaxFunctions && NumFunctionsToProcess == opts::MaxFunctions)
-        BC->outs() << "BOLT-INFO: processing ending on " << Function << '\n';
+      if (Selection.atFragmentLimit(NumFunctionsToProcess))
+        BC.outs() << "BOLT-INFO: processing ending on " << Function << '\n';
     }
   }
+}
+
+void RewriteInstance::selectFunctionsToProcess() {
+  const FunctionSelection Selection =
+      FunctionSelection::fromCommandLine(*BC, ProfileReader.get());
+  if (BinaryFunction *Init = getInitFunctionIfStaticBinary(*BC))
+    Init->setIgnored();
+
+  const uint64_t Count = Selection.selectPrimaryFunctions(*BC);
+  if (BC->HasSplitFunctions)
+    selectFunctionFragments(*BC, Selection, Count);
 }
 
 void RewriteInstance::readDebugInfo() {
