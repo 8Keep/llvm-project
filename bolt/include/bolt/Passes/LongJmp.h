@@ -76,10 +76,12 @@ class LongJmpPass : public BinaryFunctionPass {
 
   /// Relax all internal function branches including those between fragments.
   /// Assume that fragments are placed in different sections but are within
-  /// 128MB of each other. Return false and report an error if a branch cannot
-  /// be relaxed.
+  /// 128MB of each other. If \p CountBlockPadding is set, count the largest
+  /// padding in front of aligned blocks. Return false and report an error if a
+  /// branch cannot be relaxed.
   bool relaxLocalBranches(BinaryFunction &BF,
-                          const BranchLivenessInfo *BLI = nullptr);
+                          const BranchLivenessInfo *BLI = nullptr,
+                          bool CountBlockPadding = false);
 
   ///                 -- Layout estimation methods --
   /// Try to do layout before running the emitter, by looking at BinaryFunctions

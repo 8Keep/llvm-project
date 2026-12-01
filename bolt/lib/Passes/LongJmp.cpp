@@ -758,16 +758,39 @@ Error LongJmpPass::relax(BinaryFunction &Func, bool &Modified) {
   return Error::success();
 }
 
+/// Return an upper bound for the size of the padding that the emitter puts in
+/// front of \p BB to align it. For layouts that do not know the final address
+/// of the block.
+static uint64_t getMaxAlignmentPadding(const BinaryBasicBlock &BB) {
+  const BinaryContext &BC = BB.getFunction()->getBinaryContext();
+  if (!BC.shouldEmitBlockAlignment(BB))
+    return 0;
+  uint64_t Padding = BB.getAlignment() - 1;
+  // The assembler skips the alignment if it takes more than the maximum number
+  // of bytes. Zero means no limit.
+  if (const uint64_t MaxBytes = BB.getAlignmentMaxBytes())
+    Padding = std::min(Padding, MaxBytes);
+  // Padding is a multiple of the instruction size.
+  return alignDown(Padding, 4);
+}
+
 bool LongJmpPass::relaxLocalBranches(BinaryFunction &BF,
-                                     const BranchLivenessInfo *BLI) {
+                                     const BranchLivenessInfo *BLI,
+                                     bool CountBlockPadding) {
   BinaryContext &BC = BF.getBinaryContext();
   auto &MIB = BC.MIB;
 
   // Quick path. Only valid for simple functions, where all branch targets are
   // basic blocks of the function itself. A non-simple function may branch to a
   // symbol outside of it that ends up out of range.
-  if (BF.isSimple() && !BF.isSplit() && BF.estimateSize() < ShortestJumpSpan)
-    return true;
+  if (BF.isSimple() && !BF.isSplit()) {
+    uint64_t Size = BF.estimateSize();
+    if (CountBlockPadding)
+      for (const BinaryBasicBlock &BB : BF)
+        Size += getMaxAlignmentPadding(BB);
+    if (Size < ShortestJumpSpan)
+      return true;
+  }
 
   auto isBranchOffsetInRange = [&](const MCInst &Inst, int64_t Offset) {
     const unsigned Bits = MIB->getPCRelEncodingSize(Inst);
@@ -788,9 +811,16 @@ bool LongJmpPass::relaxLocalBranches(BinaryFunction &BF,
   // Function fragments are relaxed independently.
   for (FunctionFragment &FF : BF.getLayout().fragments()) {
     // Fill out code size estimation for the fragment. Use output BB address
-    // ranges to store offsets from the start of the function fragment.
+    // ranges to store offsets from the start of the function fragment. The
+    // address of the fragment is not known yet, so count the largest padding
+    // in front of each aligned block. The padding then cannot make the
+    // distance between two instructions of the fragment longer than estimated.
+    // A non-simple function keeps its layout, and its branches to its own
+    // blocks are not relaxed, so its offsets do not need the padding.
     uint64_t CodeSize = 0;
     for (BinaryBasicBlock *BB : FF) {
+      if (CountBlockPadding && BF.isSimple())
+        CodeSize += getMaxAlignmentPadding(*BB);
       BB->setOutputStartAddress(CodeSize);
       CodeSize += BB->estimateSize();
       BB->setOutputEndAddress(CodeSize);
@@ -1116,8 +1146,14 @@ bool LongJmpPass::relaxLocalBranches(BinaryFunction &BF,
 namespace {
 class ClusteredRelaxation {
 public:
-  explicit ClusteredRelaxation(BinaryContext &BC)
-      : BC(BC), OutputFunctions(BC.getOutputBinaryFunctions()) {}
+  ClusteredRelaxation(BinaryContext &BC, bool CountBlockPadding)
+      : BC(BC), OutputFunctions(BC.getOutputBinaryFunctions()),
+        CountBlockPadding(CountBlockPadding) {}
+
+  /// Return true if every function fragment fits into a cluster with the
+  /// largest padding in front of its aligned blocks and with the trampolines
+  /// that its branches can get.
+  static bool fitsWithBlockPadding(BinaryContext &BC);
 
   /// Relax calls and direct unconditional branches, then install the output
   /// function list. Returns true if any thunks were created.
@@ -1199,6 +1235,7 @@ private:
   static unsigned getClusterDistance(unsigned A, unsigned B);
   static uint64_t estimateFragmentSize(const BinaryFunction &BF,
                                        const FunctionFragment &FF);
+  static uint64_t estimateBlockPadding(const FunctionFragment &FF);
   Error buildLayout();
   void printStats() const;
   void collectOutOfRangeReferences();
@@ -1211,6 +1248,9 @@ private:
 
   BinaryContext &BC;
   BinaryFunctionListType OutputFunctions;
+
+  /// Count the largest padding in front of aligned blocks.
+  const bool CountBlockPadding;
 
   /// Estimated cluster layout and source/target position maps.
   SmallVector<FragmentCluster, 4> Clusters;
@@ -1260,6 +1300,33 @@ uint64_t ClusteredRelaxation::estimateFragmentSize(const BinaryFunction &BF,
   return Size;
 }
 
+uint64_t ClusteredRelaxation::estimateBlockPadding(const FunctionFragment &FF) {
+  uint64_t Padding = 0;
+  for (const BinaryBasicBlock *BB : FF)
+    Padding += getMaxAlignmentPadding(*BB);
+  return Padding;
+}
+
+bool ClusteredRelaxation::fitsWithBlockPadding(BinaryContext &BC) {
+  for (const BinaryFunction *BF : BC.getOutputBinaryFunctions()) {
+    if (!BC.shouldEmit(*BF) || BF->isPatch())
+      continue;
+
+    for (const FunctionFragment &FF : BF->getLayout().fragments()) {
+      uint64_t Size = estimateFragmentSize(*BF, FF) + estimateBlockPadding(FF);
+      // Relaxing a branch adds at most three instructions.
+      for (const BinaryBasicBlock *BB : FF)
+        for (const MCInst &Inst : *BB)
+          if (mayNeedStub(BC, Inst) &&
+              BC.MIB->getPCRelEncodingSize(Inst) != LongestJumpBits)
+            Size += 12;
+      if (Size > opts::MaxClusterSize)
+        return false;
+    }
+  }
+  return true;
+}
+
 Error ClusteredRelaxation::buildLayout() {
   struct OutputFragment {
     const FunctionFragment *FF;
@@ -1292,7 +1359,10 @@ Error ClusteredRelaxation::buildLayout() {
       if (FF.empty() && !BF->hasConstantIsland())
         continue;
 
-      const uint64_t Size = estimateFragmentSize(*BF, FF);
+      // Count the largest padding in front of aligned blocks.
+      uint64_t Size = estimateFragmentSize(*BF, FF);
+      if (CountBlockPadding)
+        Size += estimateBlockPadding(FF);
       if (Size > opts::MaxClusterSize)
         return createFatalBOLTError(
             "fragment " + Twine(FF.getFragmentNum().get()) + " of " +
@@ -1394,6 +1464,8 @@ Error ClusteredRelaxation::buildLayout() {
 
     uint64_t BBOffset = FragmentOffset;
     for (BinaryBasicBlock *BB : FF) {
+      if (CountBlockPadding)
+        BBOffset += getMaxAlignmentPadding(*BB);
       BBLayout[BB] = {ClusterNum, BBOffset};
       // Map the local BB label.
       if (const MCSymbol *Label = BB->getLabel()) {
@@ -1914,11 +1986,19 @@ Error LongJmpPass::runOnFunctions(BinaryContext &BC) {
     BC.outs()
         << "BOLT-INFO: relaxing branches for compact code model (<128MB)\n";
 
+    // The address of a function is not known here, so the largest padding in
+    // front of each aligned block is counted. With it a branch that is in
+    // range can get a trampoline. With clusters, count it only if no function
+    // fragment can exceed the maximum cluster size because of that.
+    const bool CountBlockPadding =
+        (BC.AlignBlocks || BC.PreserveBlocksAlignment) &&
+        (!RelaxWithClusters || ClusteredRelaxation::fitsWithBlockPadding(BC));
+
     std::atomic<bool> HasFatal{false};
     ParallelUtilities::WorkFuncTy WorkFun = [&](BinaryFunction &BF) {
       if (HasFatal)
         return;
-      if (!relaxLocalBranches(BF, getBranchLiveness(BF)))
+      if (!relaxLocalBranches(BF, getBranchLiveness(BF), CountBlockPadding))
         HasFatal = true;
     };
 
@@ -1937,7 +2017,7 @@ Error LongJmpPass::runOnFunctions(BinaryContext &BC) {
       return Error::success();
 
     BC.outs() << "BOLT-INFO: starting clustered relaxation pass\n";
-    return ClusteredRelaxation(BC).run().takeError();
+    return ClusteredRelaxation(BC, CountBlockPadding).run().takeError();
   }
 
   BC.outs() << "BOLT-INFO: Starting stub-insertion pass\n";
