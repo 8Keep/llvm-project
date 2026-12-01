@@ -188,6 +188,13 @@ BinaryBasicBlock *LongJmpPass::lookupStubFromGroup(
   int64_t MinVal = -(1ULL << BitsAvail);
   uint64_t PCRelTgtAddress = Cand->first;
   int64_t PCOffset = (int64_t)(PCRelTgtAddress - DotAddress);
+  // A branch reaches one instruction farther backward than forward. Of two
+  // stubs at the same distance, the one before the branch can be in range when
+  // the one after it is not.
+  if (PCOffset > MaxVal && Cand != Candidates.begin()) {
+    Cand = std::prev(Cand);
+    PCOffset = (int64_t)(Cand->first - DotAddress);
+  }
 
   LLVM_DEBUG({
     if (Candidates.size() > 1)
@@ -246,6 +253,11 @@ LongJmpPass::replaceTargetWithStub(BinaryBasicBlock &BB, MCInst &Inst,
       PrevStub = SSIter->second;
       TgtSym = BC.MIB->getTargetSymbol(*SSIter->second->begin());
       --NumSharedStubs;
+    } else if (usesStub(Func, Inst)) {
+      // The local stub of a call is not a successor of BB. Look for another
+      // stub for the target of the call.
+      PrevStub = BB.getFunction()->getBasicBlockForLabel(TgtSym);
+      TgtSym = BC.MIB->getTargetSymbol(*PrevStub->begin());
     }
   } else if (LocalStubsIter != Stubs.end() &&
              LocalStubsIter->second.count(TgtBB)) {
@@ -723,8 +735,22 @@ Error LongJmpPass::relax(BinaryFunction &Func, bool &Modified) {
       // Always put stubs at the end of the function if non-simple. We can't
       // change the layout of non-simple functions because it has jump tables
       // that we do not control.
-      if (!Func.isSimple())
+      if (!Func.isSimple()) {
         InsertionPoint = &*std::prev(Func.end());
+        // A branch that cannot reach its stub there cannot reach a new stub
+        // there either. It needs another stub for the same target.
+        if (usesStub(Func, Inst)) {
+          const MCSymbol *StubSym = BC.MIB->getTargetSymbol(Inst);
+          const MCSymbol *TgtSym = BC.MIB->getTargetSymbol(
+              *Func.getBasicBlockForLabel(StubSym)->begin());
+          if (!lookupLocalStub(BB, Inst, TgtSym, DotAddress) &&
+              !lookupGlobalStub(BB, Inst, TgtSym, DotAddress))
+            return createFatalBOLTError(
+                "BOLT-ERROR: cannot relax branch in non-simple function " +
+                Func.getPrintName() + ": no stub for " + TgtSym->getName() +
+                " is in range\n");
+        }
+      }
 
       // Create a stub to handle a far-away target
       Insertions.emplace_back(InsertionPoint,
