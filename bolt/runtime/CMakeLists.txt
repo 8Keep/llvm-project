@@ -12,8 +12,14 @@ check_include_files(elf.h HAVE_ELF_H)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/config.h.in
                ${CMAKE_CURRENT_BINARY_DIR}/config.h)
 
+# Both Apple instrumentation targets use the Mach-O entry points.
+if(APPLE)
+  set(BOLT_RT_INSTR_SOURCE macho-x86_64/instr.cpp)
+else()
+  set(BOLT_RT_INSTR_SOURCE instr.cpp)
+endif()
 add_library(bolt_rt_instr STATIC
-  instr.cpp
+  ${BOLT_RT_INSTR_SOURCE}
   ${CMAKE_CURRENT_BINARY_DIR}/config.h
   )
 set_target_properties(bolt_rt_instr PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "lib${LLVM_LIBDIR_SUFFIX}")
@@ -72,7 +78,7 @@ install(TARGETS bolt_rt_hugify DESTINATION "lib${LLVM_LIBDIR_SUFFIX}")
 
 if (CMAKE_CXX_COMPILER_ID MATCHES ".*Clang.*" AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
   add_library(bolt_rt_instr_osx STATIC
-    instr.cpp
+    ${BOLT_RT_INSTR_SOURCE}
     ${CMAKE_CURRENT_BINARY_DIR}/config.h
   )
   set_target_properties(bolt_rt_instr_osx PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "lib${LLVM_LIBDIR_SUFFIX}")
