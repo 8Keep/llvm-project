@@ -1,4 +1,4 @@
-//===- bolt/Rewrite/MachORewriteInstance.cpp - MachO rewriter -------------===//
+//===- MachOX86RewriteInstance.cpp - x86-64 Mach-O rewriter ---------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "bolt/Rewrite/MachORewriteInstance.h"
+#include "bolt/Rewrite/MachOX86RewriteInstance.h"
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryEmitter.h"
 #include "bolt/Core/BinaryFunction.h"
@@ -56,19 +56,19 @@ namespace bolt {
 
 #define DEBUG_TYPE "bolt"
 
-Expected<std::unique_ptr<MachORewriteInstance>>
-MachORewriteInstance::create(object::MachOObjectFile *InputFile,
-                             StringRef ToolPath) {
+Expected<std::unique_ptr<MachOX86RewriteInstance>>
+MachOX86RewriteInstance::create(object::MachOObjectFile *InputFile,
+                                StringRef ToolPath) {
   Error Err = Error::success();
   auto MachORI =
-      std::make_unique<MachORewriteInstance>(InputFile, ToolPath, Err);
+      std::make_unique<MachOX86RewriteInstance>(InputFile, ToolPath, Err);
   if (Err)
     return std::move(Err);
   return std::move(MachORI);
 }
 
-MachORewriteInstance::MachORewriteInstance(object::MachOObjectFile *InputFile,
-                                           StringRef ToolPath, Error &Err)
+MachOX86RewriteInstance::MachOX86RewriteInstance(
+    object::MachOObjectFile *InputFile, StringRef ToolPath, Error &Err)
     : InputFile(InputFile), ToolPath(ToolPath) {
   ErrorAsOutParameter EAO(&Err);
   auto BCOrErr = BinaryContext::createBinaryContext(
@@ -90,7 +90,7 @@ MachORewriteInstance::MachORewriteInstance(object::MachOObjectFile *InputFile,
     BC->setRuntimeLibrary(std::make_unique<InstrumentationRuntimeLibrary>());
 }
 
-Error MachORewriteInstance::setProfile(StringRef Filename) {
+Error MachOX86RewriteInstance::setProfile(StringRef Filename) {
   if (!sys::fs::exists(Filename))
     return errorCodeToError(make_error_code(errc::no_such_file_or_directory));
 
@@ -105,28 +105,28 @@ Error MachORewriteInstance::setProfile(StringRef Filename) {
   return Error::success();
 }
 
-void MachORewriteInstance::preprocessProfileData() {
+void MachOX86RewriteInstance::preprocessProfileData() {
   if (!ProfileReader)
     return;
   if (Error E = ProfileReader->preprocessProfile(*BC))
     report_error("cannot pre-process profile", std::move(E));
 }
 
-void MachORewriteInstance::processProfileDataPreCFG() {
+void MachOX86RewriteInstance::processProfileDataPreCFG() {
   if (!ProfileReader)
     return;
   if (Error E = ProfileReader->readProfilePreCFG(*BC))
     report_error("cannot read profile pre-CFG", std::move(E));
 }
 
-void MachORewriteInstance::processProfileData() {
+void MachOX86RewriteInstance::processProfileData() {
   if (!ProfileReader)
     return;
   if (Error E = ProfileReader->readProfile(*BC))
     report_error("cannot read profile", std::move(E));
 }
 
-void MachORewriteInstance::readSpecialSections() {
+void MachOX86RewriteInstance::readSpecialSections() {
   for (const object::SectionRef &Section : InputFile->sections()) {
     Expected<StringRef> SectionName = Section.getName();;
     check_error(SectionName.takeError(), "cannot get section name");
@@ -213,7 +213,7 @@ std::optional<uint64_t> readStartAddress(const MachOObjectFile &O) {
 
 } // anonymous namespace
 
-void MachORewriteInstance::discoverFileObjects() {
+void MachOX86RewriteInstance::discoverFileObjects() {
   std::vector<SymbolRef> FunctionSymbols;
   for (const SymbolRef &S : InputFile->symbols()) {
     SymbolRef::Type Type = cantFail(S.getType(), "cannot get symbol type");
@@ -306,7 +306,7 @@ void MachORewriteInstance::discoverFileObjects() {
   BC->StartFunctionAddress = readStartAddress(*InputFile);
 }
 
-void MachORewriteInstance::disassembleFunctions() {
+void MachOX86RewriteInstance::disassembleFunctions() {
   for (auto &BFI : BC->getBinaryFunctions()) {
     BinaryFunction &Function = BFI.second;
     if (!Function.isSimple())
@@ -317,7 +317,7 @@ void MachORewriteInstance::disassembleFunctions() {
   }
 }
 
-void MachORewriteInstance::buildFunctionsCFG() {
+void MachOX86RewriteInstance::buildFunctionsCFG() {
   for (auto &BFI : BC->getBinaryFunctions()) {
     BinaryFunction &Function = BFI.second;
     if (!Function.isSimple())
@@ -326,7 +326,7 @@ void MachORewriteInstance::buildFunctionsCFG() {
   }
 }
 
-void MachORewriteInstance::postProcessFunctions() {
+void MachOX86RewriteInstance::postProcessFunctions() {
   for (auto &BFI : BC->getBinaryFunctions()) {
     BinaryFunction &Function = BFI.second;
     if (Function.empty())
@@ -337,7 +337,7 @@ void MachORewriteInstance::postProcessFunctions() {
   }
 }
 
-void MachORewriteInstance::runOptimizationPasses() {
+void MachOX86RewriteInstance::runOptimizationPasses() {
   BinaryFunctionPassManager Manager(*BC);
   if (opts::Instrument) {
     Manager.registerPass(std::make_unique<PatchEntries>());
@@ -362,7 +362,7 @@ void MachORewriteInstance::runOptimizationPasses() {
   BC->logBOLTErrorsAndQuitOnFatal(Manager.runPasses());
 }
 
-void MachORewriteInstance::mapInstrumentationSection(
+void MachOX86RewriteInstance::mapInstrumentationSection(
     StringRef SectionName, BOLTLinker::SectionMapper MapSection) {
   if (!opts::Instrument)
     return;
@@ -376,7 +376,7 @@ void MachORewriteInstance::mapInstrumentationSection(
   MapSection(*Section, Section->getAddress());
 }
 
-void MachORewriteInstance::mapCodeSections(
+void MachOX86RewriteInstance::mapCodeSections(
     BOLTLinker::SectionMapper MapSection) {
   for (BinaryFunction *Function : BC->getAllBinaryFunctions()) {
     if (!Function->isEmitted())
@@ -426,7 +426,7 @@ void MachORewriteInstance::mapCodeSections(
   }
 }
 
-void MachORewriteInstance::emitAndLink() {
+void MachOX86RewriteInstance::emitAndLink() {
   std::error_code EC;
   std::unique_ptr<::llvm::ToolOutputFile> TempOut =
       std::make_unique<::llvm::ToolOutputFile>(
@@ -482,8 +482,8 @@ void MachORewriteInstance::emitAndLink() {
   // }
 }
 
-void MachORewriteInstance::writeInstrumentationSection(StringRef SectionName,
-                                                       raw_fd_ostream &OS) {
+void MachOX86RewriteInstance::writeInstrumentationSection(StringRef SectionName,
+                                                          raw_fd_ostream &OS) {
   if (!opts::Instrument)
     return;
   ErrorOr<BinarySection &> Section = BC->getUniqueSectionByName(SectionName);
@@ -501,7 +501,7 @@ void MachORewriteInstance::writeInstrumentationSection(StringRef SectionName,
              Section->getOutputSize(), Section->getInputFileOffset());
 }
 
-void MachORewriteInstance::rewriteFile() {
+void MachOX86RewriteInstance::rewriteFile() {
   std::error_code EC;
   Out = std::make_unique<ToolOutputFile>(opts::OutputFilename, EC,
                                          sys::fs::OF_None);
@@ -547,9 +547,9 @@ void MachORewriteInstance::rewriteFile() {
   check_error(EC, "cannot set permissions of output file");
 }
 
-void MachORewriteInstance::adjustCommandLineOptions() {
-//FIXME! Upstream change
-//  opts::CheckOverlappingElements = false;
+void MachOX86RewriteInstance::adjustCommandLineOptions() {
+  // FIXME! Upstream change
+  //   opts::CheckOverlappingElements = false;
   if (!opts::AlignText.getNumOccurrences())
     opts::AlignText = BC->PageAlign;
   if (opts::Instrument.getNumOccurrences())
@@ -572,7 +572,7 @@ void MachORewriteInstance::adjustCommandLineOptions() {
   BC->X86AlignBranchBoundaryHotOnly = opts::X86AlignBranchBoundaryHotOnly;
 }
 
-void MachORewriteInstance::run() {
+void MachOX86RewriteInstance::run() {
   adjustCommandLineOptions();
 
   readSpecialSections();
@@ -598,7 +598,7 @@ void MachORewriteInstance::run() {
   rewriteFile();
 }
 
-MachORewriteInstance::~MachORewriteInstance() {}
+MachOX86RewriteInstance::~MachOX86RewriteInstance() {}
 
 } // namespace bolt
 } // namespace llvm

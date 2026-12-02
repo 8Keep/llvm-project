@@ -20,7 +20,7 @@ add_llvm_library(LLVMBOLTRewrite
   FunctionSelection.cpp
   JITLinkLinker.cpp
   LinuxKernelRewriter.cpp
-  MachORewriteInstance.cpp
+  MachOX86RewriteInstance.cpp
   MetadataManager.cpp
   BuildIDRewriter.cpp
   PseudoProbeRewriter.cpp

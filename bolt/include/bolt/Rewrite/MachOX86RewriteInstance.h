@@ -1,4 +1,4 @@
-//===- bolt/Rewrite/MachORewriteInstance.h - MachO rewriter -----*- C++ -*-===//
+//===- MachOX86RewriteInstance.h - x86-64 Mach-O rewriter -------*- C++ -*-===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -6,12 +6,12 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Interface to control an instance of a macho binary rewriting process.
+// Rewrite x86-64 Mach-O functions in place.
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef BOLT_REWRITE_MACHO_REWRITE_INSTANCE_H
-#define BOLT_REWRITE_MACHO_REWRITE_INSTANCE_H
+#ifndef BOLT_REWRITE_MACHO_X86_REWRITE_INSTANCE_H
+#define BOLT_REWRITE_MACHO_X86_REWRITE_INSTANCE_H
 
 #include "bolt/Core/Linker.h"
 #include "bolt/Utils/NameResolver.h"
@@ -30,7 +30,7 @@ namespace bolt {
 class BinaryContext;
 class ProfileReaderBase;
 
-class MachORewriteInstance {
+class MachOX86RewriteInstance {
   object::MachOObjectFile *InputFile;
   StringRef ToolPath;
   std::unique_ptr<BinaryContext> BC;
@@ -69,12 +69,12 @@ public:
   // This constructor has complex initialization that can fail during
   // construction. Constructors can’t return errors, so clients must test \p Err
   // after the object is constructed. Use `create` method instead.
-  MachORewriteInstance(object::MachOObjectFile *InputFile, StringRef ToolPath,
-                       Error &Err);
+  MachOX86RewriteInstance(object::MachOObjectFile *InputFile,
+                          StringRef ToolPath, Error &Err);
 
-  static Expected<std::unique_ptr<MachORewriteInstance>>
+  static Expected<std::unique_ptr<MachOX86RewriteInstance>>
   create(object::MachOObjectFile *InputFile, StringRef ToolPath);
-  ~MachORewriteInstance();
+  ~MachOX86RewriteInstance();
 
   Error setProfile(StringRef FileName);
 
