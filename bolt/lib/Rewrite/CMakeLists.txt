@@ -25,6 +25,7 @@ add_llvm_library(LLVMBOLTRewrite
   BuildIDRewriter.cpp
   PseudoProbeRewriter.cpp
   RewriteInstance.cpp
+  RewriteInstanceBase.cpp
   RSeqRewriter.cpp
   SDTRewriter.cpp
   GNUPropertyRewriter.cpp

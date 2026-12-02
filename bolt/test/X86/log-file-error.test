@@ -1,0 +1,15 @@
+## Check that --log-file captures the output and diagnostic when llvm-bolt
+## calls exit() at the point of the error.
+
+RUN: yaml2obj %p/Inputs/blarge.yaml &> %t.exe
+RUN: not llvm-bolt %t.exe -o %t.null --funcs=main --skip-funcs=usqrt \
+RUN:   --log-file=%t.log 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
+RUN: FileCheck %s --check-prefixes=CHECK,SELECTION --input-file %t.log
+RUN: not llvm-bolt %t.exe -o %t.null --reorder-functions=hfsort \
+RUN:   --log-file=%t.log 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
+RUN: FileCheck %s --check-prefixes=CHECK,REORDER --input-file %t.log
+
+CHECK: BOLT-INFO: Target architecture: x86_64
+SELECTION: BOLT-ERROR: cannot select functions to process and skip at the same time
+REORDER: BOLT-ERROR: function reordering only works when relocations are enabled
+TERMINAL-NOT: BOLT-
