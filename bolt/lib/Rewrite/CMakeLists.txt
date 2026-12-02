@@ -23,6 +23,7 @@ add_llvm_library(LLVMBOLTRewrite
   MachODyldInfo.cpp
   MachOUnwindInfo.cpp
   MachOWriterDyld.cpp
+  MachOWriterSign.cpp
   MachOX86RewriteInstance.cpp
   MetadataManager.cpp
   BuildIDRewriter.cpp
