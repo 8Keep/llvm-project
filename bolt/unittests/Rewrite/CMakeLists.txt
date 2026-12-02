@@ -10,6 +10,7 @@ add_bolt_unittest_with_input_files(RewriteTests
   MachODyldInfoTest.cpp
   MachOTestUtils.cpp
   MachOUnwindInfoTest.cpp
+  MachOWriterDyldTest.cpp
 
   # FIXME RewriteTests uses `llvm::detail::TakeError(llvm::Error)` and
   #       `llvm::unittest::getInputFileDirectory()`, but linking to

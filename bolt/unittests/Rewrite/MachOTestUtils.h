@@ -23,6 +23,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -62,6 +63,7 @@ public:
                                                      StringRef Name = "image");
 
   StringRef data() const { return Buffer->getBuffer(); }
+  uint64_t size() const { return Buffer->getBufferSize(); }
   object::MachOObjectFile &object() const { return *Obj; }
   const MachO::mach_header_64 &header() const { return Obj->getHeader64(); }
 
@@ -73,6 +75,11 @@ public:
   const Segment *findSegment(StringRef Name) const;
   const MachO::section_64 *findSection(StringRef Segment,
                                        StringRef Section) const;
+  /// Offset and size that the linkedit data command \p Cmd refers to.
+  std::optional<MachO::linkedit_data_command> linkEditData(uint32_t Cmd) const;
+  /// The bytes \p Cmd refers to; empty without such a command.
+  StringRef linkEditBytes(uint32_t Cmd) const;
+
   /// Address of the Mach-O header: where __TEXT starts.
   uint64_t imageBase() const;
 };
