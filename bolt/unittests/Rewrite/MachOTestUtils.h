@@ -7,8 +7,8 @@
 //===----------------------------------------------------------------------===//
 //
 // Linked Mach-O images for tests and readers for the parts of an image that
-// tests have to look into. The readers are written from the file format; they
-// share no code with what they check.
+// tests have to look into. The readers and the reference encoders are written
+// from the file format; they share no code with the writer they check.
 //
 //===----------------------------------------------------------------------===//
 
@@ -42,6 +42,8 @@ struct LoadCommand {
 
 /// A segment of an image and its sections.
 struct Segment {
+  /// Index of the segment's load command.
+  unsigned CommandIndex;
   MachO::segment_command_64 Cmd;
   std::vector<MachO::section_64> Sections;
 
@@ -67,6 +69,7 @@ public:
   object::MachOObjectFile &object() const { return *Obj; }
   const MachO::mach_header_64 &header() const { return Obj->getHeader64(); }
 
+  ArrayRef<LoadCommand> commands() const { return Commands; }
   ArrayRef<Segment> segments() const { return Segments; }
 
   /// First load command of type \p Cmd, or null.
@@ -104,6 +107,69 @@ struct Symbol {
 
 Expected<std::vector<Symbol>> readSymbols(const TestImage &Image);
 Expected<std::vector<uint32_t>> readIndirectSymbols(const TestImage &Image);
+
+/// The contents of an embedded signature.
+struct CodeSignature {
+  /// Type (CSSLOT_*) and magic of each blob of the SuperBlob.
+  std::vector<std::pair<uint32_t, uint32_t>> Blobs;
+  /// Offset of the CodeDirectory in the SuperBlob.
+  uint32_t DirectoryOffset;
+  uint32_t Version;
+  uint32_t Flags;
+  uint32_t NumSpecialSlots;
+  uint32_t NumCodeSlots;
+  uint64_t CodeLimit;
+  uint8_t HashSize;
+  uint8_t HashType;
+  uint8_t PageShift;
+  uint64_t ExecSegBase;
+  uint64_t ExecSegLimit;
+  uint64_t ExecSegFlags;
+  std::string Identifier;
+};
+
+/// Parse the signature of \p Image and check the hash of every page.
+Expected<CodeSignature> readCodeSignature(const TestImage &Image);
+
+/// The signature that ld64.lld writes for a file whose bytes before the
+/// signature are \p Code: a SuperBlob with one CodeDirectory, SHA-256 hashes
+/// of 4 KiB pages, flags CS_ADHOC | CS_LINKER_SIGNED.
+std::string buildLinkerSignature(StringRef Code, StringRef Identifier,
+                                 uint64_t ExecSegBase, uint64_t ExecSegLimit,
+                                 bool IsMainExecutable);
+
+/// The signature ld64.lld would give \p Image, computed from the bytes before
+/// the signature it has.
+Expected<std::string> expectedLinkerSignature(const TestImage &Image,
+                                              StringRef Identifier);
+
+/// The options of resignImage().
+struct SignatureOptions {
+  /// The signing identifier; empty keeps that of the image.
+  std::string Identifier;
+  /// Write what ld64.lld writes. Otherwise write what codesign writes: a
+  /// CodeDirectory with \p Flags and special slots, a requirements blob and
+  /// the blobs below.
+  bool Linker = true;
+  uint32_t Flags = MachO::CS_ADHOC;
+  /// The team identifier; empty for none.
+  std::string Team;
+  /// Expression of a designated requirement; empty for the empty set of
+  /// requirements that codesign writes for an ad hoc signature.
+  std::string Requirement;
+  /// Contents of an entitlements blob; empty for none.
+  std::string Entitlements;
+  /// Add a second CodeDirectory, as codesign does to offer another digest.
+  bool AlternateDirectory = false;
+  /// Contents of a CMS signature blob, which codesign leaves empty in an ad
+  /// hoc signature.
+  std::optional<std::string> CMS;
+};
+
+/// Replace the signature of \p Image, which has to end the file. Returns the
+/// new file.
+Expected<std::string> resignImage(const TestImage &Image,
+                                  const SignatureOptions &Options);
 
 } // namespace machotest
 } // namespace bolt
