@@ -125,6 +125,27 @@ const MachO::section_64 *TestImage::findSection(StringRef SegmentName,
   return nullptr;
 }
 
+std::optional<MachO::linkedit_data_command>
+TestImage::linkEditData(uint32_t Cmd) const {
+  const LoadCommand *C = findCommand(Cmd);
+  if (!C || C->Data.size() < sizeof(MachO::linkedit_data_command))
+    return std::nullopt;
+  MachO::linkedit_data_command Result;
+  Result.cmd = C->Cmd;
+  Result.cmdsize = C->Data.size();
+  using Command = MachO::linkedit_data_command;
+  Result.dataoff = read32le(C->Data.data() + offsetof(Command, dataoff));
+  Result.datasize = read32le(C->Data.data() + offsetof(Command, datasize));
+  return Result;
+}
+
+StringRef TestImage::linkEditBytes(uint32_t Cmd) const {
+  std::optional<MachO::linkedit_data_command> C = linkEditData(Cmd);
+  if (!C || C->dataoff > size() || C->datasize > size() - C->dataoff)
+    return StringRef();
+  return data().substr(C->dataoff, C->datasize);
+}
+
 uint64_t TestImage::imageBase() const {
   const Segment *Text = findSegment("__TEXT");
   return Text ? Text->Cmd.vmaddr : 0;
