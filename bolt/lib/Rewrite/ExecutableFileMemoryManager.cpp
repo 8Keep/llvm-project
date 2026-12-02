@@ -34,11 +34,6 @@ SmallVector<jitlink::Section *> orderedSections(jitlink::LinkGraph &G) {
   return Sections;
 }
 
-size_t sectionAlignment(const jitlink::Section &Section) {
-  assert(!Section.empty() && "Cannot get alignment for empty section");
-  return JITLinkLinker::orderedBlocks(Section).front()->getAlignment();
-}
-
 StringRef sectionName(const jitlink::Section &Section,
                       const BinaryContext &BC) {
   auto Name = Section.getName();
@@ -69,9 +64,7 @@ struct AllocInfo {
       deallocate_buffer(Section.Address, Section.Size, Section.Alignment);
   }
 
-  SectionAllocInfo allocateSection(const jitlink::Section &Section) {
-    auto Size = JITLinkLinker::sectionSize(Section);
-    auto Alignment = sectionAlignment(Section);
+  SectionAllocInfo allocateSection(size_t Size, size_t Alignment) {
     auto *Buf = allocate_buffer(Size, Alignment);
     SectionAllocInfo Alloc{Buf, Size, Alignment};
     AllocatedSections.push_back(Alloc);
@@ -192,13 +185,18 @@ void ExecutableFileMemoryManager::allocate(const jitlink::JITLinkDylib *JD,
     if (Section->empty())
       continue;
 
-    auto SectionAlloc = Alloc->allocateSection(*Section);
+    const auto Blocks = JITLinkLinker::orderedBlocks(*Section);
+    size_t Size = 0;
+    for (const auto *Block : Blocks)
+      Size = jitlink::alignToBlock(Size, *Block) + Block->getSize();
+    auto SectionAlloc =
+        Alloc->allocateSection(Size, Blocks.front()->getAlignment());
     updateSection(*Section, static_cast<uint8_t *>(SectionAlloc.Address),
                   SectionAlloc.Size, SectionAlloc.Alignment);
 
     size_t CurrentOffset = 0;
     auto *Buf = static_cast<char *>(SectionAlloc.Address);
-    for (auto *Block : JITLinkLinker::orderedBlocks(*Section)) {
+    for (auto *Block : Blocks) {
       CurrentOffset = jitlink::alignToBlock(CurrentOffset, *Block);
       auto BlockSize = Block->getSize();
       auto *BlockBuf = Buf + CurrentOffset;
