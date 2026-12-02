@@ -14,6 +14,7 @@
 
 #include "bolt/Core/Exceptions.h"
 #include "bolt/Core/BinaryFunction.h"
+#include "bolt/Core/LSDATable.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/Dwarf.h"
@@ -109,44 +110,42 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
       StringRef(reinterpret_cast<const char *>(LSDASectionData.data()),
                 LSDASectionData.size()),
       BC.AsmInfo->isLittleEndian(), BC.AsmInfo->getCodePointerSize());
-  uint64_t Offset = getLSDAAddress() - LSDASectionAddress;
+  const uint64_t Offset = getLSDAAddress() - LSDASectionAddress;
   assert(Data.isValidOffset(Offset) && "wrong LSDA address");
 
-  const uint8_t LPStartEncoding = Data.getU8(&Offset);
-  uint64_t LPStart = Address;
-  if (LPStartEncoding != dwarf::DW_EH_PE_omit) {
-    std::optional<uint64_t> MaybeLPStart = Data.getEncodedPointer(
-        &Offset, LPStartEncoding, Offset + LSDASectionAddress);
-    if (!MaybeLPStart) {
-      BC.errs() << "BOLT-ERROR: unsupported LPStartEncoding: "
-                << (unsigned)LPStartEncoding << '\n';
-      return createFatalBOLTError("");
-    }
-    LPStart = *MaybeLPStart;
+  Expected<LSDATable> TableOrErr =
+      LSDATable::parse(Data, Offset, LSDASectionAddress, getAddress());
+  if (!TableOrErr) {
+    BC.errs() << "BOLT-ERROR: " << toString(TableOrErr.takeError()) << '\n';
+    return createFatalBOLTError("");
   }
+  const LSDATable &Table = *TableOrErr;
 
-  const uint8_t TTypeEncoding = Data.getU8(&Offset);
+  const uint8_t TTypeEncoding = Table.getTTypeEncoding();
   LSDATypeEncoding = TTypeEncoding;
-  size_t TTypeEncodingSize = 0;
-  uintptr_t TTypeEnd = 0;
-  if (TTypeEncoding != DW_EH_PE_omit) {
-    TTypeEnd = Data.getULEB128(&Offset);
-    TTypeEncodingSize = BC.getDWARFEncodingSize(TTypeEncoding);
-  }
+  const size_t TTypeEncodingSize = BC.getDWARFEncodingSize(TTypeEncoding);
+  const uint64_t TTypeEnd = Table.getTTypeEnd();
 
   if (opts::PrintExceptions) {
     BC.outs() << "[LSDA at 0x" << Twine::utohexstr(getLSDAAddress())
               << " for function " << *this << "]:\n";
-    BC.outs() << "LPStart Encoding = 0x" << Twine::utohexstr(LPStartEncoding)
-              << '\n';
-    BC.outs() << "LPStart = 0x" << Twine::utohexstr(LPStart) << '\n';
+    BC.outs() << "LPStart Encoding = 0x"
+              << Twine::utohexstr(Table.getLPStartEncoding()) << '\n';
+    BC.outs() << "LPStart = 0x" << Twine::utohexstr(Table.getLPStart()) << '\n';
     BC.outs() << "TType Encoding = 0x" << Twine::utohexstr(TTypeEncoding)
               << '\n';
     BC.outs() << "TType End = " << TTypeEnd << '\n';
+    BC.outs() << "CallSite Encoding = " << (unsigned)Table.getCallSiteEncoding()
+              << '\n';
+    BC.outs() << "CallSite table length = " << Table.getCallSiteTableLength()
+              << '\n';
+    BC.outs() << '\n';
   }
 
-  // Table to store list of indices in type table. Entries are uleb128 values.
-  const uint64_t TypeIndexTableStart = Offset + TTypeEnd;
+  // The table of types is read from its end, where the lists of type indices
+  // start.
+  const uint64_t TypeIndexTableStart = Table.getTypeTableOffset();
+  const uint64_t ActionTableStart = Table.getActionTableOffset();
 
   // Offset past the last decoded index.
   uint64_t MaxTypeIndexTableOffset = 0;
@@ -154,35 +153,13 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
   // Max positive index used in type table.
   unsigned MaxTypeIndex = 0;
 
-  // The actual type info table starts at the same location, but grows in
-  // opposite direction. TTypeEncoding is used to encode stored values.
-  const uint64_t TypeTableStart = Offset + TTypeEnd;
-
-  uint8_t CallSiteEncoding = Data.getU8(&Offset);
-  uint32_t CallSiteTableLength = Data.getULEB128(&Offset);
-  uint64_t CallSiteTableStart = Offset;
-  uint64_t CallSiteTableEnd = CallSiteTableStart + CallSiteTableLength;
-  uint64_t CallSitePtr = CallSiteTableStart;
-  uint64_t ActionTableStart = CallSiteTableEnd;
-
-  if (opts::PrintExceptions) {
-    BC.outs() << "CallSite Encoding = " << (unsigned)CallSiteEncoding << '\n';
-    BC.outs() << "CallSite table length = " << CallSiteTableLength << '\n';
-    BC.outs() << '\n';
-  }
-
-  this->HasEHRanges = CallSitePtr < CallSiteTableEnd;
+  this->HasEHRanges = Table.getCallSiteTableLength() != 0;
   const uint64_t RangeBase = getAddress();
-  while (CallSitePtr < CallSiteTableEnd) {
-    uint64_t Start = *Data.getEncodedPointer(&CallSitePtr, CallSiteEncoding,
-                                             CallSitePtr + LSDASectionAddress);
-    uint64_t Length = *Data.getEncodedPointer(&CallSitePtr, CallSiteEncoding,
-                                              CallSitePtr + LSDASectionAddress);
-    uint64_t LandingPad = *Data.getEncodedPointer(
-        &CallSitePtr, CallSiteEncoding, CallSitePtr + LSDASectionAddress);
-    uint64_t ActionEntry = Data.getULEB128(&CallSitePtr);
-    if (LandingPad)
-      LandingPad += LPStart;
+  for (const LSDATable::CallSite &CS : Table.getCallSites()) {
+    const uint64_t Start = CS.Start;
+    const uint64_t Length = CS.Length;
+    const uint64_t LandingPad = CS.LandingPad;
+    const uint64_t ActionEntry = CS.Action;
 
     if (opts::PrintExceptions) {
       BC.outs() << "Call Site: [0x" << Twine::utohexstr(RangeBase + Start)
@@ -190,8 +167,7 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
                 << "); landing pad: 0x" << Twine::utohexstr(LandingPad)
                 << "; action entry: 0x" << Twine::utohexstr(ActionEntry)
                 << "\n";
-      BC.outs() << "  current offset is " << (CallSitePtr - CallSiteTableStart)
-                << '\n';
+      BC.outs() << "  current offset is " << CS.EndOffset << '\n';
     }
 
     // Create a handler entry if necessary.
@@ -252,12 +228,7 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
     if (ActionEntry != 0) {
       auto printType = [&](int Index, raw_ostream &OS) {
         assert(Index > 0 && "only positive indices are valid");
-        uint64_t TTEntry = TypeTableStart - Index * TTypeEncodingSize;
-        const uint64_t TTEntryAddress = TTEntry + LSDASectionAddress;
-        uint64_t TypeAddress =
-            *Data.getEncodedPointer(&TTEntry, TTypeEncoding, TTEntryAddress);
-        if ((TTypeEncoding & DW_EH_PE_pcrel) && TypeAddress == TTEntryAddress)
-          TypeAddress = 0;
+        uint64_t TypeAddress = *Table.getTypeEntry(Index);
         if (TypeAddress == 0) {
           OS << "<all>";
           return;
@@ -274,16 +245,14 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
       };
       if (opts::PrintExceptions)
         BC.outs() << "    actions: ";
-      uint64_t ActionPtr = ActionTableStart + ActionEntry - 1;
-      int64_t ActionType;
-      int64_t ActionNext;
+      uint64_t ActionOffset = Table.getFirstActionOffset(CS);
+      LSDATable::Action Action;
       const char *Sep = "";
       do {
-        ActionType = Data.getSLEB128(&ActionPtr);
-        const uint32_t Self = ActionPtr;
-        ActionNext = Data.getSLEB128(&ActionPtr);
+        Action = Table.readAction(ActionOffset);
+        const int64_t ActionType = Action.TypeFilter;
         if (opts::PrintExceptions)
-          BC.outs() << Sep << "(" << ActionType << ", " << ActionNext << ") ";
+          BC.outs() << Sep << "(" << ActionType << ", " << Action.Next << ") ";
         if (ActionType == 0) {
           if (opts::PrintExceptions)
             BC.outs() << "cleanup";
@@ -299,12 +268,9 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
           if (opts::PrintExceptions)
             BC.outs() << "filter exception types ";
           const char *TSep = "";
-          // ActionType is a negative *byte* offset into *uleb128-encoded* table
-          // of indices with base 1.
-          // E.g. -1 means offset 0, -2 is offset 1, etc. The indices are
-          // encoded using uleb128 thus we cannot directly dereference them.
-          uint64_t TypeIndexTablePtr = TypeIndexTableStart - ActionType - 1;
-          while (uint64_t Index = Data.getULEB128(&TypeIndexTablePtr)) {
+          uint64_t ListEnd = 0;
+          for (const uint64_t Index :
+               Table.getTypeFilter(ActionType, ListEnd)) {
             MaxTypeIndex = std::max(MaxTypeIndex, static_cast<unsigned>(Index));
             if (opts::PrintExceptions) {
               BC.outs() << TSep;
@@ -312,18 +278,20 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
               TSep = ", ";
             }
           }
-          MaxTypeIndexTableOffset = std::max(
-              MaxTypeIndexTableOffset, TypeIndexTablePtr - TypeIndexTableStart);
+          MaxTypeIndexTableOffset = std::max(MaxTypeIndexTableOffset, ListEnd);
         }
 
         Sep = "; ";
 
-        ActionPtr = Self + ActionNext;
-      } while (ActionNext);
+        ActionOffset = Action.NextOffset;
+      } while (Action.Next);
       if (opts::PrintExceptions)
         BC.outs() << '\n';
     }
   }
+  assert(Table.getCallSiteTableError().empty() &&
+         "cannot read the call site table");
+
   if (opts::PrintExceptions)
     BC.outs() << '\n';
 
@@ -337,12 +305,7 @@ Error BinaryFunction::parseLSDA(ArrayRef<uint8_t> LSDASectionData,
                               MaxTypeIndex * TTypeEncodingSize -
                               ActionTableStart);
     for (unsigned Index = 1; Index <= MaxTypeIndex; ++Index) {
-      uint64_t TTEntry = TypeTableStart - Index * TTypeEncodingSize;
-      const uint64_t TTEntryAddress = TTEntry + LSDASectionAddress;
-      uint64_t TypeAddress =
-          *Data.getEncodedPointer(&TTEntry, TTypeEncoding, TTEntryAddress);
-      if ((TTypeEncoding & DW_EH_PE_pcrel) && (TypeAddress == TTEntryAddress))
-        TypeAddress = 0;
+      uint64_t TypeAddress = *Table.getTypeEntry(Index);
       if (TTypeEncoding & DW_EH_PE_indirect) {
         LSDATypeAddressTable.emplace_back(TypeAddress);
         if (TypeAddress) {
