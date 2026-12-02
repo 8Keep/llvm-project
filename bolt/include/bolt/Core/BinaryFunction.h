@@ -754,7 +754,7 @@ private:
   BinaryFunction &operator=(const BinaryFunction &) = delete;
   BinaryFunction(const BinaryFunction &) = delete;
 
-  friend class MachORewriteInstance;
+  friend class MachOX86RewriteInstance;
   friend class RewriteInstance;
   friend class BinaryContext;
   friend class DataReader;

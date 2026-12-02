@@ -13,7 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "bolt/Profile/DataAggregator.h"
-#include "bolt/Rewrite/MachORewriteInstance.h"
+#include "bolt/Rewrite/MachOX86RewriteInstance.h"
 #include "bolt/Rewrite/RewriteInstance.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/ADT/Statistic.h"
@@ -250,10 +250,10 @@ int main(int argc, char **argv) {
         if (Error E = RI.writeReportJSON(opts::ReportJSON, StartTime))
           report_error(opts::ReportJSON, std::move(E));
     } else if (auto *O = dyn_cast<MachOObjectFile>(&Binary)) {
-      auto MachORIOrErr = MachORewriteInstance::create(O, ToolPath);
+      auto MachORIOrErr = MachOX86RewriteInstance::create(O, ToolPath);
       if (Error E = MachORIOrErr.takeError())
         report_error(opts::InputFilename, std::move(E));
-      MachORewriteInstance &MachORI = *MachORIOrErr.get();
+      MachOX86RewriteInstance &MachORI = *MachORIOrErr.get();
 
       if (!opts::InputDataFilename.empty())
         if (Error E = MachORI.setProfile(opts::InputDataFilename))
