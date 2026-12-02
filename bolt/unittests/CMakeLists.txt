@@ -5,6 +5,12 @@ function(add_bolt_unittest test_dirname)
   add_unittest(BoltUnitTests ${test_dirname} ${ARGN})
 endfunction()
 
+# A unit test that reads files from the Inputs directory next to its sources.
+function(add_bolt_unittest_with_input_files test_dirname)
+  add_unittest_with_input_files(BoltUnitTests ${test_dirname} ${ARGN})
+endfunction()
+
 add_subdirectory(Core)
 add_subdirectory(Profile)
 add_subdirectory(Passes)
+add_subdirectory(Rewrite)
