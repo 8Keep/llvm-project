@@ -90,17 +90,19 @@ InputFilename2(
 
 static StringRef ToolName;
 
-static void report_error(StringRef Message, std::error_code EC) {
-  assert(EC);
-  errs() << ToolName << ": '" << Message << "': " << EC.message() << ".\n";
+[[noreturn]] static void fail(const Twine &Message) {
+  errs() << Message << '\n';
   exit(1);
 }
 
-static void report_error(StringRef Message, Error E) {
+[[noreturn]] static void report_error(StringRef File, Error E) {
   assert(E);
-  errs() << ToolName << ": '" << Message << "': " << toString(std::move(E))
-         << ".\n";
-  exit(1);
+  fail(ToolName + ": '" + File + "': " + toString(std::move(E)) + ".");
+}
+
+[[noreturn]] static void report_error(StringRef File, std::error_code EC) {
+  assert(EC);
+  report_error(File, errorCodeToError(EC));
 }
 
 static void printBoltRevision(llvm::raw_ostream &OS) {
@@ -114,14 +116,10 @@ void perf2boltMode(int argc, char **argv) {
       opts::LibraryOptionsCtx, ArrayRef(argv, argc),
       "perf2bolt - BOLT data aggregator\n"
       "\nEXAMPLE: perf2bolt -p=perf.data executable -o data.fdata\n");
-  if (!opts::InputDataFilename.empty()) {
-    errs() << ToolName << ": unknown -data option.\n";
-    exit(1);
-  }
-  if (opts::OutputFilename.empty()) {
-    errs() << ToolName << ": expected -o=<output file> option.\n";
-    exit(1);
-  }
+  if (!opts::InputDataFilename.empty())
+    fail(ToolName + ": unknown -data option.");
+  if (opts::OutputFilename.empty())
+    fail(ToolName + ": expected -o=<output file> option.");
   opts::AggregateOnly = true;
   opts::ShowDensity = true;
 }
@@ -135,22 +133,14 @@ void boltDiffMode(int argc, char **argv) {
       opts::LibraryOptionsCtx, ArrayRef(argv, argc),
       "llvm-boltdiff - BOLT binary diff tool\n"
       "\nEXAMPLE: llvm-boltdiff -data=a.fdata -data2=b.fdata exec1 exec2\n");
-  if (opts::InputDataFilename2.empty()) {
-    errs() << ToolName << ": expected -data2=<filename> option.\n";
-    exit(1);
-  }
-  if (opts::InputDataFilename.empty()) {
-    errs() << ToolName << ": expected -data=<filename> option.\n";
-    exit(1);
-  }
-  if (opts::InputFilename2.empty()) {
-    errs() << ToolName << ": expected second binary name.\n";
-    exit(1);
-  }
-  if (opts::InputFilename.empty()) {
-    errs() << ToolName << ": expected binary.\n";
-    exit(1);
-  }
+  if (opts::InputDataFilename2.empty())
+    fail(ToolName + ": expected -data2=<filename> option.");
+  if (opts::InputDataFilename.empty())
+    fail(ToolName + ": expected -data=<filename> option.");
+  if (opts::InputFilename2.empty())
+    fail(ToolName + ": expected second binary name.");
+  if (opts::InputFilename.empty())
+    fail(ToolName + ": expected binary.");
   opts::DiffOnly = true;
 }
 
@@ -163,10 +153,8 @@ void boltMode(int argc, char **argv) {
   cl::parseCommandLineOptions(opts::LibraryOptionsCtx, ArrayRef(argv, argc),
                               "BOLT - Binary Optimization and Layout Tool\n");
 
-  if (opts::OutputFilename.empty()) {
-    errs() << ToolName << ": expected -o=<output file> option.\n";
-    exit(1);
-  }
+  if (opts::OutputFilename.empty())
+    fail(ToolName + ": expected -o=<output file> option.");
 }
 
 int main(int argc, char **argv) {
@@ -216,11 +204,9 @@ int main(int argc, char **argv) {
     std::error_code LogEC;
     LogFileStream = std::make_unique<raw_fd_ostream>(
         opts::LogFile, LogEC, sys::fs::OpenFlags::OF_None);
-    if (LogEC) {
-      errs() << "BOLT-ERROR: cannot open requested log file for writing: "
-             << LogEC.message() << "\n";
-      exit(1);
-    }
+    if (LogEC)
+      fail("BOLT-ERROR: cannot open requested log file for writing: " +
+           LogEC.message());
     BOLTJournalOut = LogFileStream.get();
     BOLTJournalErr = LogFileStream.get();
   }
@@ -242,8 +228,7 @@ int main(int argc, char **argv) {
 
       if (opts::AggregateOnly && !RI.getBinaryContext().isAArch64() &&
           opts::ArmSPE) {
-        errs() << ToolName << ": -spe is available only on AArch64.\n";
-        exit(1);
+        fail(ToolName + ": -spe is available only on AArch64.");
       }
 
       if (!opts::PerfData.empty()) {
@@ -251,8 +236,7 @@ int main(int argc, char **argv) {
           if (Error E = RI.setProfile(Filename))
             report_error(Filename, std::move(E));
       } else if (opts::AggregateOnly) {
-        errs() << ToolName << ": missing required -perfdata option.\n";
-        exit(1);
+        fail(ToolName + ": missing required -perfdata option.");
       }
       if (!opts::InputDataFilename.empty()) {
         if (Error E = RI.setProfile(opts::InputDataFilename))
