@@ -71,6 +71,15 @@ MachOX86RewriteInstance::MachOX86RewriteInstance(
     object::MachOObjectFile *InputFile, StringRef ToolPath, Error &Err)
     : InputFile(InputFile), ToolPath(ToolPath) {
   ErrorAsOutParameter EAO(&Err);
+
+  // The in-place rewriter cannot map the emitted counters and tables.
+  if (opts::Instrument) {
+    Err = createStringError(
+        errc::not_supported,
+        "instrumentation of x86-64 Mach-O files is not supported");
+    return;
+  }
+
   auto BCOrErr = BinaryContext::createBinaryContext(
       InputFile->makeTriple(), std::make_shared<orc::SymbolStringPool>(),
       InputFile->getFileName(), nullptr,
