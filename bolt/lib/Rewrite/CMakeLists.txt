@@ -22,6 +22,7 @@ add_llvm_library(LLVMBOLTRewrite
   LinuxKernelRewriter.cpp
   MachODyldInfo.cpp
   MachOUnwindInfo.cpp
+  MachOWriter.cpp
   MachOWriterDyld.cpp
   MachOWriterSign.cpp
   MachOX86RewriteInstance.cpp

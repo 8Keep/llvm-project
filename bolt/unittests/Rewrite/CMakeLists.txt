@@ -10,6 +10,7 @@ add_bolt_unittest_with_input_files(RewriteTests
   MachODyldInfoTest.cpp
   MachOTestUtils.cpp
   MachOUnwindInfoTest.cpp
+  MachOWriter.cpp
   MachOWriterDyldTest.cpp
   MachOWriterSignTest.cpp
 
