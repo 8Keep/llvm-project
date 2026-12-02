@@ -1438,35 +1438,30 @@ void Graph::computeEdgeFrequencies(const uint64_t *Counters,
 /// edges that we do not explicitly instrument.
 const uint8_t *writeFunctionProfile(int FD, ProfileWriterContext &Ctx,
                                     const uint8_t *FuncDesc,
-                                    BumpPtrAllocator &Alloc) {
+                                    BumpPtrAllocator &Alloc,
+                                    const uint64_t *Counters) {
   const FunctionDescription F(FuncDesc);
   const uint8_t *next = FuncDesc + F.getSize();
-
-#if !defined(__APPLE__)
-  uint64_t *bolt_instr_locations = __bolt_instr_locations;
-#else
-  uint64_t *bolt_instr_locations = _bolt_instr_locations_getter();
-#endif
 
   // Skip funcs we know are cold
 #ifndef ENABLE_DEBUG
   uint64_t CountersFreq = 0;
   for (int I = 0; I < F.NumLeafNodes; ++I)
-    CountersFreq += bolt_instr_locations[F.LeafNodes[I].Counter];
+    CountersFreq += Counters[F.LeafNodes[I].Counter];
 
   if (CountersFreq == 0) {
     for (int I = 0; I < F.NumEdges; ++I) {
       const uint32_t C = F.Edges[I].Counter;
       if (C == 0xffffffff)
         continue;
-      CountersFreq += bolt_instr_locations[C];
+      CountersFreq += Counters[C];
     }
     if (CountersFreq == 0) {
       for (int I = 0; I < F.NumCalls; ++I) {
         const uint32_t C = F.Calls[I].Counter;
         if (C == 0xffffffff)
           continue;
-        CountersFreq += bolt_instr_locations[C];
+        CountersFreq += Counters[C];
       }
       if (CountersFreq == 0)
         return next;
@@ -1474,7 +1469,7 @@ const uint8_t *writeFunctionProfile(int FD, ProfileWriterContext &Ctx,
   }
 #endif
 
-  Graph *G = new (Alloc) Graph(Alloc, F, bolt_instr_locations, Ctx);
+  Graph *G = new (Alloc) Graph(Alloc, F, Counters, Ctx);
 #if defined(ANDROID_AARCH64)
   // Out of memory: no graph, so no profile for this function.
   if (G == nullptr)
@@ -1773,7 +1768,8 @@ extern "C" int ALIGN_ARG_POINTER __bolt_instr_data_dump(
   Alloc.setMaxSize(__bolt_instr_max_size);
   const uint8_t *FuncDesc = Ctx.FuncDescriptions;
   for (int I = 0, E = __bolt_instr_num_funcs; I < E; ++I) {
-    FuncDesc = writeFunctionProfile(FD, Ctx, FuncDesc, Alloc);
+    FuncDesc =
+        writeFunctionProfile(FD, Ctx, FuncDesc, Alloc, __bolt_instr_locations);
     Alloc.clear();
     DEBUG(reportNumber("FuncDesc now: ", (uint64_t)FuncDesc, 16));
   }
@@ -2087,7 +2083,8 @@ extern "C" void __bolt_instr_data_dump() {
   uint32_t bolt_instr_num_funcs = _bolt_instr_num_funcs_getter();
 
   for (int I = 0, E = bolt_instr_num_funcs; I < E; ++I) {
-    FuncDesc = writeFunctionProfile(FD, Ctx, FuncDesc, Alloc);
+    FuncDesc = writeFunctionProfile(FD, Ctx, FuncDesc, Alloc,
+                                    _bolt_instr_locations_getter());
     Alloc.clear();
     DEBUG(reportNumber("FuncDesc now: ", (uint64_t)FuncDesc, 16));
   }
