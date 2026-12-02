@@ -117,19 +117,9 @@ void ExecutableFileMemoryManager::updateSection(
     return;
 
   SmallVector<char, 256> Buf;
-  if (ObjectsLoaded > 0) {
-    if (BC.isELF()) {
-      SectionName = (Twine(SectionName) + ".bolt.extra." + Twine(ObjectsLoaded))
-                        .toStringRef(Buf);
-    } else if (BC.isMachO()) {
-      assert((SectionName == "__text" || SectionName == "__data" ||
-              SectionName == "__fini" || SectionName == "__setup" ||
-              SectionName == "__cstring" || SectionName == "__literal16") &&
-             "Unexpected section in the instrumentation library");
-      // Sections coming from the instrumentation runtime are prefixed with "I".
-      SectionName = ("I" + Twine(SectionName)).toStringRef(Buf);
-    }
-  }
+  if (ObjectsLoaded > 0)
+    SectionName = (Twine(SectionName) + ".bolt.extra." + Twine(ObjectsLoaded))
+                      .toStringRef(Buf);
 
   BinarySection *Section = nullptr;
   if (!OrgSecPrefix.empty() && SectionName.starts_with(OrgSecPrefix)) {

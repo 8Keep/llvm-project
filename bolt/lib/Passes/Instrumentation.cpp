@@ -377,8 +377,6 @@ void Instrumentation::instrumentFunction(BinaryFunction &Function,
     return;
 
   BinaryContext &BC = Function.getBinaryContext();
-  if (BC.isMachO() && Function.hasName("___GLOBAL_init_65535/1"))
-    return;
 
   DenseMap<const BinaryBasicBlock *, bool> BBToSkip;
   if ((BC.isAArch64() || BC.isRISCV()) && hasExclusiveMemop(Function, BBToSkip))
@@ -664,47 +662,6 @@ Error Instrumentation::runOnFunctions(BinaryContext &BC) {
   ParallelUtilities::runOnEachFunctionWithUniqueAllocId(
       BC, ParallelUtilities::SchedulingPolicy::SP_INST_QUADRATIC, WorkFun,
       SkipPredicate, "instrumentation", /* ForceSequential=*/true);
-
-  if (BC.isMachO()) {
-    if (BC.StartFunctionAddress) {
-      BinaryFunction *Main =
-          BC.getBinaryFunctionAtAddress(*BC.StartFunctionAddress);
-      assert(Main && "Entry point function not found");
-      BinaryBasicBlock &BB = Main->front();
-
-      ErrorOr<BinarySection &> SetupSection =
-          BC.getUniqueSectionByName("I__setup");
-      if (!SetupSection)
-        return createFatalBOLTError("Cannot find I__setup section\n");
-
-      MCSymbol *Target = BC.registerNameAtAddress(
-          "__bolt_instr_setup", SetupSection->getAddress(), 0, 0);
-      MCInst NewInst;
-      BC.MIB->createCall(NewInst, Target, BC.Ctx.get());
-      BB.insertInstruction(BB.begin(), std::move(NewInst));
-    } else {
-      BC.errs() << "BOLT-WARNING: Entry point not found\n";
-    }
-
-    if (BinaryData *BD = BC.getBinaryDataByName("___GLOBAL_init_65535/1")) {
-      BinaryFunction *Ctor = BC.getBinaryFunctionAtAddress(BD->getAddress());
-      assert(Ctor && "___GLOBAL_init_65535 function not found");
-      BinaryBasicBlock &BB = Ctor->front();
-      ErrorOr<BinarySection &> FiniSection =
-          BC.getUniqueSectionByName("I__fini");
-      if (!FiniSection)
-        return createFatalBOLTError("Cannot find I__fini section");
-
-      MCSymbol *Target = BC.registerNameAtAddress(
-          "__bolt_instr_fini", FiniSection->getAddress(), 0, 0);
-      auto IsLEA = [&BC](const MCInst &Inst) { return BC.MIB->isLEA64r(Inst); };
-      const auto LEA = std::find_if(
-          std::next(llvm::find_if(reverse(BB), IsLEA)), BB.rend(), IsLEA);
-      LEA->getOperand(4).setExpr(MCSymbolRefExpr::create(Target, *BC.Ctx));
-    } else {
-      BC.errs() << "BOLT-WARNING: ___GLOBAL_init_65535 not found\n";
-    }
-  }
 
   setupRuntimeLibrary(BC);
   return Error::success();

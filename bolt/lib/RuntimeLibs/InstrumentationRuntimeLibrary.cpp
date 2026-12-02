@@ -77,17 +77,10 @@ void InstrumentationRuntimeLibrary::adjustCommandLineOptions(
 
 void InstrumentationRuntimeLibrary::emitBinary(BinaryContext &BC,
                                                MCStreamer &Streamer) {
-  MCSection *Section = BC.isELF()
-                           ? static_cast<MCSection *>(BC.Ctx->getELFSection(
-                                 ".bolt.instr.counters", ELF::SHT_PROGBITS,
-                                 BinarySection::getFlags(/*IsReadOnly=*/false,
-                                                         /*IsText=*/false,
-                                                         /*IsAllocatable=*/true)
-
-                                     ))
-                           : static_cast<MCSection *>(BC.Ctx->getMachOSection(
-                                 "__BOLT", "__counters", MachO::S_REGULAR,
-                                 SectionKind::getData()));
+  MCSection *Section = BC.Ctx->getELFSection(
+      ".bolt.instr.counters", ELF::SHT_PROGBITS,
+      BinarySection::getFlags(/*IsReadOnly=*/false, /*IsText=*/false,
+                              /*IsAllocatable=*/true));
 
   Section->setAlignment(llvm::Align(BC.RegularPageSize));
   Streamer.switchSection(Section);
@@ -184,14 +177,6 @@ void InstrumentationRuntimeLibrary::emitBinary(BinaryContext &BC,
   emitString("__bolt_instr_filename", opts::InstrumentationFilename);
   emitString("__bolt_instr_binpath", opts::InstrumentationBinpath);
   emitIntValue("__bolt_instr_use_pid", !!opts::InstrumentationFileAppendPID, 1);
-
-  if (BC.isMachO()) {
-    MCSection *TablesSection = BC.Ctx->getMachOSection(
-        "__BOLT", "__tables", MachO::S_REGULAR, SectionKind::getData());
-    TablesSection->setAlignment(llvm::Align(BC.RegularPageSize));
-    Streamer.switchSection(TablesSection);
-    emitString("__bolt_instr_tables", buildTables(BC));
-  }
 }
 
 void InstrumentationRuntimeLibrary::link(
@@ -199,9 +184,6 @@ void InstrumentationRuntimeLibrary::link(
     BOLTLinker::SectionsMapper MapSections) {
   std::string LibPath = getLibPath(ToolPath, opts::RuntimeInstrumentationLib);
   loadLibrary(LibPath, Linker, MapSections);
-
-  if (BC.isMachO())
-    return;
 
   std::optional<BOLTLinker::SymbolInfo> FiniSymInfo =
       Linker.lookupSymbolInfo("__bolt_instr_fini");
