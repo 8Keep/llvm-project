@@ -15,6 +15,7 @@
 
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/Linker.h"
+#include "bolt/Core/ParallelUtilities.h"
 #include "bolt/Rewrite/MetadataManager.h"
 #include "bolt/Utils/NameResolver.h"
 #include "llvm/MC/StringTableBuilder.h"
@@ -38,6 +39,7 @@ namespace bolt {
 class BoltAddressTranslation;
 class CFIReaderWriter;
 class DWARFRewriter;
+class JITLinkLinker;
 class ProfileReaderBase;
 
 /// This class encapsulates all data necessary to carry on binary reading,
@@ -170,6 +172,9 @@ private:
   /// Read information from debug sections.
   void readDebugInfo();
 
+  Error multipleProfilesError(StringRef Filename) const;
+  void setProfileReader(StringRef Filename);
+
   /// Read profile data without having disassembled functions available.
   void preprocessProfileData();
 
@@ -182,8 +187,12 @@ private:
   /// BinaryFunction object, preparing all information necessary for binary
   /// optimization.
   void disassembleFunctions();
+  void postProcessEntryPoints();
+  void readExceptionTable(BinaryFunction &Function);
 
   void buildFunctionsCFG();
+  void buildCFGs(const ParallelUtilities::WorkFuncWithAllocTy &WorkFun,
+                 bool ForceSequential);
 
   void postProcessFunctions();
 
@@ -199,6 +208,9 @@ private:
   /// addresses and link the object file, resolving all relocations and
   /// performing final relaxation.
   void emitAndLink();
+
+  void saveObject(StringRef ObjectBuffer);
+  std::unique_ptr<JITLinkLinker> createLinker();
 
   /// Process metadata in sections before functions are discovered.
   void processSectionMetadata();

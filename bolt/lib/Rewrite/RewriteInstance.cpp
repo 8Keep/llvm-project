@@ -558,6 +558,21 @@ RewriteInstance::RewriteInstance(ELFObjectFileBase *File, const int Argc,
 
 RewriteInstance::~RewriteInstance() {}
 
+Error RewriteInstance::multipleProfilesError(StringRef Filename) const {
+  // Already exists
+  return make_error<StringError>(Twine("multiple profiles specified: ") +
+                                     ProfileReader->getFilename() + " and " +
+                                     Filename,
+                                 inconvertibleErrorCode());
+}
+
+void RewriteInstance::setProfileReader(StringRef Filename) {
+  if (YAMLProfileReader::isYAML(Filename))
+    ProfileReader = std::make_unique<YAMLProfileReader>(Filename);
+  else
+    ProfileReader = std::make_unique<DataReader>(Filename);
+}
+
 Error RewriteInstance::setProfile(StringRef Filename) {
   if (!sys::fs::exists(Filename))
     return errorCodeToError(make_error_code(errc::no_such_file_or_directory));
@@ -570,20 +585,14 @@ Error RewriteInstance::setProfile(StringRef Filename) {
           ->addInputFile(Filename);
       return Error::success();
     }
-    // Already exists
-    return make_error<StringError>(Twine("multiple profiles specified: ") +
-                                       ProfileReader->getFilename() + " and " +
-                                       Filename,
-                                   inconvertibleErrorCode());
+    return multipleProfilesError(Filename);
   }
 
   // Spawn a profile reader based on file contents.
   if (DataAggregator::checkPerfDataMagic(Filename))
     ProfileReader = std::make_unique<DataAggregator>(Filename);
-  else if (YAMLProfileReader::isYAML(Filename))
-    ProfileReader = std::make_unique<YAMLProfileReader>(Filename);
   else
-    ProfileReader = std::make_unique<DataReader>(Filename);
+    setProfileReader(Filename);
 
   return Error::success();
 }
@@ -4215,19 +4224,7 @@ void RewriteInstance::disassembleFunctions() {
   BC->processInterproceduralReferences();
   BC->populateJumpTables();
 
-  for (auto &BFI : BC->getBinaryFunctions()) {
-    BinaryFunction &Function = BFI.second;
-
-    if (!shouldDisassemble(Function))
-      continue;
-
-    Function.validateInternalBranches();
-    Function.postProcessEntryPoints();
-    Function.postProcessJumpTables();
-  }
-
-  BC->clearJumpTableTempData();
-  BC->adjustCodePadding();
+  postProcessEntryPoints();
 
   for (auto &BFI : BC->getBinaryFunctions()) {
     BinaryFunction &Function = BFI.second;
@@ -4269,15 +4266,8 @@ void RewriteInstance::disassembleFunctions() {
 
     // Parse LSDA.
     if (Function.getLSDAAddress() != 0 &&
-        !BC->getFragmentsToSkip().count(&Function)) {
-      ErrorOr<BinarySection &> LSDASection =
-          BC->getSectionForAddress(Function.getLSDAAddress());
-      check_error(LSDASection.getError(), "failed to get LSDA section");
-      ArrayRef<uint8_t> LSDAData = ArrayRef<uint8_t>(
-          LSDASection->getData(), LSDASection->getContents().size());
-      BC->logBOLTErrorsAndQuitOnFatal(
-          Function.parseLSDA(LSDAData, LSDASection->getAddress()));
-    }
+        !BC->getFragmentsToSkip().count(&Function))
+      readExceptionTable(Function);
   }
 
   // CFI programs and the FDE index are only needed while disassembling; release
@@ -4285,13 +4275,35 @@ void RewriteInstance::disassembleFunctions() {
   CFIRdWrt->releaseFrameData();
 }
 
+void RewriteInstance::postProcessEntryPoints() {
+  for (auto &BFI : BC->getBinaryFunctions()) {
+    BinaryFunction &Function = BFI.second;
+
+    if (!shouldDisassemble(Function))
+      continue;
+
+    Function.validateInternalBranches();
+    Function.postProcessEntryPoints();
+    Function.postProcessJumpTables();
+  }
+
+  BC->clearJumpTableTempData();
+  BC->adjustCodePadding();
+}
+
+void RewriteInstance::readExceptionTable(BinaryFunction &Function) {
+  ErrorOr<BinarySection &> LSDASection =
+      BC->getSectionForAddress(Function.getLSDAAddress());
+  check_error(LSDASection.getError(), "failed to get LSDA section");
+  ArrayRef<uint8_t> LSDAData = ArrayRef<uint8_t>(
+      LSDASection->getData(), LSDASection->getContents().size());
+  BC->logBOLTErrorsAndQuitOnFatal(
+      Function.parseLSDA(LSDAData, LSDASection->getAddress()));
+}
+
 void RewriteInstance::buildFunctionsCFG() {
   NamedRegionTimer T("buildCFG", "buildCFG", "buildfuncs",
                      "Build Binary Functions", opts::TimeBuild);
-
-  // Create annotation indices to allow lock-free execution
-  BC->MIB->getOrCreateAnnotationIndex("JTIndexReg");
-  BC->MIB->getOrCreateAnnotationIndex("NOP");
 
   ParallelUtilities::WorkFuncWithAllocTy WorkFun =
       [&](BinaryFunction &BF, MCPlusBuilder::AllocatorIdTy AllocId) {
@@ -4313,14 +4325,23 @@ void RewriteInstance::buildFunctionsCFG() {
         }
       };
 
+  buildCFGs(WorkFun, opts::SequentialDisassembly || opts::PrintAll);
+}
+
+void RewriteInstance::buildCFGs(
+    const ParallelUtilities::WorkFuncWithAllocTy &WorkFun,
+    bool ForceSequential) {
+  // Create annotation indices to allow lock-free execution
+  BC->MIB->getOrCreateAnnotationIndex("JTIndexReg");
+  BC->MIB->getOrCreateAnnotationIndex("NOP");
+
   ParallelUtilities::PredicateTy SkipPredicate = [&](const BinaryFunction &BF) {
     return !shouldDisassemble(BF) || !BF.isSimple();
   };
 
   ParallelUtilities::runOnEachFunctionWithUniqueAllocId(
       *BC, ParallelUtilities::SchedulingPolicy::SP_INST_LINEAR, WorkFun,
-      SkipPredicate, "disassembleFunctions-buildCFG",
-      /*ForceSequential*/ opts::SequentialDisassembly || opts::PrintAll);
+      SkipPredicate, "disassembleFunctions-buildCFG", ForceSequential);
 
   BC->postProcessSymbolTable();
 }
@@ -4439,6 +4460,27 @@ void RewriteInstance::preregisterSections() {
                               ELF::SHT_PROGBITS, ROFlags);
 }
 
+void RewriteInstance::saveObject(StringRef ObjectBuffer) {
+  SmallString<128> OutObjectPath;
+  sys::fs::getPotentiallyUniqueTempFileName("output", "o", OutObjectPath);
+  std::error_code EC;
+  raw_fd_ostream FOS(OutObjectPath, EC);
+  check_error(EC, "cannot create output object file");
+  FOS << ObjectBuffer;
+  BC->outs()
+      << "BOLT-INFO: intermediary output object file saved for debugging "
+         "purposes: "
+      << OutObjectPath << "\n";
+}
+
+std::unique_ptr<JITLinkLinker> RewriteInstance::createLinker() {
+  auto EFMM = std::make_unique<ExecutableFileMemoryManager>(*BC);
+  EFMM->setNewSecPrefix(getNewSecPrefix());
+  EFMM->setOrgSecPrefix(getOrgSecPrefix());
+
+  return std::make_unique<JITLinkLinker>(*BC, std::move(EFMM));
+}
+
 void RewriteInstance::emitAndLink() {
   NamedRegionTimer T("emitAndLink", "emit and link", TimerGroupName,
                      TimerGroupDesc, opts::TimeRewrite);
@@ -4470,18 +4512,8 @@ void RewriteInstance::emitAndLink() {
     exit(1);
   }
 
-  if (opts::KeepTmp) {
-    SmallString<128> OutObjectPath;
-    sys::fs::getPotentiallyUniqueTempFileName("output", "o", OutObjectPath);
-    std::error_code EC;
-    raw_fd_ostream FOS(OutObjectPath, EC);
-    check_error(EC, "cannot create output object file");
-    FOS << ObjectBuffer;
-    BC->outs()
-        << "BOLT-INFO: intermediary output object file saved for debugging "
-           "purposes: "
-        << OutObjectPath << "\n";
-  }
+  if (opts::KeepTmp)
+    saveObject(ObjectBuffer);
 
   ErrorOr<BinarySection &> TextSection =
       BC->getUniqueSectionByName(BC->getMainCodeSectionName());
@@ -4497,11 +4529,7 @@ void RewriteInstance::emitAndLink() {
   std::unique_ptr<MemoryBuffer> ObjectMemBuffer =
       MemoryBuffer::getMemBuffer(ObjectBuffer, "in-memory object file", false);
 
-  auto EFMM = std::make_unique<ExecutableFileMemoryManager>(*BC);
-  EFMM->setNewSecPrefix(getNewSecPrefix());
-  EFMM->setOrgSecPrefix(getOrgSecPrefix());
-
-  Linker = std::make_unique<JITLinkLinker>(*BC, std::move(EFMM));
+  Linker = createLinker();
   Linker->loadObject(ObjectMemBuffer->getMemBufferRef(),
                      [this](auto MapSection) { mapFileSections(MapSection); });
 
