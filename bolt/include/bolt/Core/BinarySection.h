@@ -113,8 +113,7 @@ class BinarySection {
     return cantFail(Section.getName());
   }
   static StringRef getContentsOrQuit(SectionRef Section) {
-    if (Section.getObject()->isELF() &&
-        ELFSectionRef(Section).getType() == ELF::SHT_NOBITS)
+    if (Section.isVirtual())
       return StringRef();
 
     Expected<StringRef> ContentsOrErr = Section.getContents();
@@ -131,6 +130,9 @@ class BinarySection {
   /// has been reordered.  The relocation offsets will be modified to
   /// reflect the new data locations.
   RelocationSetType reorderRelocations(bool Inplace) const;
+
+  void initFromELF();
+  void initFromMachO();
 
   /// Set output info for this section.
   void update(uint8_t *NewData, uint64_t NewSize, unsigned NewAlignment,
@@ -154,22 +156,7 @@ public:
         PendingRelocations(Section.PendingRelocations), OutputName(Name.str()),
         SectionNumber(++Count) {}
 
-  BinarySection(BinaryContext &BC, SectionRef Section)
-      : BC(BC), Name(getName(Section)), Section(Section),
-        Contents(getContentsOrQuit(Section)), Address(Section.getAddress()),
-        Size(Section.getSize()), Alignment(Section.getAlignment().value()),
-        OutputName(Name), SectionNumber(++Count) {
-    if (isELF()) {
-      ELFType = ELFSectionRef(Section).getType();
-      ELFFlags = ELFSectionRef(Section).getFlags();
-      InputFileOffset = ELFSectionRef(Section).getOffset();
-    } else if (isMachO()) {
-      auto *O = cast<MachOObjectFile>(Section.getObject());
-      InputFileOffset =
-          O->is64Bit() ? O->getSection64(Section.getRawDataRefImpl()).offset
-                       : O->getSection(Section.getRawDataRefImpl()).offset;
-    }
-  }
+  BinarySection(BinaryContext &BC, SectionRef Section);
 
   // TODO: pass Data as StringRef/ArrayRef? use StringRef::copy method.
   BinarySection(BinaryContext &BC, const Twine &Name, uint8_t *Data,

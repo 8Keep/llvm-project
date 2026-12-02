@@ -279,7 +279,7 @@ void MachORewriteInstance::discoverFileObjects() {
     if (!FunctionData) {
       errs() << "BOLT-ERROR: corresponding section is non-executable or "
              << "empty for function " << Function << '\n';
-      continue;
+      exit(1);
     }
 
     // Treat zero-sized functions as non-simple ones.

@@ -38,6 +38,64 @@ void BinarySection::addDynamicRelocation(const Relocation &Reloc) {
   DynamicRelocations.emplace(Reloc);
 }
 
+BinarySection::BinarySection(BinaryContext &BC, SectionRef Section)
+    : BC(BC), Name(getName(Section)), Section(Section),
+      Contents(getContentsOrQuit(Section)), Address(Section.getAddress()),
+      Size(Section.getSize()), Alignment(Section.getAlignment().value()),
+      OutputName(Name), SectionNumber(++Count) {
+  if (Section.getObject()->isELF())
+    initFromELF();
+  else if (isa<MachOObjectFile>(Section.getObject()))
+    initFromMachO();
+}
+
+void BinarySection::initFromELF() {
+  ELFSectionRef ELFSection(Section);
+  ELFType = ELFSection.getType();
+  ELFFlags = ELFSection.getFlags();
+  InputFileOffset = ELFSection.getOffset();
+}
+
+void BinarySection::initFromMachO() {
+  const auto *MachO = cast<MachOObjectFile>(Section.getObject());
+  const DataRefImpl Ref = Section.getRawDataRefImpl();
+  InputFileOffset = MachO->is64Bit() ? MachO->getSection64(Ref).offset
+                                     : MachO->getSection(Ref).offset;
+
+  ELFType = Section.isVirtual() ? ELF::SHT_NOBITS : ELF::SHT_PROGBITS;
+  ELFFlags = ELF::SHF_ALLOC;
+  if (Section.isText())
+    ELFFlags |= ELF::SHF_EXECINSTR;
+
+  // Contents of a section can change at run time if its segment is writable
+  // or the program may make it writable: the maximum protection of the
+  // segment limits what mprotect() allows later. This includes segments that
+  // dyld makes read-only once it has applied fixups.
+  const StringRef SegmentName = MachO->getSectionFinalSegmentName(Ref);
+  auto isSegment = [&](const char *Name, size_t MaxSize) {
+    return StringRef(Name, strnlen(Name, MaxSize)) == SegmentName;
+  };
+  for (const MachOObjectFile::LoadCommandInfo &LC : MachO->load_commands()) {
+    uint32_t Prot;
+    if (LC.C.cmd == MachO::LC_SEGMENT_64) {
+      const MachO::segment_command_64 Seg = MachO->getSegment64LoadCommand(LC);
+      if (!isSegment(Seg.segname, sizeof(Seg.segname)))
+        continue;
+      Prot = Seg.initprot | Seg.maxprot;
+    } else if (LC.C.cmd == MachO::LC_SEGMENT) {
+      const MachO::segment_command Seg = MachO->getSegmentLoadCommand(LC);
+      if (!isSegment(Seg.segname, sizeof(Seg.segname)))
+        continue;
+      Prot = Seg.initprot | Seg.maxprot;
+    } else {
+      continue;
+    }
+    if (Prot & MachO::VM_PROT_WRITE)
+      ELFFlags |= ELF::SHF_WRITE;
+    break;
+  }
+}
+
 bool BinarySection::isELF() const { return BC.isELF(); }
 
 bool BinarySection::isMachO() const { return BC.isMachO(); }
