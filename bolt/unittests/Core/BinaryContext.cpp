@@ -7,6 +7,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "bolt/Core/BinaryContext.h"
+#include "../../lib/Rewrite/FunctionSelection.h"
+#include "bolt/Core/BinaryFunction.h"
 #include "bolt/Rewrite/RewriteInstance.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/BinaryFormat/ELF.h"
@@ -284,4 +286,20 @@ TEST_P(BinaryContextTester, BaseAddressSegmentsSmallerThanAlignment) {
       BC->getBaseAddressForMapping(0xaaaaaaab1000, 0x1000);
   ASSERT_TRUE(BaseAddress.has_value());
   ASSERT_EQ(*BaseAddress, 0xaaaaaaaa0000ULL);
+}
+
+TEST_P(BinaryContextTester, SelectPseudoFunction) {
+  BinarySection &Text = BC->registerOrUpdateSection(
+      ".text", ELF::SHT_PROGBITS, ELF::SHF_EXECINSTR | ELF::SHF_ALLOC);
+  BinaryFunction &Pseudo = *BC->createBinaryFunction("stub", Text, 0x1000, 4);
+  Pseudo.setPseudo(true);
+  ASSERT_TRUE(Pseudo.isSimple());
+  ASSERT_FALSE(Pseudo.hasExternalRefRelocations());
+
+  FunctionSelection::fromCommandLine(*BC, nullptr).selectPrimaryFunctions(*BC);
+
+  // Ignore the pseudo function without making it non-simple.
+  EXPECT_TRUE(Pseudo.isIgnored());
+  EXPECT_TRUE(Pseudo.hasExternalRefRelocations());
+  EXPECT_TRUE(Pseudo.isSimple());
 }
