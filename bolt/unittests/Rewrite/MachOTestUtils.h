@@ -22,6 +22,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -78,6 +79,7 @@ public:
   const Segment *findSegment(StringRef Name) const;
   const MachO::section_64 *findSection(StringRef Segment,
                                        StringRef Section) const;
+
   /// Offset and size that the linkedit data command \p Cmd refers to.
   std::optional<MachO::linkedit_data_command> linkEditData(uint32_t Cmd) const;
   /// The bytes \p Cmd refers to; empty without such a command.
@@ -85,6 +87,8 @@ public:
 
   /// Address of the Mach-O header: where __TEXT starts.
   uint64_t imageBase() const;
+  /// File offset of \p Address if it has file contents.
+  std::optional<uint64_t> fileOffsetOf(uint64_t Address) const;
 };
 
 /// Convert a YAML description with yaml2obj. Returns null after reporting a
@@ -94,6 +98,130 @@ std::unique_ptr<TestImage> imageFromYAML(StringRef YAML, StringRef Name);
 /// Load the YAML description Inputs/<Name>. Returns null after reporting a
 /// test failure.
 std::unique_ptr<TestImage> loadFixture(StringRef Name);
+
+//===----------------------------------------------------------------------===//
+// Synthetic images
+//===----------------------------------------------------------------------===//
+
+/// Positions of the parts of a synthetic image.
+struct ImageLayout {
+  uint64_t PageSize;
+  uint64_t ImageBase;
+  uint64_t EndOfCommands;
+  uint64_t TextOffset;
+  uint64_t TextSize;
+  uint64_t UnwindInfoOffset;
+  uint64_t EHFrameOffset;
+  /// End of the contents of the last section of __TEXT.
+  uint64_t TextSectionsEnd;
+  uint64_t TextSegmentSize;
+  uint64_t DataAddress;
+  uint64_t DataOffset;
+  uint64_t LinkEditAddress;
+  uint64_t LinkEditOffset;
+  /// Offset of ImageSpec::UnclaimedLinkEditBytes.
+  uint64_t UnclaimedOffset;
+  /// Number of the segments and of their sections.
+  unsigned NumSegments;
+  unsigned NumSections;
+  /// Symbol counts: local, external defined, undefined.
+  unsigned NumLocals;
+  unsigned NumExternals;
+  unsigned NumUndefined;
+  /// Addresses of the three functions.
+  std::vector<uint64_t> Functions;
+};
+
+/// Description of a small image whose layout a test controls. Sizes and gaps
+/// are multiples of 8.
+///
+/// Segments: __PAGEZERO (executables only), __TEXT with __text,
+/// [__unwind_info], [__eh_frame]; __DATA with __got (4 pointers) and __data
+/// (4 pointers); [__BOLT]; __LINKEDIT. There are three functions of 16 bytes
+/// at the start of __text, two imported symbols bound at three locations and
+/// three rebased pointers.
+struct ImageSpec {
+  uint32_t FileType = MachO::MH_EXECUTE;
+
+  /// Unused bytes between the load commands and __text.
+  uint64_t HeaderPad = 0x200;
+  /// Size of __TEXT in the file and in memory; 0 stands for one page.
+  uint64_t TextSegmentSize = 0;
+  /// Size of __unwind_info; 0 leaves the section out.
+  uint64_t UnwindInfoSize = 0x80;
+  /// Unused bytes between __unwind_info and what follows it.
+  uint64_t UnwindInfoGap = 0;
+  /// Size of __eh_frame, the section after __unwind_info; 0 leaves it out.
+  uint64_t EHFrameSize = 0x40;
+  /// Unused bytes between the last section of __TEXT and the end of the
+  /// segment. __text takes what remains.
+  uint64_t TextSlack = 0x400;
+
+  /// LC_DYLD_CHAINED_FIXUPS and LC_DYLD_EXPORTS_TRIE, or LC_DYLD_INFO_ONLY.
+  bool ChainedFixups = true;
+  /// For LC_DYLD_INFO_ONLY, use these export trie bytes instead of the default.
+  std::optional<std::string> ExportTrie;
+  bool HasUUID = true;
+  bool HasFunctionStarts = true;
+  bool HasSourceVersion = false;
+  enum { NoDataInCode, EmptyDataInCode, OneDataInCodeEntry };
+  int DataInCode = NoDataInCode;
+  bool HasSplitInfo = false;
+  /// Emit __DATA_CONST instead of __DATA, with these segment flags.
+  std::optional<uint32_t> DataConstFlags;
+  bool HasCodeSignDRs = false;
+  /// Tool entries of LC_BUILD_VERSION.
+  unsigned NumBuildTools = 1;
+  uint32_t Platform = MachO::PLATFORM_MACOS;
+  bool Signed = true;
+
+  /// Return the bytes of load commands to add before
+  /// LC_FUNCTION_STARTS. Called twice: to learn the sizes of the commands,
+  /// which must not depend on the layout, and then with the final layout.
+  std::function<std::vector<std::string>(const ImageLayout &)> ExtraCommands;
+
+  /// Symbols that a linker leaves for the debugger (stabs) before the
+  /// other local symbols.
+  bool HasStabs = false;
+
+  /// maxprot of every segment that has contents; 0 stands for the initial
+  /// protection.
+  uint32_t MaxProt = 0;
+
+  /// Put the function starts after the data in code entries in __LINKEDIT.
+  bool FunctionStartsAfterDataInCode = false;
+  /// Bytes that no load command refers to, before the symbol table.
+  std::string UnclaimedLinkEditBytes;
+  /// Bytes after the end of __LINKEDIT.
+  std::string TrailingBytes;
+
+  // Things the writer has to reject.
+  /// A one page __BOLT segment before __LINKEDIT.
+  bool HasBoltSegment = false;
+  /// A segment after __LINKEDIT, in the file and in memory.
+  bool HasSegmentAfterLinkEdit = false;
+  /// A section header in __LINKEDIT for the first 8 bytes of
+  /// UnclaimedLinkEditBytes.
+  bool LinkEditHasSection = false;
+  /// A table of contents with one entry (LC_DYSYMTAB tocoff, ntoc).
+  bool HasTableOfContents = false;
+  /// A relocation of __data (reloff, nreloc).
+  bool HasSectionRelocation = false;
+};
+
+/// Build the image \p Spec describes. \p Layout, if given, receives where
+/// things were placed.
+std::string buildImage(const ImageSpec &Spec, ImageLayout *Layout = nullptr);
+
+/// Bytes of a linkedit_data_command, encryption_info_command_64 and other
+/// small load commands for ImageSpec::ExtraCommands.
+std::string makeCommand(uint32_t Cmd, ArrayRef<uint32_t> Fields);
+/// LC_RPATH with \p Path.
+std::string makeRPathCommand(StringRef Path);
+
+//===----------------------------------------------------------------------===//
+// __LINKEDIT
+//===----------------------------------------------------------------------===//
 
 /// An entry of the symbol table.
 struct Symbol {
@@ -107,6 +235,63 @@ struct Symbol {
 
 Expected<std::vector<Symbol>> readSymbols(const TestImage &Image);
 Expected<std::vector<uint32_t>> readIndirectSymbols(const TestImage &Image);
+
+/// Addresses listed by LC_FUNCTION_STARTS.
+Expected<std::vector<uint64_t>> readFunctionStarts(const TestImage &Image);
+/// The canonical contents of LC_FUNCTION_STARTS for \p Addresses (sorted, no
+/// duplicates): ULEB128 deltas, a zero byte, zeros up to a multiple of 8.
+std::string encodeFunctionStarts(ArrayRef<uint64_t> Addresses,
+                                 uint64_t ImageBase);
+
+//===----------------------------------------------------------------------===//
+// Fixups
+//===----------------------------------------------------------------------===//
+
+/// The contents of LC_DYLD_CHAINED_FIXUPS.
+struct ChainedFixups {
+  MachO::dyld_chained_fixups_header Header;
+  /// seg_count and seg_info_offset of dyld_chained_starts_in_image.
+  std::vector<uint32_t> SegInfoOffsets;
+  /// Bytes of each dyld_chained_starts_in_segment; empty for a segment
+  /// without one.
+  std::vector<std::string> SegInfos;
+  /// Offset of each dyld_chained_starts_in_segment from the start of the
+  /// data, 0 for a segment without one.
+  std::vector<uint64_t> SegInfoPositions;
+  /// Bytes of the imports table.
+  std::string Imports;
+  /// The symbol strings up to the end of the last name that an import
+  /// uses.
+  std::string Symbols;
+  /// One line for each import: library ordinal, weak flag, addend, name.
+  std::vector<std::string> ImportDescriptions;
+  /// One line for each fixup, found by walking the chains in the segments:
+  /// its address and what it rebases to or binds to.
+  std::vector<std::string> Fixups;
+};
+
+/// Decode the chained fixups of \p Image: the tables in __LINKEDIT and the
+/// chains in the data segments. Supports the pointer formats of 64-bit user
+/// space images that are not arm64e.
+Expected<ChainedFixups> readChainedFixups(const TestImage &Image);
+
+/// One line for each entry of the rebase, bind, lazy bind and weak bind
+/// opcodes, of the export trie and of the chained fixups, decoded by
+/// llvm::object.
+struct DyldTables {
+  std::vector<std::string> Rebases;
+  std::vector<std::string> Binds;
+  std::vector<std::string> LazyBinds;
+  std::vector<std::string> WeakBinds;
+  std::vector<std::string> Exports;
+  std::vector<std::string> ChainedFixups;
+};
+
+Expected<DyldTables> readDyldTables(const TestImage &Image);
+
+//===----------------------------------------------------------------------===//
+// Code signature
+//===----------------------------------------------------------------------===//
 
 /// The contents of an embedded signature.
 struct CodeSignature {
