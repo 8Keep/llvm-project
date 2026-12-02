@@ -15,8 +15,8 @@
 
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/Linker.h"
-#include "bolt/Core/ParallelUtilities.h"
 #include "bolt/Rewrite/MetadataManager.h"
+#include "bolt/Rewrite/RewriteInstanceBase.h"
 #include "bolt/Utils/NameResolver.h"
 #include "llvm/MC/StringTableBuilder.h"
 #include "llvm/Object/ELFObjectFile.h"
@@ -39,14 +39,12 @@ namespace bolt {
 class BoltAddressTranslation;
 class CFIReaderWriter;
 class DWARFRewriter;
-class JITLinkLinker;
-class ProfileReaderBase;
 
 /// This class encapsulates all data necessary to carry on binary reading,
 /// disassembly, CFG building, BB reordering (among other binary-level
 /// optimizations) and rewriting. It also has the logic to coordinate such
 /// events.
-class RewriteInstance {
+class RewriteInstance : public RewriteInstanceBase {
 public:
   // This constructor has complex initialization that can fail during
   // construction. Constructors can’t return errors, so clients must test \p Err
@@ -77,22 +75,8 @@ public:
   /// to fold identical functions.
   void compare(RewriteInstance &RI2);
 
-  /// Return binary context.
-  const BinaryContext &getBinaryContext() const { return *BC; }
-
   /// Return total score of all functions for this instance.
   uint64_t getTotalScore() const { return BC->TotalScore; }
-
-  /// Return the name of the input file.
-  StringRef getInputFilename() const {
-    assert(InputFile && "cannot have an instance without a file");
-    return InputFile->getFileName();
-  }
-
-  /// If this instance uses a profile, return appropriate profile reader.
-  const ProfileReaderBase *getProfileReader() const {
-    return ProfileReader.get();
-  }
 
 private:
   /// Populate array of binary functions and other objects of interest
@@ -163,17 +147,11 @@ private:
   void handleRelocation(const object::SectionRef &RelocatedSection,
                         const RelocationRef &Rel);
 
-  /// Collect functions that are specified to be bumped.
-  void selectFunctionsToPrint();
-
   /// Mark functions that are not meant for processing as ignored.
   void selectFunctionsToProcess();
 
   /// Read information from debug sections.
   void readDebugInfo();
-
-  Error multipleProfilesError(StringRef Filename) const;
-  void setProfileReader(StringRef Filename);
 
   /// Read profile data without having disassembled functions available.
   void preprocessProfileData();
@@ -187,12 +165,9 @@ private:
   /// BinaryFunction object, preparing all information necessary for binary
   /// optimization.
   void disassembleFunctions();
-  void postProcessEntryPoints();
   void readExceptionTable(BinaryFunction &Function);
 
   void buildFunctionsCFG();
-  void buildCFGs(const ParallelUtilities::WorkFuncWithAllocTy &WorkFun,
-                 bool ForceSequential);
 
   void postProcessFunctions();
 
@@ -208,9 +183,6 @@ private:
   /// addresses and link the object file, resolving all relocations and
   /// performing final relaxation.
   void emitAndLink();
-
-  void saveObject(StringRef ObjectBuffer);
-  std::unique_ptr<JITLinkLinker> createLinker();
 
   /// Process metadata in sections before functions are discovered.
   void processSectionMetadata();
@@ -246,9 +218,6 @@ private:
 
   /// Map the rest of allocatable sections.
   void mapAllocatableSections(BOLTLinker::SectionMapper MapSection);
-
-  /// Update output object's values based on the final \p Layout.
-  void updateOutputValues(const BOLTLinker &Linker);
 
   /// Rewrite back all functions (hopefully optimized) that fit in the original
   /// memory footprint for that function. If the function is now larger and does
@@ -471,18 +440,6 @@ private:
   /// Alignment value used for .eh_frame_hdr.
   static constexpr uint64_t EHFrameHdrAlign = 4;
 
-  /// Sections created by BOLT will have an internal name that starts with the
-  /// following prefix. Note that the prefix is used for a section lookup
-  /// internally and the section name in the output might be different.
-  static StringRef getNewSecPrefix() { return ".bolt.new"; }
-
-  /// String to be added before the original section name.
-  ///
-  /// When BOLT creates a new section with the same name as the one in the
-  /// input file, it may need to preserve the original section. This prefix
-  /// will be added to the name of the original section.
-  static StringRef getOrgSecPrefix() { return ".bolt.org"; }
-
   /// Section name used for extra BOLT code in addition to .text.
   static StringRef getBOLTTextSectionName() { return ".bolt.text"; }
 
@@ -504,11 +461,7 @@ private:
   /// Command line args used to process binary.
   const int Argc;
   const char *const *Argv;
-  StringRef ToolPath;
 
-  std::unique_ptr<ProfileReaderBase> ProfileReader;
-
-  std::unique_ptr<BinaryContext> BC;
   std::unique_ptr<CFIReaderWriter> CFIRdWrt;
 
   // Run ExecutionEngine linker with custom memory manager and symbol resolver.

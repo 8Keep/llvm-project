@@ -8,7 +8,6 @@
 
 #include "bolt/Rewrite/RewriteInstance.h"
 #include "FunctionSelection.h"
-#include "bolt/Core/AddressMap.h"
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryEmitter.h"
 #include "bolt/Core/BinaryFunction.h"
@@ -25,12 +24,9 @@
 #include "bolt/Passes/ReorderFunctions.h"
 #include "bolt/Profile/BoltAddressTranslation.h"
 #include "bolt/Profile/DataAggregator.h"
-#include "bolt/Profile/DataReader.h"
-#include "bolt/Profile/YAMLProfileReader.h"
 #include "bolt/Profile/YAMLProfileWriter.h"
 #include "bolt/Rewrite/BinaryPassManager.h"
 #include "bolt/Rewrite/DWARFRewriter.h"
-#include "bolt/Rewrite/ExecutableFileMemoryManager.h"
 #include "bolt/Rewrite/JITLinkLinker.h"
 #include "bolt/Rewrite/MetadataRewriters.h"
 #include "bolt/RuntimeLibs/HugifyRuntimeLibrary.h"
@@ -100,8 +96,6 @@ extern cl::opt<bool> LargeCodeModel;
 extern cl::opt<bool> Lite;
 extern cl::opt<unsigned> PercentileForProfileQualityCheck;
 extern cl::opt<bool> PrintDynoStats;
-extern cl::list<std::string> PrintOnly;
-extern cl::opt<std::string> PrintOnlyFile;
 extern cl::list<std::string> ReorderData;
 extern cl::opt<bolt::ReorderFunctions::ReorderType> ReorderFunctions;
 extern cl::opt<bool> SimplifyRODataLoads;
@@ -423,8 +417,8 @@ RewriteInstance::RewriteInstance(ELFObjectFileBase *File, const int Argc,
                                  const char *const *Argv, StringRef ToolPath,
                                  raw_ostream &Stdout, raw_ostream &Stderr,
                                  Error &Err)
-    : InputFile(File), Argc(Argc), Argv(Argv), ToolPath(ToolPath),
-      SHStrTab(StringTableBuilder::ELF) {
+    : RewriteInstanceBase(File, ToolPath, Stdout, Stderr), InputFile(File),
+      Argc(Argc), Argv(Argv), SHStrTab(StringTableBuilder::ELF) {
   ErrorAsOutParameter EAO(&Err);
   if (!isa<ELF64LEObjectFile>(InputFile) &&
       !isa<ELF32LEObjectFile>(InputFile)) {
@@ -440,11 +434,6 @@ RewriteInstance::RewriteInstance(ELFObjectFileBase *File, const int Argc,
               "detected\n";
     IsPIC = true;
   }
-
-  // Make sure we don't miss any output on core dumps.
-  Stdout.SetUnbuffered();
-  Stderr.SetUnbuffered();
-  LLVM_DEBUG(dbgs().SetUnbuffered());
 
   // Read RISCV subtarget features from input file
   std::unique_ptr<SubtargetFeatures> Features;
@@ -498,21 +487,6 @@ RewriteInstance::RewriteInstance(ELFObjectFileBase *File, const int Argc,
 
 RewriteInstance::~RewriteInstance() {}
 
-Error RewriteInstance::multipleProfilesError(StringRef Filename) const {
-  // Already exists
-  return make_error<StringError>(Twine("multiple profiles specified: ") +
-                                     ProfileReader->getFilename() + " and " +
-                                     Filename,
-                                 inconvertibleErrorCode());
-}
-
-void RewriteInstance::setProfileReader(StringRef Filename) {
-  if (YAMLProfileReader::isYAML(Filename))
-    ProfileReader = std::make_unique<YAMLProfileReader>(Filename);
-  else
-    ProfileReader = std::make_unique<DataReader>(Filename);
-}
-
 Error RewriteInstance::setProfile(StringRef Filename) {
   if (!sys::fs::exists(Filename))
     return errorCodeToError(make_error_code(errc::no_such_file_or_directory));
@@ -535,24 +509,6 @@ Error RewriteInstance::setProfile(StringRef Filename) {
     setProfileReader(Filename);
 
   return Error::success();
-}
-
-/// Return true if the function \p BF should be disassembled.
-static bool shouldDisassemble(const BinaryFunction &BF) {
-
-  const BinaryContext &BC = BF.getBinaryContext();
-  // Disassemble PLT functions for BTI binaries to check if they need landing
-  // pads when targeting them in LongJmp.
-  if (BC.usesBTI() && BF.isPLTFunction())
-    return true;
-
-  if (BF.isPseudo())
-    return false;
-
-  if (opts::processAllFunctions())
-    return true;
-
-  return !BF.isIgnored();
 }
 
 static void createRISCVIFuncResolverFunctions(BinaryContext &BC) {
@@ -3700,10 +3656,6 @@ static BinaryFunction *getInitFunctionIfStaticBinary(BinaryContext &BC) {
   return BC.getBinaryFunctionAtAddress(BD->getAddress());
 }
 
-void RewriteInstance::selectFunctionsToPrint() {
-  populateFunctionNames(opts::PrintOnlyFile, opts::PrintOnly);
-}
-
 static void selectFunctionFragments(BinaryContext &BC,
                                     const FunctionSelection &Selection,
                                     uint64_t NumFunctionsToProcess) {
@@ -4014,22 +3966,6 @@ void RewriteInstance::disassembleFunctions() {
   CFIRdWrt->releaseFrameData();
 }
 
-void RewriteInstance::postProcessEntryPoints() {
-  for (auto &BFI : BC->getBinaryFunctions()) {
-    BinaryFunction &Function = BFI.second;
-
-    if (!shouldDisassemble(Function))
-      continue;
-
-    Function.validateInternalBranches();
-    Function.postProcessEntryPoints();
-    Function.postProcessJumpTables();
-  }
-
-  BC->clearJumpTableTempData();
-  BC->adjustCodePadding();
-}
-
 void RewriteInstance::readExceptionTable(BinaryFunction &Function) {
   ErrorOr<BinarySection &> LSDASection =
       BC->getSectionForAddress(Function.getLSDAAddress());
@@ -4065,24 +4001,6 @@ void RewriteInstance::buildFunctionsCFG() {
       };
 
   buildCFGs(WorkFun, opts::SequentialDisassembly || opts::PrintAll);
-}
-
-void RewriteInstance::buildCFGs(
-    const ParallelUtilities::WorkFuncWithAllocTy &WorkFun,
-    bool ForceSequential) {
-  // Create annotation indices to allow lock-free execution
-  BC->MIB->getOrCreateAnnotationIndex("JTIndexReg");
-  BC->MIB->getOrCreateAnnotationIndex("NOP");
-
-  ParallelUtilities::PredicateTy SkipPredicate = [&](const BinaryFunction &BF) {
-    return !shouldDisassemble(BF) || !BF.isSimple();
-  };
-
-  ParallelUtilities::runOnEachFunctionWithUniqueAllocId(
-      *BC, ParallelUtilities::SchedulingPolicy::SP_INST_LINEAR, WorkFun,
-      SkipPredicate, "disassembleFunctions-buildCFG", ForceSequential);
-
-  BC->postProcessSymbolTable();
 }
 
 void RewriteInstance::postProcessFunctions() {
@@ -4197,27 +4115,6 @@ void RewriteInstance::preregisterSections() {
                               ROFlags);
   BC->registerOrUpdateSection(getNewSecPrefix() + ".rodata.cold",
                               ELF::SHT_PROGBITS, ROFlags);
-}
-
-void RewriteInstance::saveObject(StringRef ObjectBuffer) {
-  SmallString<128> OutObjectPath;
-  sys::fs::getPotentiallyUniqueTempFileName("output", "o", OutObjectPath);
-  std::error_code EC;
-  raw_fd_ostream FOS(OutObjectPath, EC);
-  check_error(EC, "cannot create output object file");
-  FOS << ObjectBuffer;
-  BC->outs()
-      << "BOLT-INFO: intermediary output object file saved for debugging "
-         "purposes: "
-      << OutObjectPath << "\n";
-}
-
-std::unique_ptr<JITLinkLinker> RewriteInstance::createLinker() {
-  auto EFMM = std::make_unique<ExecutableFileMemoryManager>(*BC);
-  EFMM->setNewSecPrefix(getNewSecPrefix());
-  EFMM->setOrgSecPrefix(getOrgSecPrefix());
-
-  return std::make_unique<JITLinkLinker>(*BC, std::move(EFMM));
 }
 
 void RewriteInstance::emitAndLink() {
@@ -4778,14 +4675,6 @@ void RewriteInstance::mapAllocatableSections(
         NextAvailableAddress = LastNextAvailableAddress;
     }
   }
-}
-
-void RewriteInstance::updateOutputValues(const BOLTLinker &Linker) {
-  if (std::optional<AddressMap> Map = AddressMap::parse(*BC))
-    BC->setIOAddressMap(std::move(*Map));
-
-  for (BinaryFunction *Function : BC->getAllBinaryFunctions())
-    Function->updateOutputValues(Linker);
 }
 
 void RewriteInstance::updateSegmentInfo() {
