@@ -344,6 +344,11 @@ void LongJmpPass::tentativeBBLayout(const BinaryFunction &Func) {
   const BinaryContext &BC = Func.getBinaryContext();
   uint64_t HotDot = HotAddresses[&Func];
   uint64_t ColdDot = ColdAddresses[&Func];
+  // See BinaryEmitter::emitFunctionBody() for what precedes the code of a
+  // fragment.
+  for (const FunctionFragment &FF : Func.getLayout().getSplitFragments())
+    if (Func.hasLandingPadPadding(FF))
+      ColdDot += BC.MIB->getTrapFillValue().size();
   bool Cold = false;
   for (const BinaryBasicBlock *BB : Func.getLayout().blocks()) {
     if (Cold || BB->isCold()) {

@@ -289,6 +289,47 @@ TEST_P(BinaryContextTester, CodeMovementMode) {
   EXPECT_FALSE(BC->usesInputRelocations());
 }
 
+TEST_P(BinaryContextTester, ExceptionTableConstraints) {
+  BC->initializeTarget(std::unique_ptr<MCPlusBuilder>(createMCPlusBuilder(
+      GetParam(), BC->MIA.get(), BC->MII.get(), BC->MRI.get(), BC->STI.get())));
+  EXPECT_FALSE(BC->getExceptionTableConstraints().LandingPadsInOwnFragment);
+  EXPECT_FALSE(BC->getExceptionTableConstraints().TableForEveryFragment);
+
+  // A function with an exception table, split into a fragment with a call
+  // and a fragment that starts with the landing pad and has no call site.
+  BinaryFunction *BF = BC->createInjectedBinaryFunction("BF", true);
+  BinaryBasicBlock *EntryBB = BF->addBasicBlock();
+  BinaryBasicBlock *LandingPadBB = BF->addBasicBlock();
+  MCInst Call;
+  BC->MIB->createCall(Call, BF->getSymbol(), BC->Ctx.get());
+  BC->MIB->addEHInfo(Call, MCPlus::MCLandingPad(LandingPadBB->getLabel(), 0));
+  EntryBB->addInstruction(Call);
+  BF->recomputeLandingPads();
+  ASSERT_TRUE(LandingPadBB->isLandingPad());
+  LandingPadBB->setFragmentNum(FragmentNum::cold());
+  BF->getLayout().update({EntryBB, LandingPadBB});
+  BF->setLSDAAddress(0x1000);
+  const FunctionFragment &Main = BF->getLayout().getMainFragment();
+  const FunctionFragment &Cold =
+      BF->getLayout().getFragment(FragmentNum::cold());
+  ASSERT_TRUE(Cold.isSplitFragment());
+
+  EXPECT_FALSE(BF->hasLandingPadPadding(Main));
+  EXPECT_FALSE(BF->hasLandingPadPadding(Cold));
+  EXPECT_EQ(BF->getLSDASymbol(FragmentNum::cold()), nullptr);
+
+  ExceptionTableConstraints Constraints;
+  Constraints.LandingPadsInOwnFragment = true;
+  BC->setExceptionTableConstraints(Constraints);
+  EXPECT_FALSE(BF->hasLandingPadPadding(Main));
+  EXPECT_TRUE(BF->hasLandingPadPadding(Cold));
+  EXPECT_EQ(BF->getLSDASymbol(FragmentNum::cold()), nullptr);
+
+  Constraints.TableForEveryFragment = true;
+  BC->setExceptionTableConstraints(Constraints);
+  EXPECT_NE(BF->getLSDASymbol(FragmentNum::cold()), nullptr);
+}
+
 TEST_P(BinaryContextTester, BaseAddress) {
   // Check that  base address calculation is correct for a binary with the
   // following segment layout:

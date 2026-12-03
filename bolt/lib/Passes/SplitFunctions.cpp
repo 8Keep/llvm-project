@@ -930,12 +930,22 @@ void SplitFunctions::splitFunction(BinaryFunction &BF, SplitStrategy &S) {
         // landing pad fragment.
         BF.setLPFragment(FF.getFragmentNum(), FF.getFragmentNum());
       } else if (LandingPadFragments.size() == 1) {
+        // The personality routine may not read landing pads that are
+        // relative to another fragment.
+        if (BC.getExceptionTableConstraints().LandingPadsInOwnFragment &&
+            LandingPadFragments.front() != FF.getFragmentNum()) {
+          NeedsTrampolines = true;
+          break;
+        }
         BF.setLPFragment(FF.getFragmentNum(), LandingPadFragments.front());
       } else {
         if (!BC.HasFixedLoadAddress) {
           NeedsTrampolines = true;
           break;
         } else {
+          assert(!BC.getExceptionTableConstraints().LandingPadsInOwnFragment &&
+                 "landing pads in their own fragment need a context without "
+                 "a fixed load address");
           BF.setLPFragment(FF.getFragmentNum(), std::nullopt);
         }
       }

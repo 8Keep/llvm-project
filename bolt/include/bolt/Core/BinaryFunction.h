@@ -2168,7 +2168,11 @@ public:
   MCSymbol *getLSDASymbol(const FragmentNum F) {
     if (F.get() < LSDASymbols.size() && LSDASymbols[F.get()] != nullptr)
       return LSDASymbols[F.get()];
-    if (getCallSites(F).empty())
+    // A fragment without call sites can need a table if the function has
+    // one. See BinaryEmitter::emitLSDA().
+    if (getCallSites(F).empty() &&
+        !(BC.getExceptionTableConstraints().TableForEveryFragment &&
+          getLSDAAddress()))
       return nullptr;
 
     if (F.get() >= LSDASymbols.size())
@@ -2726,10 +2730,26 @@ public:
     return Estimate;
   }
 
+  /// Return true if padding has to be emitted before the code of \p FF: \p FF
+  /// is a split fragment with a landing pad, and the personality routines of
+  /// the input interpret a landing pad as an offset from the start of its
+  /// fragment, where zero means no landing pad
+  /// (ExceptionTableConstraints::LandingPadsInOwnFragment).
+  bool hasLandingPadPadding(const FunctionFragment &FF) const {
+    return BC.getExceptionTableConstraints().LandingPadsInOwnFragment &&
+           FF.isSplitFragment() &&
+           llvm::any_of(FF, [](const BinaryBasicBlock *BB) {
+             return BB->isLandingPad();
+           });
+  }
+
   size_t estimateColdSize() const {
     if (!isSplit())
       return estimateSize();
     size_t Estimate = 0;
+    for (const FunctionFragment &FF : Layout.getSplitFragments())
+      if (hasLandingPadPadding(FF))
+        Estimate += BC.MIB->getTrapFillValue().size();
     for (const BinaryBasicBlock &BB : blocks())
       if (BB.isCold())
         Estimate += BC.computeCodeSize(BB.begin(), BB.end());
