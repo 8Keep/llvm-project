@@ -8,12 +8,24 @@
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld %t.o -o %t.exe
 # RUN: llvm-nm %t.exe | FileCheck %s --check-prefix=SYMBOLS
-# RUN: llvm-bolt %t.exe -o /dev/null -v=2 | FileCheck %s
+# RUN: llvm-bolt %t.exe -o %t.bolt -v=2 | FileCheck %s
+# RUN: llvm-objdump -d --no-show-raw-insn %t.bolt \
+# RUN:   | FileCheck %s --check-prefix=CODE
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
 
 # SYMBOLS: t .Lzero
-# CHECK:     BOLT-INFO: _select is skipped: several unwind entries
-# CHECK:     BOLT-INFO:   1 functions ({{.*}}% of the code) are skipped: several unwind entries
-# CHECK-NOT: are skipped
+
+# CHECK: BOLT-INFO: _select is skipped: several unwind entries
+# CHECK: BOLT-INFO: 1 out of 2 functions ({{.*}}% of the code) were optimized
+
+## The code that stays in place is not changed.
+# CODE:      <_select>:
+# CODE-NEXT:   cbz w0, 0x
+# CODE-NEXT:   mov w0, #0x1
+# CODE-NEXT:   ret
+# CODE:      <.Lzero>:
+# CODE-NEXT:   mov w0, #0x7
+# CODE-NEXT:   ret
 
   .text
   .globl _select

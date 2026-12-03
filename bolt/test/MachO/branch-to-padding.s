@@ -8,7 +8,10 @@
 # RUN: %macho_lld %t.o -o %t.exe
 # RUN: llvm-objdump -d --no-show-raw-insn %t.exe \
 # RUN:   | FileCheck %s --check-prefix=INPUT
-# RUN: llvm-bolt %t.exe -o /dev/null -v=2 2>&1 | FileCheck %s
+# RUN: llvm-bolt %t.exe -o %t.bolt -v=2 2>&1 | FileCheck %s
+# RUN: llvm-objdump -d --no-show-raw-insn %t.bolt \
+# RUN:   | FileCheck %s --check-prefix=CODE
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
 
 # INPUT:      <_conditional>:
 # INPUT-NEXT:   cbz w0, 0x[[#%x,PADDING:]] <_conditional+0xc>
@@ -20,8 +23,14 @@
 
 # CHECK-DAG: BOLT-INFO: _conditional is skipped: branch to the padding that follows it
 # CHECK-DAG: BOLT-INFO: _unconditional is skipped: branch to the padding that follows it
-# CHECK:     BOLT-INFO:   2 functions ({{.*}}% of the code) are skipped: branch to the padding that follows it
-# CHECK-NOT: are skipped
+# CHECK:     BOLT-INFO: 3 out of 5 functions ({{.*}}% of the code) were optimized
+
+# CODE:      <_conditional>:
+# CODE-NEXT:   cbz w0, 0x
+# CODE:      <_seven>:
+# CODE-NEXT:   b 0x{{.*}} <_seven>
+# CODE:      <_unconditional>:
+# CODE-NEXT:   cbnz w0, 0x
 
   .text
 

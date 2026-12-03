@@ -15,10 +15,12 @@
 #define BOLT_LIB_REWRITE_MACHOREWRITEINTERNAL_H
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/Error.h"
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <system_error>
 
@@ -60,6 +62,7 @@ private:
 Error createRejection(const Twine &Message);
 /// Return the rejection for the error \p E of the step \p Step.
 Error createRejection(StringRef Step, Error E);
+
 /// An option, or a value of an option, that the rewriter does not support. \p
 /// Requested says whether the command line requests it.
 struct UnsupportedOption {

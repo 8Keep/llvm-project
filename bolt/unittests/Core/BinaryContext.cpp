@@ -245,6 +245,50 @@ TEST_P(BinaryContextTester,
 
 #endif
 
+TEST_P(BinaryContextTester, SelectPseudoFunction) {
+  BinarySection &Text = BC->registerOrUpdateSection(
+      ".text", ELF::SHT_PROGBITS, ELF::SHF_EXECINSTR | ELF::SHF_ALLOC);
+  BinaryFunction &Pseudo = *BC->createBinaryFunction("stub", Text, 0x1000, 4);
+  Pseudo.setPseudo(true);
+  ASSERT_TRUE(Pseudo.isSimple());
+  ASSERT_FALSE(Pseudo.hasExternalRefRelocations());
+
+  FunctionSelection::fromCommandLine(*BC, nullptr).selectPrimaryFunctions(*BC);
+
+  // Ignore the pseudo function without making it non-simple.
+  EXPECT_TRUE(Pseudo.isIgnored());
+  EXPECT_TRUE(Pseudo.hasExternalRefRelocations());
+  EXPECT_TRUE(Pseudo.isSimple());
+}
+
+TEST_P(BinaryContextTester, CodeMovementMode) {
+  // Code is rewritten in place unless the rewriter selects another mode.
+  EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::InPlace);
+  EXPECT_FALSE(BC->HasRelocations);
+  EXPECT_FALSE(BC->relocatesFunctions());
+  EXPECT_FALSE(BC->usesInputRelocations());
+
+  // Functions get new addresses in the two other modes. Only one of them
+  // has the relocations of the input.
+  BC->setCodeMovementMode(CodeMovementMode::Relocations);
+  EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::Relocations);
+  EXPECT_TRUE(BC->HasRelocations);
+  EXPECT_TRUE(BC->relocatesFunctions());
+  EXPECT_TRUE(BC->usesInputRelocations());
+
+  BC->setCodeMovementMode(CodeMovementMode::EntryRedirect);
+  EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::EntryRedirect);
+  EXPECT_TRUE(BC->HasRelocations);
+  EXPECT_TRUE(BC->relocatesFunctions());
+  EXPECT_FALSE(BC->usesInputRelocations());
+
+  BC->setCodeMovementMode(CodeMovementMode::InPlace);
+  EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::InPlace);
+  EXPECT_FALSE(BC->HasRelocations);
+  EXPECT_FALSE(BC->relocatesFunctions());
+  EXPECT_FALSE(BC->usesInputRelocations());
+}
+
 TEST_P(BinaryContextTester, BaseAddress) {
   // Check that  base address calculation is correct for a binary with the
   // following segment layout:
@@ -306,48 +350,4 @@ TEST_P(BinaryContextTester, BaseAddressSegmentsSmallerThanAlignment) {
       BC->getBaseAddressForMapping(0xaaaaaaab1000, 0x1000);
   ASSERT_TRUE(BaseAddress.has_value());
   ASSERT_EQ(*BaseAddress, 0xaaaaaaaa0000ULL);
-}
-
-TEST_P(BinaryContextTester, SelectPseudoFunction) {
-  BinarySection &Text = BC->registerOrUpdateSection(
-      ".text", ELF::SHT_PROGBITS, ELF::SHF_EXECINSTR | ELF::SHF_ALLOC);
-  BinaryFunction &Pseudo = *BC->createBinaryFunction("stub", Text, 0x1000, 4);
-  Pseudo.setPseudo(true);
-  ASSERT_TRUE(Pseudo.isSimple());
-  ASSERT_FALSE(Pseudo.hasExternalRefRelocations());
-
-  FunctionSelection::fromCommandLine(*BC, nullptr).selectPrimaryFunctions(*BC);
-
-  // Ignore the pseudo function without making it non-simple.
-  EXPECT_TRUE(Pseudo.isIgnored());
-  EXPECT_TRUE(Pseudo.hasExternalRefRelocations());
-  EXPECT_TRUE(Pseudo.isSimple());
-}
-
-TEST_P(BinaryContextTester, CodeMovementMode) {
-  // Code is rewritten in place unless the rewriter selects another mode.
-  EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::InPlace);
-  EXPECT_FALSE(BC->HasRelocations);
-  EXPECT_FALSE(BC->relocatesFunctions());
-  EXPECT_FALSE(BC->usesInputRelocations());
-
-  // Functions get new addresses in the two other modes. Only one of them
-  // has the relocations of the input.
-  BC->setCodeMovementMode(CodeMovementMode::Relocations);
-  EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::Relocations);
-  EXPECT_TRUE(BC->HasRelocations);
-  EXPECT_TRUE(BC->relocatesFunctions());
-  EXPECT_TRUE(BC->usesInputRelocations());
-
-  BC->setCodeMovementMode(CodeMovementMode::EntryRedirect);
-  EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::EntryRedirect);
-  EXPECT_TRUE(BC->HasRelocations);
-  EXPECT_TRUE(BC->relocatesFunctions());
-  EXPECT_FALSE(BC->usesInputRelocations());
-
-  BC->setCodeMovementMode(CodeMovementMode::InPlace);
-  EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::InPlace);
-  EXPECT_FALSE(BC->HasRelocations);
-  EXPECT_FALSE(BC->relocatesFunctions());
-  EXPECT_FALSE(BC->usesInputRelocations());
 }

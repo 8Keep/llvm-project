@@ -1,0 +1,96 @@
+## Check that BOLT rewrites an arm64 Mach-O executable in which a pointer or a
+## label refers to the end of the constants, which is the address of
+## __unwind_info. A pointer one past a constant array has no target section
+## ordinal in either rebase format. An assembly end label, by contrast, is owned
+## by __const. The test checks the actual boundary, so that a linker layout
+## change cannot hide a regression.
+# RUN: split-file %s %t
+## Do not emit linker optimization hints: a relaxed load in the caller
+## would test a PC-relative literal load instead of the data pointer.
+# DEFINE: %{no_loh} = -mllvm -aarch64-enable-collect-loh=false
+# DEFINE: %{cc} = %clang %macho_cflags -O2 %{no_loh} -c
+# DEFINE: %{ld} = %macho_lld_nopad -headerpad 0x4000
+# DEFINE: %{apple} = xcrun --sdk macosx cc -arch arm64 -mmacosx-version-min=13.0 -O2 %{no_loh} -Wl,-headerpad,0x4000
+# RUN: %{cc} %t/endptr-main.c -o %t/main.o
+# RUN: %{cc} %t/endptr-table.c -o %t/table.o
+# RUN: %{cc} %t/nostr.c -o %t/nostr.o
+# RUN: %{cc} %t/endlabel-main.c -o %t/count.o
+# RUN: %clang %macho_cflags -c %t/endlabel.s -o %t/label.o
+# RUN: %{ld} -fixup_chains %t/main.o %t/table.o -o %t/ptr
+# RUN: %{ld} -no_fixup_chains %t/main.o %t/table.o -o %t/classic
+# RUN: %{ld} %t/nostr.o -o %t/nostr
+# RUN: %{ld} %t/count.o %t/label.o -o %t/label
+# DEFINE: %{input} = %t/ptr
+# DEFINE: %{check} = llvm-objdump --macho --section-headers %{input} | FileCheck %s --check-prefix=BOUNDARY && \
+# DEFINE:   %macho_bolt %{input} --lite=0 -o %{input}.bolt | FileCheck %s --check-prefix=MOVED
+# RUN: %{check}
+# REDEFINE: %{input} = %t/classic
+# RUN: %{check}
+# REDEFINE: %{input} = %t/nostr
+# RUN: %{check}
+# REDEFINE: %{input} = %t/label
+# RUN: %{check}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ \
+# RUN:   %t/ptr.bolt && %t/classic.bolt && %t/nostr.bolt && %t/label.bolt %}
+
+## Apple's compiler and linker, real libSystem, and execution of each pair.
+# REDEFINE: %{input} = %t/ptr.apple
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ \
+# RUN:   %{apple} %t/endptr-main.c %t/endptr-table.c -o %{input} && %{check} && %{input} && %{input}.bolt %}
+# REDEFINE: %{input} = %t/nostr.apple
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ \
+# RUN:   %{apple} %t/nostr.c -o %{input} && %{check} && %{input} && %{input}.bolt %}
+# REDEFINE: %{input} = %t/label.apple
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ \
+# RUN:   %{apple} %t/endlabel-main.c %t/endlabel.s -o %{input} && %{check} && %{input} && %{input}.bolt %}
+
+# BOUNDARY: __const [[#%x,SIZE:]] [[#%x,START:]] DATA
+# BOUNDARY-NEXT: __unwind_info {{[0-9a-f]+}} {{0*}}[[#%x,START+SIZE]] DATA
+# MOVED: 3 functions were emitted, 3 of them are redirected
+
+#--- endptr-table.c
+const int table[] = {1, 2, 3, 4, 5, 6};
+const int *const table_end = table + 6;
+
+#--- endptr-main.c
+int printf(const char *, ...);
+extern const int table[];
+extern const int *const table_end;
+__attribute__((noinline)) int sum(const int *p, const int *end) {
+  int s = 0;
+  while (p != end)
+    s += *p++;
+  return s;
+}
+__attribute__((noinline)) int twice(int x) { return printf("%d\n", x) + x; }
+int main(void) { return twice(sum(table, table_end)) != 24; }
+
+#--- nostr.c
+const int table[] = {1, 2, 3, 4, 5, 6};
+const int *const table_end = table + 6;
+__attribute__((noinline)) int sum(const int *p, const int *end) {
+  int s = 0;
+  while (p != end)
+    s += *p++;
+  return s;
+}
+__attribute__((noinline)) int get(const int *const *pp) {
+  return sum(table, *pp);
+}
+int main(void) { return get(&table_end) - 21; }
+
+#--- endlabel-main.c
+int printf(const char *, ...);
+extern const int blob[], blob_end[];
+__attribute__((noinline)) int count(void) { return (int)(blob_end - blob); }
+__attribute__((noinline)) int twice(int x) { return printf("%d\n", x) + x; }
+int main(void) { return twice(count()) != 6; }
+
+#--- endlabel.s
+.section __TEXT,__const
+.globl _blob
+.p2align 2
+_blob:
+  .long 1, 2, 3, 4
+.private_extern _blob_end
+_blob_end:

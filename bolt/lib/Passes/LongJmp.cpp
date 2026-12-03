@@ -704,6 +704,8 @@ Error LongJmpPass::relax(BinaryFunction &Func, bool &Modified) {
         DotAddress += InsnSize;
         continue;
       }
+      if (BC.getCodeMovementMode() == CodeMovementMode::EntryRedirect)
+        return createFatalBOLTError("Mach-O rewrite requires a far branch");
       Modified = true;
 
       // Insert stubs close to the patched BB if call, but far away from the
@@ -1862,9 +1864,19 @@ Expected<bool> ClusteredRelaxation::run() {
 }
 
 Error LongJmpPass::runOnFunctions(BinaryContext &BC) {
+  // Clustered relaxation reaches every target outside of the new layout
+  // through a thunk. With entry redirection such targets are the code that
+  // stays in place: the functions that are not emitted and the stubs for
+  // calls to other images. Their addresses are known, and the stub-insertion
+  // pass calls them directly if they are in range, so it is the default in
+  // that mode.
+  const bool IsClusteredByDefault =
+      BC.getCodeMovementMode() != CodeMovementMode::EntryRedirect;
   const bool RelaxWithClusters =
       BC.relocatesFunctions() &&
-      opts::RelaxWithClusters != cl::boolOrDefault::BOU_FALSE;
+      (IsClusteredByDefault
+           ? opts::RelaxWithClusters != cl::boolOrDefault::BOU_FALSE
+           : opts::RelaxWithClusters == cl::boolOrDefault::BOU_TRUE);
 
   if (!BC.relocatesFunctions()) {
     if (opts::RelaxWithClusters == cl::boolOrDefault::BOU_TRUE)

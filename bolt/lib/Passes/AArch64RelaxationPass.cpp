@@ -106,7 +106,12 @@ void AArch64RelaxationPass::runOnFunction(BinaryFunction &BF) {
 }
 
 Error AArch64RelaxationPass::runOnFunctions(BinaryContext &BC) {
-  if (!opts::AArch64PassOpt || !BC.HasRelocations)
+  // With entry redirection the new code refers to the code and the data of
+  // the input at their addresses, which these instructions do not reach: the
+  // pass is not optional.
+  const bool IsRequired =
+      BC.getCodeMovementMode() == CodeMovementMode::EntryRedirect;
+  if ((!opts::AArch64PassOpt && !IsRequired) || !BC.relocatesFunctions())
     return Error::success();
 
   ParallelUtilities::WorkFuncTy WorkFun = [&](BinaryFunction &BF) {

@@ -643,6 +643,11 @@ public:
     return false;
   }
 
+  /// Return true if \p Inst signs or checks a pointer with the address of
+  /// an instruction, or makes the instruction that follows it do so. Code
+  /// with such an instruction does not do the same at another address.
+  virtual bool usesPCForPAuth(const MCInst &Inst) const { return false; }
+
   /// Generate the matching pointer authentication instruction from a fused
   /// pauth-and-return instruction.
   virtual void createMatchingAuth(const MCInst &AuthAndRet, MCInst &Auth) {

@@ -6,14 +6,16 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Read the layout, compact unwind information and function starts of an
-// arm64 Mach-O image. No output file is created by an inspection.
+// A linked Mach-O image lacks complete static relocation information. Keep
+// the input code and data at their addresses, emit selected functions into a
+// new segment and redirect their original entries to the new code.
 //
 //===----------------------------------------------------------------------===//
 
 #ifndef BOLT_REWRITE_MACHO_REWRITE_INSTANCE_H
 #define BOLT_REWRITE_MACHO_REWRITE_INSTANCE_H
 
+#include "bolt/Core/Linker.h"
 #include "bolt/Passes/LoadsFromCode.h"
 #include "bolt/Rewrite/MachODyldInfo.h"
 #include "bolt/Rewrite/MachOSkippedFunctions.h"
@@ -21,8 +23,11 @@
 #include "bolt/Rewrite/MachOWriter.h"
 #include "bolt/Rewrite/RewriteInstanceBase.h"
 #include "bolt/Utils/NameResolver.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/Error.h"
 #include <memory>
+#include <optional>
 
 namespace llvm {
 namespace object {
@@ -39,38 +44,115 @@ class MachORewriteInstance : public RewriteInstanceBase {
 
   NameResolver NR;
 
+  std::unique_ptr<BOLTLinker> Linker;
+
   std::unique_ptr<MachOWriter> Writer;
+
+  /// The information that the input gives the loader about its pointers and its
+  /// imports.
+  MachODyldInfo DyldInfo;
+
+  /// The segments that the output adds to the input, complete after
+  /// finalizeLinkedCode().
+  std::vector<MachOWriter::Segment> NewSegments;
 
   /// The unwind information of the input and of the new code.
   MachOUnwindRewriter Unwind;
-  MachODyldInfo DyldInfo;
+
+  /// The bytes of the code sections that the code appears to load.
   LoadsFromCode LoadedCode;
+
+  /// Functions with a pointer in data to an address inside them other than
+  /// their start.
   DenseSet<const BinaryFunction *> FunctionsWithInteriorPointers;
+
+  /// The number and the size of the functions that are skipped, by reason.
   SkippedFunctions Skipped;
 
   /// Address of the Mach-O header.
   uint64_t ImageBase{0};
-  uint64_t NewSegmentAddress{0};
 
+  /// Address range of the new segment and of the code in it.
+  uint64_t NewSegmentAddress{0};
+  uint64_t NewSegmentEndAddress{0};
+  uint64_t NewCodeEndAddress{0};
+  // Number of section headers for the new code and its read-only data.
+  unsigned CodeSections{0};
+
+  /// Name of the segment that holds the code emitted by BOLT.
+  static StringRef getBOLTSegmentName() { return "__BOLT"; }
+
+  /// Skip \p Function and record \p Reason.
   void skipFunction(BinaryFunction &Function, SkipReason Reason);
+
+  /// Return the reason why \p Function cannot be emitted at a new address,
+  /// independently of the selection of functions, if there is one: the location
+  /// of its code, the references to it, its unwind information, or its
+  /// instructions. Otherwise set \p FunctionEntry to the entry of the unwind
+  /// table for the function.
   std::optional<SkipReason> findMoveObstacle(BinaryFunction &Function,
                                              CompactUnwindEntry &FunctionEntry);
+
+  /// Collect the evidence that the unwind table, the code and the data of the
+  /// image give about the addresses in its code sections and about their use.
+  /// Reject an image whose pointers cannot be read.
   Error collectCodeReferences();
-  Error selectFunctionsToProcess();
-  Error preprocessProfileData();
-  Error processProfileDataPreCFG();
-  Error processProfileData();
-  Error disassembleFunctions();
-  void buildFunctionsCFG();
-  void postProcessFunctions();
+
+  /// Reject an image with a part that refers to addresses of its code in a
+  /// way that BOLT cannot update.
+  Error checkRuntimeMetadata() const;
+
+  /// Skip the functions of a code section other than __TEXT,__text if the image
+  /// has the address of the end of the section.
   void checkSectionBounds();
 
+  void registerStubNames();
+
+  /// Plan the complete proposed layout with the writer, including the metadata
+  /// for new code.
+  Expected<MachOWriter::LayoutPlan> planLayout(unsigned CodeSections,
+                                               uint64_t Table) const;
+
+  /// The steps of run(). A step that rejects the input or the options with a
+  /// line of BOLT's output returns a RejectionError. Not every failure is
+  /// returned this way: buildFunctionsCFG() and code that is shared with the
+  /// other rewriters terminate llvm-bolt themselves.
   Error runSteps();
   Error discoverStorage();
   Error readSpecialSections();
   Error adjustCommandLineOptions();
   Error discoverFileObjects();
-  Error checkRuntimeMetadata() const;
+  Error preprocessProfileData();
+  Error selectFunctionsToProcess();
+  Error disassembleFunctions();
+  Error processProfileDataPreCFG();
+  void buildFunctionsCFG();
+  Error processProfileData();
+  void postProcessFunctions();
+  Error runOptimizationPasses();
+  Error emitAndLink();
+  /// Assign the sections that the linker created their addresses in the new
+  /// segments.
+  Error mapFileSections(BOLTLinker::SectionMapper MapSection);
+  Error redirectEntries(uint64_t &NumRedirected);
+
+  /// Give \p Code, the segment for the new code and its read-only data, its
+  /// address and the contents that the linker gave its sections.
+  Error createNewSegments(MachOWriter::Segment &Code);
+  /// Give \p Code the section headers that were decided on.
+  void addCodeSections(MachOWriter::Segment &Code) const;
+  /// Complete what the output adds to the input, now that the new code has
+  /// its addresses: the contents of the new segments, the unwind table, and
+  /// the branches from the entries of the original code to the new code.
+  Error finalizeLinkedCode();
+  /// Register the new code of the functions with the writer: for each
+  /// fragment a function start and, if the new code has a section, a symbol
+  /// with the name of the function.
+  void registerNewCode();
+  /// Give the writer the new segments, with the symbols and the function
+  /// starts of their code, and write the output file.
+  Error rewriteFile();
+  void printStatistics() const;
 
 public:
   // This constructor has complex initialization that can fail during
@@ -83,11 +165,16 @@ public:
   create(object::MachOObjectFile *InputFile, StringRef ToolPath,
          raw_ostream &Stdout = outs(), raw_ostream &Stderr = errs());
 
+  /// Return the name of an option on the command line that only this rewriter
+  /// reads, or an empty string. Such an option is an error for an input that
+  /// another rewriter handles.
+  static StringRef findOwnOptionOnCommandLine();
+
   ~MachORewriteInstance() override;
 
   Error setProfile(StringRef FileName) override;
 
-  /// Inspect the input image.
+  /// Run all the necessary steps to read, optimize and rewrite the binary.
   Error run() override;
 };
 

@@ -9,7 +9,7 @@
 # RUN: llvm-bolt %t.x86 -o %t.x86.out --print-sections | FileCheck %s --check-prefix=BARE
 # RUN: %clang %macho_cflags -O2 -c %S/unsupported-options.c -o %t.arm.o
 # RUN: %macho_lld %t.arm.o -o %t.arm
-# RUN: %macho_bolt %t.arm -o /dev/null --print-sections | FileCheck %s --check-prefix=QUALIFIED
+# RUN: %macho_bolt %t.arm -o %t.arm.out --print-sections | FileCheck %s --check-prefix=QUALIFIED
 # BARE: BOLT-INFO: Sections from original binary:
 # BARE-NEXT: BOLT-INFO: __text,
 # BARE-NEXT: BOLT-INFO: __stubs,

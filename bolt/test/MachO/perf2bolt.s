@@ -1,8 +1,8 @@
 ## Check that perf2bolt does not write a rewritten program where a profile was
 ## requested: perf2bolt does not support the aggregation of profiles for a
-## Mach-O file. Check that llvm-bolt reports -p, a second input file and a list
-## of functions that cannot be read as errors, and that an error is also in the
-## file that --log-file names.
+## Mach-O file. Check that the output of llvm-bolt goes to the file that
+## --log-file names, that a note for ELF tools does not get into a Mach-O file,
+## and that a list of functions that cannot be read is an error.
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld %t.o -o %t.exe
@@ -18,6 +18,11 @@
 # RUN:   | FileCheck %s --check-prefix=REPORT
 # RUN: not llvm-bolt %t.exe %t.exe -o %t.null 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=SECOND
+# RUN: echo _main > %t.list
+# RUN: llvm-bolt %t.exe -o %t.listed --funcs-file=%t.list \
+# RUN:   | FileCheck %s --check-prefix=LOG
+# RUN: cat %t.list | llvm-bolt %t.exe -o %t.piped --skip-funcs-file=/dev/stdin \
+# RUN:   | FileCheck %s --check-prefix=PIPE
 # RUN: not llvm-bolt %t.exe -o %t.null --funcs-file=%t.nolist 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=LIST -DOPTION=funcs-file
 # RUN: rm -rf %t.dir && mkdir %t.dir
@@ -34,13 +39,21 @@
 # RUN:   | FileCheck %s --check-prefix=LIST -DOPTION=skip-funcs-file
 # RUN: not llvm-bolt %t.exe -o %t.null --print-only-file=%t.nolist 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=LIST -DOPTION=print-only-file
+# RUN: llvm-bolt %t.exe -o %t.bolt --log-file=%t.log | count 0
+# RUN: FileCheck %s --check-prefix=LOG < %t.log
+# RUN: llvm-bolt %t.exe -o %t.bti --aarch64-mark-bti-property
+# RUN: llvm-objdump -s %t.bti | FileCheck %s --check-prefix=NOTE --allow-empty
+
 # CHECK: profiles of Mach-O files cannot be aggregated
 # PERF: -p is not supported for Mach-O files
 # REPORT: --report-json is not supported for Mach-O files
 # SECOND: unexpected second input file
 # LIST: BOLT-ERROR: -[[OPTION]]: cannot read {{.*}}.nolist:
 # DIRECTORY: BOLT-ERROR: -funcs-file: cannot read {{.*}}.dir: [[MSG]]
+# PIPE: BOLT-INFO: 0 out of 1 functions
 # REJECTED: BOLT-ERROR: -use-old-text is not supported for Mach-O files
+# LOG: BOLT-INFO: 1 out of 1 functions
+# NOTE-NOT: GNU
 
   .text
   .globl _main

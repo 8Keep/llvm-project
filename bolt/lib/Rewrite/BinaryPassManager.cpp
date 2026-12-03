@@ -534,8 +534,10 @@ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
   Manager.registerPass(std::make_unique<ReorderData>());
 
   // Patch original function entries. Skip it when the original code will
-  // be overwritten by new code, as the patches would be lost.
-  if (BC.HasRelocations && !opts::UseOldText)
+  // be overwritten by new code, as the patches would be lost. With entry
+  // redirection the rewriter replaces the entries once it knows the output
+  // addresses.
+  if (BC.usesInputRelocations() && !opts::UseOldText)
     Manager.registerPass(std::make_unique<PatchEntries>());
 
   // Assign each function an output section.

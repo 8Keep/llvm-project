@@ -7,7 +7,11 @@
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld %t.o -o %t.exe
-# RUN: llvm-bolt %t.exe -o /dev/null -v=2 | FileCheck %s
+# RUN: llvm-bolt %t.exe -o %t.bolt -v=2 | FileCheck %s
+# RUN: llvm-objdump -d --no-show-raw-insn %t.bolt \
+# RUN:   | FileCheck %s --check-prefix=CODE
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
+
 # CHECK-DAG: BOLT-INFO: _f_literal_w is skipped: a load of its first instruction
 # CHECK-DAG: BOLT-INFO: _f_literal_x is skipped: a load of its first instruction
 # CHECK-DAG: BOLT-INFO: _f_literal_sw is skipped: a load of its first instruction
@@ -34,6 +38,18 @@
 # CHECK-DAG: BOLT-INFO: _f_unscaled_before is skipped: a load of its first instruction
 # CHECK-DAG: BOLT-INFO: _f_pre_before is skipped: a load of its first instruction
 # CHECK:     BOLT-INFO:   25 functions ({{.*}}% of the code) are skipped: a load of its first instruction
+
+## The first instruction of a function that the code reads is not changed.
+## Nothing reads the first instruction of _f_none.
+# CODE:      <_f_literal_w>:
+# CODE-NEXT:   nop
+# CODE:      <_f_pair_post>:
+# CODE-NEXT:   nop
+# CODE:      <_f_none>:
+# CODE-NEXT:   b 0x{{.*}} <_f_none>
+# CODE:      Disassembly of section __BOLT,__text:
+# CODE:      <_f_none>:
+
 ## A function with unwind information: it is skipped only because of a load. The
 ## space after it keeps the function that follows away from what a load of
 ## several registers or of a vector reads.

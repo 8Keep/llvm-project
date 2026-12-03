@@ -45,6 +45,26 @@ bool AArch64MCSymbolizer::tryAddingSymbolicOperand(
         BC.MIB->getTargetExprFor(Inst, Expr, *Ctx, RelType)));
   };
 
+  // With entry redirection the input has no relocations. Data does not move,
+  // and code that is emitted at a new address stays intact at its input
+  // address too. Hence a reference keeps its input address as the target.
+  // This is also the case for a reference of a function to itself or to one
+  // of its instructions: the result is the address that the rest of the
+  // image, in particular data, uses for this code.
+  if (BC.getCodeMovementMode() == CodeMovementMode::EntryRedirect) {
+    uint64_t TargetAddress;
+    if (BC.MIB->isADRP(Inst))
+      TargetAddress = (InstAddress & ~0xfffULL) + Value * 0x1000;
+    else if (BC.MIB->hasPCRelOperand(Inst))
+      TargetAddress = InstAddress + Value;
+    else
+      return false;
+
+    addOperand(BC.registerNameAtAddress("__BOLT_abs_zero", 0, 0, 0),
+               TargetAddress, 0);
+    return true;
+  }
+
   if (Relocation) {
     auto AdjustedRel = adjustRelocation(*Relocation, Inst);
     if (AdjustedRel) {

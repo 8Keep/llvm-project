@@ -10,26 +10,41 @@
 ## Pointers that the dynamic linker finds through chained fixups.
 # RUN: %macho_lld -fixup_chains %t.o -o %t.exe
 # RUN: llvm-objdump --macho --chained-fixups %t.exe | FileCheck %s --check-prefix=CHAINED
-# RUN: llvm-bolt %t.exe -o /dev/null -v=2 | FileCheck %s
+# RUN: llvm-bolt %t.exe -o %t.bolt -v=2 | FileCheck %s
+# RUN: llvm-objdump -d --no-show-raw-insn %t.bolt \
+# RUN:   | FileCheck %s --check-prefix=CODE
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
+
 ## Pointers that the dynamic linker finds through rebase opcodes.
 # RUN: %macho_lld -no_fixup_chains %t.o -o %t.rebase.exe
 # RUN: llvm-objdump --macho --rebase %t.rebase.exe | FileCheck %s --check-prefix=REBASE
-# RUN: llvm-bolt %t.rebase.exe -o /dev/null -v=2 | FileCheck %s
+# RUN: llvm-bolt %t.rebase.exe -o %t.rebase.bolt -v=2 | FileCheck %s
+# RUN: llvm-objdump -d --no-show-raw-insn %t.rebase.bolt \
+# RUN:   | FileCheck %s --check-prefix=CODE
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.rebase.exe && %t.rebase.bolt %}
+
 ## The same with data that the linker places after a gap at the start of
 ## its segment: the location of a pointer is relative to the segment.
 # RUN: %clang %macho_cflags -c %s -o %t.gap.o -Wa,--defsym,GAP=1
 # RUN: %macho_lld -no_fixup_chains %t.gap.o -o %t.gap.exe
-# RUN: llvm-bolt %t.gap.exe -o /dev/null -v=2 | FileCheck %s
+# RUN: llvm-bolt %t.gap.exe -o %t.gap.bolt -v=2 | FileCheck %s
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.gap.exe && %t.gap.bolt %}
+
 ## A pointer to a symbol that another image can replace is bound by name,
 ## with the offset of the address: a weak definition.
 # RUN: %clang %macho_cflags -c %s -o %t.weak.o -Wa,--defsym,WEAK=1
 # RUN: %macho_lld -fixup_chains %t.weak.o -o %t.weak.exe
 # RUN: llvm-objdump --macho --chained-fixups %t.weak.exe | FileCheck %s --check-prefix=CHAINED
-# RUN: llvm-bolt %t.weak.exe -o /dev/null -v=2 | FileCheck %s
+# RUN: llvm-bolt %t.weak.exe -o %t.weak.bolt -v=2 | FileCheck %s
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.weak.exe && %t.weak.bolt %}
+## The same with bind opcodes, which have an entry for the weak definition.
 # RUN: %macho_lld -no_fixup_chains %t.weak.o -o %t.weak.rebase.exe
 # RUN: llvm-objdump --macho --weak-bind %t.weak.rebase.exe \
 # RUN:   | FileCheck %s --check-prefix=WEAK-BIND
-# RUN: llvm-bolt %t.weak.rebase.exe -o /dev/null -v=2 | FileCheck %s
+# RUN: llvm-bolt %t.weak.rebase.exe -o %t.weak.rebase.bolt -v=2 | FileCheck %s
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ \
+# RUN:   %t.weak.rebase.exe && %t.weak.rebase.bolt %}
+
 # WEAK-BIND: _caller
 
 # CHAINED: chained fixups header
@@ -37,8 +52,19 @@
 
 # CHECK-DAG: BOLT-INFO: _caller is skipped: pointer in data to an address inside the function
 # CHECK-DAG: BOLT-INFO: _dispatch is skipped: pointer in data to an address inside the function
-# CHECK:     BOLT-INFO:   2 functions ({{.*}}% of the code) are skipped: pointer in data to an address inside the function
-# CHECK-NOT: are skipped
+# CHECK:     BOLT-INFO: 3 out of 5 functions ({{.*}}% of the code) were optimized
+
+# CODE:      <_lookup>:
+# CODE-NEXT:   b 0x{{.*}} <_lookup>
+# CODE:      <_caller>:
+# CODE-NEXT:   stp x29, x30, [sp, #-0x10]!
+# CODE:      <_dispatch>:
+# CODE-NEXT:   adrp x8, 0x
+# CODE:      <_pointed>:
+# CODE-NEXT:   b 0x{{.*}} <_pointed>
+# CODE:      <_main>:
+# CODE-NEXT:   b 0x{{.*}} <_main>
+
 
   .text
 

@@ -597,6 +597,11 @@ private:
   /// fragment of the function.
   SmallVector<MCSymbol *, 0> LSDASymbols;
 
+  /// Identifies unwind information of the function that is not CFI, like the
+  /// entry of the unwind table of a Mach-O image. Functions with different
+  /// values are not unwound the same way.
+  uint64_t UnwindInfoKey{0};
+
   /// Each function fragment may have another fragment containing all landing
   /// pads for it. If that's the case, the LP fragment will be stored in the
   /// vector below with indexing starting with the main fragment.
@@ -2328,6 +2333,10 @@ public:
   /// return its address.
   std::optional<uint64_t> getIslandInRange(uint64_t StartOffset,
                                            uint64_t EndOffset) const;
+
+  uint64_t getUnwindInfoKey() const { return UnwindInfoKey; }
+
+  void setUnwindInfoKey(uint64_t Key) { UnwindInfoKey = Key; }
 
   uint64_t
   estimateConstantIslandSize(const BinaryFunction *OnBehalfOf = nullptr) const {

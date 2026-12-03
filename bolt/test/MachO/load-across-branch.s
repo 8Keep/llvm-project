@@ -1,10 +1,6 @@
 ## Check that BOLT sees a load of the code of a function through a register
 ## that has its address from before a branch to the code of the load,
-## in an arm64 Mach-O executable. On the parent (before cross-branch load
-## scanning), none of _victim, _victim2, _victim3 or _other is skipped.
-## The eight reader functions live in __CODE2 so they are skipped as
-## callers, while _victim, _victim2, _victim3, _other and _main live in
-## __TEXT,__text (_main is the positive control that stays eligible).
+## in an arm64 Mach-O executable.
 ##
 ## _measure forms the address of _victim and branches to the second
 ## instruction of _measure2, which loads through the register: the program
@@ -21,21 +17,32 @@
 ##  - _copies keeps a copy of the address in another register, and the code
 ##    at the target of its branch moves the copy back: a load of _victim3;
 ##  - _clears branches to code that loads another value into the register
-##    and loads through that. That is no load of _other, but the scan is
-##    conservatively flow-insensitive and keeps _other in place as well
-##    (a safe false positive that preserves program behavior).
+##    and loads through that. That is not a load of _other. BOLT treats it
+##    as one: _other is skipped as well.
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld -segprot __CODE2 rx rx %t.o -o %t.exe
-# RUN: llvm-bolt %t.exe -o /dev/null -v=2 | FileCheck %s
+# RUN: llvm-bolt %t.exe -o %t.bolt -v=2 | FileCheck %s
+# RUN: llvm-objdump -d --no-show-raw-insn -j __text %t.bolt \
+# RUN:   | FileCheck %s --check-prefix=CODE
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
+
 # CHECK-DAG: BOLT-INFO: _victim is skipped: a load of its first instruction
 # CHECK-DAG: BOLT-INFO: _victim2 is skipped: a load of its first instruction
 # CHECK-DAG: BOLT-INFO: _victim3 is skipped: a load of its first instruction
 # CHECK-DAG: BOLT-INFO: _other is skipped: a load of its first instruction
-# CHECK-NOT: BOLT-INFO: _main is skipped
-# CHECK:      BOLT-INFO:   4 functions ({{.*}}% of the code) are skipped: a load of its first instruction
-# CHECK-NEXT: BOLT-INFO:   8 functions ({{.*}}% of the code) are skipped: code outside the __TEXT segment
-# CHECK-NOT:  are skipped
+# CHECK:     BOLT-INFO: 1 out of 13 functions
+
+## The four functions keep their first instructions.
+# CODE:      <_victim>:
+# CODE-NEXT:   mov w0, #0x7
+# CODE:      <_victim2>:
+# CODE-NEXT:   mov w0, #0x8
+# CODE:      <_victim3>:
+# CODE-NEXT:   mov w0, #0x9
+# CODE:      <_other>:
+# CODE-NEXT:   mov w0, #0x6
+
   .text
 
   .globl _victim

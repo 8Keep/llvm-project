@@ -9,6 +9,7 @@
 ## has that address: only the binds give it.
 
 # RUN: split-file %s %t
+# RUN: rm -f %t/pointer.bolt %t/call.bolt %t/addend.bolt %t/other.bolt
 # RUN: %clang %macho_cflags -c %t/code.s -o %t/code.o
 # RUN: %clang %macho_cflags -c %t/pointer.s -o %t/pointer.o
 # RUN: %clang %macho_cflags -c %t/call.s -o %t/call.o
@@ -17,13 +18,17 @@
 # RUN: %macho_lld -no_fixup_chains %t/code.o %t/pointer.o -o %t/pointer.exe
 # RUN: llvm-objdump --macho --bind %t/pointer.exe \
 # RUN:   | FileCheck %s --check-prefix=BIND
-# RUN: llvm-bolt %t/pointer.exe -o /dev/null -v=2 | FileCheck %s
+# RUN: llvm-bolt %t/pointer.exe -o %t/pointer.bolt -v=2 | FileCheck %s
+# RUN: llvm-objdump -d --no-show-raw-insn --section=__bnd %t/pointer.bolt \
+# RUN:   | FileCheck %s --check-prefix=HELD
 
 ## A branch to a stub: a lazy bind.
 # RUN: %macho_lld -no_fixup_chains %t/code.o %t/call.o -o %t/call.exe
 # RUN: llvm-objdump --macho --lazy-bind %t/call.exe \
 # RUN:   | FileCheck %s --check-prefix=LAZY
-# RUN: llvm-bolt %t/call.exe -o /dev/null -v=2 | FileCheck %s
+# RUN: llvm-bolt %t/call.exe -o %t/call.bolt -v=2 | FileCheck %s
+# RUN: llvm-objdump -d --no-show-raw-insn --section=__bnd %t/call.bolt \
+# RUN:   | FileCheck %s --check-prefix=HELD
 
 ## The addend of a bind counts: the label minus the size of _bounded is the
 ## start of _bounded, and a pointer to the start of a function is no reason
@@ -33,15 +38,19 @@
 # RUN: %macho_lld -no_fixup_chains %t/code.o %t/addend.o -o %t/addend.exe
 # RUN: llvm-objdump --macho --bind %t/addend.exe \
 # RUN:   | FileCheck %s --check-prefix=ADDEND
-# RUN: llvm-bolt %t/addend.exe -o /dev/null -v=2 \
-# RUN:   | FileCheck %s --check-prefix=UNBOUND
+# RUN: llvm-bolt %t/addend.exe -o %t/addend.bolt -v=2 \
+# RUN:   | FileCheck %s --check-prefix=MOVED
+# RUN: llvm-objdump -d --no-show-raw-insn --section=__bnd %t/addend.bolt \
+# RUN:   | FileCheck %s --check-prefix=REDIRECT
 
 ## Nor is a pointer that is bound to a name of which the image defines no
 ## symbol.
 # RUN: %clang %macho_cflags -c %t/code.s -o %t/other.o -Wa,--defsym,OTHER=1
 # RUN: %macho_lld -no_fixup_chains %t/other.o %t/pointer.o -o %t/other.exe
-# RUN: llvm-bolt %t/other.exe -o /dev/null -v=2 \
-# RUN:   | FileCheck %s --check-prefix=UNBOUND
+# RUN: llvm-bolt %t/other.exe -o %t/other.bolt -v=2 \
+# RUN:   | FileCheck %s --check-prefix=MOVED
+# RUN: llvm-objdump -d --no-show-raw-insn --section=__bnd %t/other.bolt \
+# RUN:   | FileCheck %s --check-prefix=REDIRECT
 
 # BIND:   __DATA {{.*}} pointer {{ *}}0 libSystem {{ *}}_puts
 # LAZY:   __DATA {{.*}} libSystem {{ *}}_puts
@@ -49,8 +58,14 @@
 
 # CHECK: BOLT-INFO: _bounded is skipped: code or data with the address of the end of its section
 
-# UNBOUND-NOT: BOLT-INFO: _bounded is skipped:
-# UNBOUND: BOLT-INFO: skipping writing final binary to disk
+# MOVED: BOLT-INFO: 2 out of 2 functions (100.0% of the code) were optimized
+
+## The original entry of _bounded in the output: its first instruction where
+## the function is skipped, a branch to its copy where it moved.
+# HELD: <_bounded>:
+# HELD-NEXT: {{[0-9a-f]+}}: mov w0, #{{(0x)?7}}
+# REDIRECT: <_bounded>:
+# REDIRECT-NEXT: {{[0-9a-f]+}}: b 0x{{[0-9a-f]+}} <_bounded>
 
 #--- code.s
   .section __TEXT,__text,regular,pure_instructions
