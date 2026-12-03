@@ -10,6 +10,9 @@ function(add_bolt_unittest_with_input_files test_dirname)
   add_unittest_with_input_files(BoltUnitTests ${test_dirname} ${ARGN})
 endfunction()
 
+# Headers that the tests of more than one directory use.
+include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+
 add_subdirectory(Core)
 add_subdirectory(Profile)
 add_subdirectory(Passes)

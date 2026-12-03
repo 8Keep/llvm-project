@@ -185,6 +185,7 @@ MachORewriteInstance::MachORewriteInstance(object::MachOObjectFile *InputFile,
   BC = std::move(BCOrErr.get());
   BC->initializeRelocationHandler(
       createRelocationHandler(BC->TheTriple->getArch()));
+  BC->initializeRawCodeHandler(createRawCodeHandler(BC->TheTriple->getArch()));
   BC->initializeTarget(std::unique_ptr<MCPlusBuilder>(
       createMCPlusBuilder(BC->TheTriple->getArch(), BC->MIA.get(),
                           BC->MII.get(), BC->MRI.get(), BC->STI.get())));
@@ -489,7 +490,13 @@ Error MachORewriteInstance::discoverFileObjects() {
     if (Next != E && Next->first < EndAddress)
       EndAddress = Next->first;
 
+    // The code of a function can be followed by padding: zeros or no-ops.
+    const StringRef Contents = Start.Section->getContents();
+    const uint64_t Offset = Address - Start.Section->getAddress();
     uint64_t Size = EndAddress - Address;
+    const ArrayRef<uint8_t> Code(
+        reinterpret_cast<const uint8_t *>(Contents.data()) + Offset, Size);
+    Size -= BC->getRawCodeHandler().getTrailingPadding(Code).Size;
 
     if (Start.Names.empty())
       Start.Names.push_back("__BOLT_FUNCat" + Twine::utohexstr(Address).str());

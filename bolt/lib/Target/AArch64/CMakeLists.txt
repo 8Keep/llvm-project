@@ -22,6 +22,7 @@ endif()
 add_llvm_library(LLVMBOLTTargetAArch64
   AArch64MCPlusBuilder.cpp
   AArch64MCSymbolizer.cpp
+  AArch64RawCodeHandler.cpp
   AArch64RelocationHandler.cpp
 
   NO_EXPORT

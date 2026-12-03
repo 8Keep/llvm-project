@@ -20,6 +20,7 @@
 #include "bolt/Core/DynoStats.h"
 #include "bolt/Core/JumpTable.h"
 #include "bolt/Core/MCPlusBuilder.h"
+#include "bolt/Core/RawCodeHandler.h"
 #include "bolt/RuntimeLibs/RuntimeLibrary.h"
 #include "llvm/ADT/AddressRanges.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -327,6 +328,14 @@ public:
     assert(Handler && "expected a relocation handler");
     assert(!RelocHandler && "relocation handler is already initialized");
     RelocHandler = std::move(Handler);
+  }
+
+  /// Set up the target-specific handling of code that is read as instruction
+  /// words.
+  void initializeRawCodeHandler(std::unique_ptr<RawCodeHandler> Handler) {
+    assert(Handler && "expected a raw code handler");
+    assert(!RawCode && "raw code handler is already initialized");
+    RawCode = std::move(Handler);
   }
 
   /// Return function fragments to skip.
@@ -772,6 +781,8 @@ public:
 
   std::unique_ptr<RelocationHandler> RelocHandler;
 
+  std::unique_ptr<RawCodeHandler> RawCode;
+
   std::unique_ptr<const MCRegisterInfo> MRI;
 
   std::unique_ptr<MCDisassembler> DisAsm;
@@ -1031,6 +1042,13 @@ public:
   const RelocationHandler &getRelocationHandler() const {
     assert(RelocHandler && "relocation handler is not initialized");
     return *RelocHandler;
+  }
+
+  /// Return the handler of code that is read as instruction words. Only a
+  /// target whose code can be moved without input relocations has one.
+  const RawCodeHandler &getRawCodeHandler() const {
+    assert(RawCode && "raw code handler is not initialized");
+    return *RawCode;
   }
 
   bool isAArch64() const {

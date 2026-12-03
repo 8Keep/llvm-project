@@ -1,0 +1,326 @@
+//===- AArch64RawCodeHandler.cpp - AArch64 instruction words --------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// This file implements the AArch64 handler of code that BOLT reads as
+// instruction words.
+//
+//===----------------------------------------------------------------------===//
+
+#include "bolt/Core/RawCodeHandler.h"
+#include "llvm/Support/Compiler.h"
+#include "llvm/Support/Endian.h"
+#include "llvm/Support/MathExtras.h"
+#include <algorithm>
+#include <iterator>
+
+using namespace llvm;
+using namespace bolt;
+
+namespace {
+
+class AArch64RawCodeHandler final : public RawCodeHandler {
+public:
+  InstInfo classify(uint32_t Word) const override;
+
+  std::optional<AddressInfo> matchAddress(uint32_t Word,
+                                          uint64_t PC) const override;
+  std::optional<AddImmediate> matchAddImmediate(uint32_t Word) const override;
+
+  std::optional<PCRelativeLoad> matchPCRelativeLoad(uint32_t Word,
+                                                    uint64_t PC) const override;
+  void findLoads(ArrayRef<uint8_t> Code, uint64_t Address,
+                 SmallVectorImpl<LoadedBytes> &Loads) const override;
+  Padding getTrailingPadding(ArrayRef<uint8_t> Code) const override;
+};
+
+using InstKind = RawCodeHandler::InstKind;
+using InstInfo = RawCodeHandler::InstInfo;
+
+/// The trap of __builtin_debugtrap(), `brk #0xf000`: a debugger can continue
+/// after it.
+constexpr uint32_t DebuggerTrap = 0xd43e0000;
+
+/// nop. With other values in bits 5 to 11, the word is another instruction
+/// of the space of the hints.
+constexpr uint32_t Nop = 0xd503201f;
+
+/// The number that stands for a register in the results: 31 is the zero
+/// register in some instructions and the stack pointer in others.
+uint8_t getRegister(unsigned Encoding) {
+  return Encoding == 31 ? RawCodeHandler::NoRegister : Encoding;
+}
+
+InstInfo makeInfo(InstKind Kind) {
+  InstInfo Info;
+  Info.Kind = Kind;
+  return Info;
+}
+
+/// A branch or a call of the kind \p Kind to an address in the word: its
+/// distance is the field of \p Bits bits of \p Word that starts at bit
+/// \p Shift, in instructions.
+template <unsigned Bits>
+InstInfo makeDirect(InstKind Kind, uint32_t Word, unsigned Shift) {
+  InstInfo Info;
+  Info.Kind = Kind;
+  Info.Displacement = SignExtend32<Bits + 2>(
+      ((Word >> Shift) & maskTrailingOnes<uint32_t>(Bits)) << 2);
+  return Info;
+}
+
+/// Classify a word of the group of the branches, the instructions that raise
+/// an exception and the system instructions.
+LLVM_ATTRIBUTE_ALWAYS_INLINE InstInfo classifyBranchOrSystem(uint32_t Word) {
+  // b and bl.
+  if ((Word & 0x7c000000) == 0x14000000)
+    return makeDirect<26>(
+        (Word & 0x80000000) ? InstKind::Call : InstKind::Branch, Word, 0);
+  // b.cond, and bc.cond, which has a hint for the branch predictor.
+  if ((Word & 0xff000000) == 0x54000000)
+    return makeDirect<19>((Word & 0x00000010)
+                              ? InstKind::HintedConditionalBranch
+                              : InstKind::ConditionalBranch,
+                          Word, 5);
+  // cbz and cbnz.
+  if ((Word & 0x7e000000) == 0x34000000)
+    return makeDirect<19>(InstKind::ConditionalBranch, Word, 5);
+  // tbz and tbnz.
+  if ((Word & 0x7e000000) == 0x36000000)
+    return makeDirect<14>(InstKind::ConditionalBranch, Word, 5);
+  // The branches that compare two registers or a register and a number.
+  if ((Word & 0x7e000000) == 0x74000000)
+    return makeInfo(InstKind::CompareAndBranch);
+  if ((Word & 0xfffffc1f) == 0xd61f0000)
+    return makeInfo(InstKind::IndirectBranch);
+  if ((Word & 0xfffffc1f) == 0xd65f0000)
+    return makeInfo(InstKind::Return);
+  // retaa and retab.
+  if ((Word & 0xfffffbff) == 0xd65f0bff)
+    return makeInfo(InstKind::AuthReturn);
+  if ((Word & 0xffe0001f) == 0xd4200000)
+    return makeInfo(Word == DebuggerTrap ? InstKind::DebuggerTrap
+                                         : InstKind::Trap);
+  if (Word == Nop)
+    return makeInfo(InstKind::NoOp);
+  return makeInfo(InstKind::Other);
+}
+
+/// Classify a word. The analyses classify instruction words frequently, some
+/// words more than once, so the two tests that most words end with come first.
+LLVM_ATTRIBUTE_ALWAYS_INLINE InstInfo classifyWord(uint32_t Word) {
+  // The branches, the instructions that raise an exception and the system
+  // instructions: bits 28 to 26 are 101.
+  if ((Word & 0x1c000000) == 0x14000000)
+    return classifyBranchOrSystem(Word);
+  // The other words with a kind have zeros in bits 25 and 24.
+  if (Word & 0x03000000)
+    return makeInfo(InstKind::Other);
+  // adr and adrp.
+  if ((Word & 0x1f000000) == 0x10000000)
+    return makeInfo(InstKind::Address);
+  // The loads of a literal.
+  if ((Word & 0x3b000000) == 0x18000000)
+    return makeInfo(InstKind::PCRelativeLoad);
+  // udf.
+  if ((Word >> 16) == 0)
+    return makeInfo(InstKind::Undefined);
+  return makeInfo(InstKind::Other);
+}
+
+} // namespace
+
+InstInfo AArch64RawCodeHandler::classify(uint32_t Word) const {
+  return classifyWord(Word);
+}
+
+std::optional<RawCodeHandler::AddressInfo>
+AArch64RawCodeHandler::matchAddress(uint32_t Word, uint64_t PC) const {
+  // adr and adrp.
+  if ((Word & 0x1f000000) != 0x10000000)
+    return std::nullopt;
+  const uint64_t Imm = SignExtend64<21>((uint64_t((Word >> 5) & 0x7ffff) << 2) |
+                                        ((Word >> 29) & 3));
+  const uint8_t Reg = getRegister(Word & 31);
+  // adrp has the number of pages of 4 KiB.
+  if (Word & 0x80000000)
+    return AddressInfo{Reg, (PC & ~0xfffULL) + (Imm << 12), 0x1000};
+  return AddressInfo{Reg, PC + Imm, 1};
+}
+
+std::optional<RawCodeHandler::AddImmediate>
+AArch64RawCodeHandler::matchAddImmediate(uint32_t Word) const {
+  // add of an immediate to a 64-bit register.
+  if ((Word & 0xff800000) != 0x91000000)
+    return std::nullopt;
+  const uint64_t Imm = (Word >> 10) & 0xfff;
+  const bool IsShifted = Word & 0x00400000;
+  return AddImmediate{getRegister(Word & 31), getRegister((Word >> 5) & 31),
+                      IsShifted ? Imm << 12 : Imm};
+}
+
+std::optional<RawCodeHandler::PCRelativeLoad>
+AArch64RawCodeHandler::matchPCRelativeLoad(uint32_t Word, uint64_t PC) const {
+  // ldr, ldrsw and prfm of a literal.
+  if ((Word & 0x3b000000) != 0x18000000)
+    return std::nullopt;
+  using DestKind = PCRelativeLoad::DestKind;
+  const bool IsVector = Word & 0x04000000;
+  const unsigned Opc = Word >> 30;
+  const uint64_t Address =
+      PC + SignExtend64<21>(uint64_t((Word >> 5) & 0x7ffff) << 2);
+  // A register of 4, 8 or 16 bytes for floating-point numbers and vectors.
+  if (IsVector)
+    return PCRelativeLoad{Opc == 3 ? DestKind::Undefined
+                                   : DestKind::DataRegister,
+                          Address, 4ULL << Opc};
+  // prfm.
+  if (Opc == 3)
+    return PCRelativeLoad{DestKind::None, Address, 0};
+  // ldr of 4 or of 8 bytes, and ldrsw.
+  return PCRelativeLoad{(Word & 31) == 31 ? DestKind::ZeroRegister
+                                          : DestKind::AddressRegister,
+                        Address, Opc == 1 ? 8u : 4u};
+}
+
+void AArch64RawCodeHandler::findLoads(
+    ArrayRef<uint8_t> Code, uint64_t CodeAddress,
+    SmallVectorImpl<LoadedBytes> &Loads) const {
+  constexpr uint64_t Unknown = ~0ULL;
+  // Addresses that the last instructions computed, by register, and the
+  // offsets of these instructions.
+  uint64_t Values[32];
+  uint64_t ValueOffsets[32];
+  std::fill(std::begin(ValueOffsets), std::end(ValueOffsets), Unknown);
+  // A register has its address for the four instructions that follow the
+  // one that set it.
+  auto getValue = [&](uint8_t Reg, uint64_t Offset) {
+    if (Reg == NoRegister || ValueOffsets[Reg] == Unknown ||
+        Offset - ValueOffsets[Reg] > 4 * NumInstructionsWithAddress)
+      return Unknown;
+    return Values[Reg];
+  };
+  auto addLoad = [&](uint64_t Address, uint64_t Size) {
+    if (Address != Unknown)
+      Loads.push_back({Address, Size, std::nullopt});
+  };
+
+  for (uint64_t Offset = 0; Offset + 4 <= Code.size(); Offset += 4) {
+    const uint32_t Insn = support::endian::read32le(Code.data() + Offset);
+    const uint64_t Address = CodeAddress + Offset;
+
+    if (const std::optional<PCRelativeLoad> Load =
+            matchPCRelativeLoad(Insn, Address)) {
+      // A PC-relative load, unless it is a prefetch.
+      if (Load->Dest != PCRelativeLoad::DestKind::None)
+        addLoad(Load->Address, Load->Size);
+      continue;
+    }
+    if (const std::optional<AddressInfo> Set = matchAddress(Insn, Address)) {
+      if (Set->Reg != NoRegister) {
+        Values[Set->Reg] = Set->Value;
+        ValueOffsets[Set->Reg] = Offset;
+      }
+      continue;
+    }
+    if (const std::optional<AddImmediate> Add = matchAddImmediate(Insn)) {
+      const uint64_t Value = getValue(Add->Rn, Offset);
+      if (Value != Unknown && Add->Rd != NoRegister) {
+        Values[Add->Rd] = Value + Add->Imm;
+        ValueOffsets[Add->Rd] = Offset;
+      }
+      continue;
+    }
+
+    const uint8_t Rn = getRegister((Insn >> 5) & 31);
+    const bool IsVector = Insn & 0x04000000;
+    if ((Insn & 0x3b000000) == 0x39000000) {
+      // A load or a store with an unsigned offset.
+      const unsigned Opc = (Insn >> 22) & 3;
+      const unsigned Size = Insn >> 30;
+      const unsigned Scale = IsVector && Opc >= 2 ? 4 : Size;
+      const bool IsLoad =
+          IsVector ? (Opc & 1) : Opc != 0 && !(Size == 3 && Opc == 2);
+      const uint64_t Value = getValue(Rn, Offset);
+      if (IsLoad && Value != Unknown)
+        addLoad(Value + (uint64_t((Insn >> 10) & 0xfff) << Scale),
+                1ULL << Scale);
+    } else if ((Insn & 0x3b200000) == 0x38000000 ||
+               (Insn & 0x3b200400) == 0x38200000 ||
+               (Insn & 0x3a400000) == 0x28400000 ||
+               (Insn & 0x3f400000) == 0x08400000 ||
+               (Insn & 0x3fa07c00) == 0x08a07c00 ||
+               (Insn & 0xbe400000) == 0x0c400000) {
+      // Other loads: with a signed offset, with an offset in a register,
+      // atomic and exclusive ones, compare and swap, of a pair of
+      // registers, of vectors.
+      const uint64_t Value = getValue(Rn, Offset);
+      if (Value == Unknown)
+        continue;
+      // The first byte that is read and the number of bytes.
+      uint64_t First = Value;
+      uint64_t Size = 1ULL << (Insn >> 30);
+      // True for the accesses to the elements of a table.
+      bool IsElement = false;
+      if ((Insn & 0x3b200000) == 0x38000000) {
+        if (((Insn >> 22) & 3) == 0 && !(IsVector && (Insn & 0x00800000)))
+          continue;
+        if (IsVector && (Insn & 0x00800000))
+          Size = 16;
+        const unsigned Mode = (Insn >> 10) & 3;
+        if (Mode == 1)
+          IsElement = true;
+        else
+          First += SignExtend64<9>((Insn >> 12) & 0x1ff);
+      } else if ((Insn & 0x3a400000) == 0x28400000) {
+        const unsigned Opc = Insn >> 30;
+        const unsigned Scale = IsVector ? 2 + Opc : 2 + (Opc >> 1);
+        Size = 2ULL << Scale;
+        if (((Insn >> 23) & 3) == 1)
+          IsElement = true;
+        else
+          First += uint64_t(SignExtend64<7>((Insn >> 15) & 0x7f)) << Scale;
+      } else if ((Insn & 0x3f000000) == 0x08000000) {
+        // The exclusive loads of a pair read two registers.
+        Size *= 2;
+      } else if ((Insn & 0xbe400000) == 0x0c400000) {
+        // Up to four vectors.
+        Size = 64;
+        IsElement = Insn & 0x00800000;
+      } else {
+        IsElement = true;
+      }
+      Loads.push_back(
+          {First, Size,
+           IsElement ? std::optional<uint64_t>(Value) : std::nullopt});
+    }
+  }
+}
+
+RawCodeHandler::Padding
+AArch64RawCodeHandler::getTrailingPadding(ArrayRef<uint8_t> Code) const {
+  // The last word of the first \p Size bytes of the code.
+  auto getLastWord = [&](uint64_t Size) {
+    return support::endian::read32le(Code.data() + Size - 4);
+  };
+  uint64_t Size = Code.size();
+  while (Size >= 4 && getLastWord(Size) == 0)
+    Size -= 4;
+  const uint64_t NumZeroBytes = Code.size() - Size;
+  // Words of zeros and nop.
+  while (Size >= 4 && (getLastWord(Size) == 0 || getLastWord(Size) == Nop))
+    Size -= 4;
+  return {Code.size() - Size, NumZeroBytes};
+}
+
+namespace llvm::bolt {
+
+std::unique_ptr<RawCodeHandler> createAArch64RawCodeHandler() {
+  return std::make_unique<AArch64RawCodeHandler>();
+}
+
+} // namespace llvm::bolt
