@@ -85,6 +85,9 @@ void BinarySection::initFromMachO() {
   ELFFlags = ELF::SHF_ALLOC;
   if (Section.isText())
     ELFFlags |= ELF::SHF_EXECINSTR;
+  const uint32_t Flags = MachO->is64Bit() ? MachO->getSection64(Ref).flags
+                                          : MachO->getSection(Ref).flags;
+  HasSomeInstructions = Flags & MachO::S_ATTR_SOME_INSTRUCTIONS;
 
   // Contents of a section can change at run time if its segment is writable
   // or the program may make it writable: the maximum protection of the

@@ -10,6 +10,7 @@
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
 #include "bolt/Core/RawCodeHandler.h"
+#include "bolt/Passes/InstructionRuns.h"
 #include "llvm/ADT/SmallVector.h"
 
 namespace llvm {
@@ -28,15 +29,8 @@ void LoadsFromCode::scan(const BinaryContext &BC) {
   // skipped, or a requested profile dump function is rejected.
   const RawCodeHandler &RawCode = BC.getRawCodeHandler();
   SmallVector<RawCodeHandler::LoadedBytes, 16> Loads;
-  for (const auto &BFI : BC.getBinaryFunctions()) {
-    const BinaryFunction &Function = BFI.second;
-    ErrorOr<ArrayRef<uint8_t>> Data = Function.getData();
-    if (!Data)
-      continue;
-
-    Loads.clear();
-    RawCode.findLoads(ArrayRef<uint8_t>(Data->data(), Function.getSize()),
-                      Function.getAddress(), Loads);
+  // Add the ranges of the loads in Loads that are from code.
+  auto addLoadedRanges = [&]() {
     for (const RawCodeHandler::LoadedBytes &Load : Loads) {
       uint64_t End = Load.Address + Load.Size;
       // Where a table ends is not known: assume that the bytes from the load up
@@ -49,7 +43,29 @@ void LoadsFromCode::scan(const BinaryContext &BC) {
       if (isCode(Load.Address) || isCode(End - 1))
         LoadedRanges.emplace_back(Load.Address, End);
     }
+  };
+  auto addLoads = [&](ArrayRef<uint8_t> Code, uint64_t Address) {
+    Loads.clear();
+    RawCode.findLoads(Code, Address, Loads);
+    addLoadedRanges();
+  };
+  for (const auto &BFI : BC.getBinaryFunctions()) {
+    const BinaryFunction &Function = BFI.second;
+    ErrorOr<ArrayRef<uint8_t>> Data = Function.getData();
+    if (Data)
+      addLoads(ArrayRef<uint8_t>(Data->data(), Function.getSize()),
+               Function.getAddress());
   }
+  // The address can also be from before a branch to the code of the
+  // load.
+  forEachBranchContinuation(
+      BC, [&](ArrayRef<uint8_t> BranchCode, uint64_t BranchCodeAddress,
+              ArrayRef<uint8_t> TargetCode, uint64_t TargetAddress) {
+        Loads.clear();
+        RawCode.findLoadsAcrossBranch(BranchCode, BranchCodeAddress, TargetCode,
+                                      TargetAddress, Loads);
+        addLoadedRanges();
+      });
 
   // Merge the ranges that overlap.
   llvm::sort(LoadedRanges);

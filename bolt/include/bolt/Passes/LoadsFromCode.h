@@ -34,7 +34,8 @@ public:
   /// register that one of the four instructions before the load set to an
   /// address. Where a load takes its offset from a register, like an access to
   /// a table, all bytes up to the end of the function that contains the address
-  /// count as loaded.
+  /// count as loaded. Also follow a single direct branch from code that
+  /// computes the address to code that loads through it.
   void scan(const BinaryContext &BC);
 
   /// Return true if the scan found a load of bytes between \p Address and \p

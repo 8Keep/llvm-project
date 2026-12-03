@@ -35,7 +35,32 @@ public:
                                                     uint64_t PC) const override;
   void findLoads(ArrayRef<uint8_t> Code, uint64_t Address,
                  SmallVectorImpl<LoadedBytes> &Loads) const override;
+  void
+  findLoadsAcrossBranch(ArrayRef<uint8_t> BranchCode,
+                        uint64_t BranchCodeAddress,
+                        ArrayRef<uint8_t> TargetCode, uint64_t TargetAddress,
+                        SmallVectorImpl<LoadedBytes> &Loads) const override;
   Padding getTrailingPadding(ArrayRef<uint8_t> Code) const override;
+
+private:
+  /// The addresses that instructions put into registers, and the positions of
+  /// these instructions in the code that is read. The code at the target of a
+  /// branch is counted as if it followed the code before the branch.
+  struct RegisterAddresses {
+    static constexpr uint64_t Unknown = ~0ULL;
+    uint64_t Values[32];
+    uint64_t Offsets[32];
+    RegisterAddresses() {
+      std::fill(std::begin(Offsets), std::end(Offsets), Unknown);
+    }
+  };
+
+  /// Read the code \p Code at \p CodeAddress the way findLoads() does. Code
+  /// of \p Position bytes was read before it with \p Addresses. The
+  /// loads are appended to \p Loads if it is given.
+  void scanLoads(ArrayRef<uint8_t> Code, uint64_t CodeAddress,
+                 uint64_t Position, RegisterAddresses &Addresses,
+                 SmallVectorImpl<LoadedBytes> *Loads) const;
 };
 
 using InstKind = RawCodeHandler::InstKind;
@@ -190,12 +215,29 @@ AArch64RawCodeHandler::matchPCRelativeLoad(uint32_t Word, uint64_t PC) const {
 void AArch64RawCodeHandler::findLoads(
     ArrayRef<uint8_t> Code, uint64_t CodeAddress,
     SmallVectorImpl<LoadedBytes> &Loads) const {
-  constexpr uint64_t Unknown = ~0ULL;
+  RegisterAddresses Addresses;
+  scanLoads(Code, CodeAddress, /*Position=*/0, Addresses, &Loads);
+}
+
+void AArch64RawCodeHandler::findLoadsAcrossBranch(
+    ArrayRef<uint8_t> BranchCode, uint64_t BranchCodeAddress,
+    ArrayRef<uint8_t> TargetCode, uint64_t TargetAddress,
+    SmallVectorImpl<LoadedBytes> &Loads) const {
+  RegisterAddresses Addresses;
+  scanLoads(BranchCode, BranchCodeAddress, /*Position=*/0, Addresses,
+            /*Loads=*/nullptr);
+  scanLoads(TargetCode, TargetAddress, alignDown(BranchCode.size(), 4),
+            Addresses, &Loads);
+}
+
+void AArch64RawCodeHandler::scanLoads(
+    ArrayRef<uint8_t> Code, uint64_t CodeAddress, uint64_t Position,
+    RegisterAddresses &Addresses, SmallVectorImpl<LoadedBytes> *Loads) const {
+  constexpr uint64_t Unknown = RegisterAddresses::Unknown;
   // Addresses that the last instructions computed, by register, and the
   // offsets of these instructions.
-  uint64_t Values[32];
-  uint64_t ValueOffsets[32];
-  std::fill(std::begin(ValueOffsets), std::end(ValueOffsets), Unknown);
+  uint64_t *const Values = Addresses.Values;
+  uint64_t *const ValueOffsets = Addresses.Offsets;
   // A register has its address for the four instructions that follow the
   // one that set it.
   auto getValue = [&](uint8_t Reg, uint64_t Offset) {
@@ -205,13 +247,16 @@ void AArch64RawCodeHandler::findLoads(
     return Values[Reg];
   };
   auto addLoad = [&](uint64_t Address, uint64_t Size) {
-    if (Address != Unknown)
-      Loads.push_back({Address, Size, std::nullopt});
+    if (Loads && Address != Unknown)
+      Loads->push_back({Address, Size, std::nullopt});
   };
 
-  for (uint64_t Offset = 0; Offset + 4 <= Code.size(); Offset += 4) {
-    const uint32_t Insn = support::endian::read32le(Code.data() + Offset);
-    const uint64_t Address = CodeAddress + Offset;
+  for (uint64_t CodeOffset = 0; CodeOffset + 4 <= Code.size();
+       CodeOffset += 4) {
+    const uint32_t Insn = support::endian::read32le(Code.data() + CodeOffset);
+    const uint64_t Address = CodeAddress + CodeOffset;
+    // The position of the instruction in the code that is read, see above.
+    const uint64_t Offset = Position + CodeOffset;
 
     if (const std::optional<PCRelativeLoad> Load =
             matchPCRelativeLoad(Insn, Address)) {
@@ -294,9 +339,10 @@ void AArch64RawCodeHandler::findLoads(
       } else {
         IsElement = true;
       }
-      Loads.push_back(
-          {First, Size,
-           IsElement ? std::optional<uint64_t>(Value) : std::nullopt});
+      if (Loads)
+        Loads->push_back(
+            {First, Size,
+             IsElement ? std::optional<uint64_t>(Value) : std::nullopt});
     }
   }
 }

@@ -527,6 +527,149 @@ TEST(AArch64RawCodeHandlerTest, FindLoadsOfTableElements) {
   EXPECT_EQ(findLoads({Adr, 0xf8226820}, Code), Loads{Load(Data, 8, Data)});
 }
 
+/// The loads that the handler finds in the instructions \p TargetCode at
+/// \p TargetAddress as the code after the instructions \p BranchCode at
+/// \p BranchCodeAddress.
+Loads findLoadsAcrossBranch(std::initializer_list<uint32_t> BranchCode,
+                            uint64_t BranchCodeAddress,
+                            std::initializer_list<uint32_t> TargetCode,
+                            uint64_t TargetAddress) {
+  SmallVector<RawCodeHandler::LoadedBytes, 4> Found;
+  handler().findLoadsAcrossBranch(bytes(BranchCode), BranchCodeAddress,
+                                  bytes(TargetCode), TargetAddress, Found);
+  Loads Result;
+  for (const RawCodeHandler::LoadedBytes &L : Found)
+    Result.emplace_back(L.Address, L.Size, L.Table);
+  return Result;
+}
+
+/// The address of the code at the target of the branch in the tests of
+/// findLoadsAcrossBranch().
+constexpr uint64_t Target = 0x100006000ULL;
+
+TEST(AArch64RawCodeHandlerTest, FindLoadsAcrossBranch) {
+  const uint32_t Adr = a64::adr(1, Code, Data);
+  // cbz x0, Target as the second instruction.
+  const uint32_t Branch = a64::cbz(0, Code + 4, Target);
+  const Loads One{load(Data, 8)};
+  // The register has the address at the target of the branch.
+  EXPECT_EQ(
+      findLoadsAcrossBranch({Adr, Branch}, Code, {a64::ldr(0, 1)}, Target),
+      One);
+  // The loads before the branch are not among the loads.
+  EXPECT_EQ(findLoadsAcrossBranch(
+                {Adr, a64::ldr(0, 1, 8), a64::cbz(0, Code + 8, Target)}, Code,
+                {a64::ldr(0, 1)}, Target),
+            One);
+  // The page before the branch, and the rest of the address after it.
+  EXPECT_EQ(findLoadsAcrossBranch({a64::adrp(1, Code, Data), Branch}, Code,
+                                  {a64::addImm(1, 1, 0x10), a64::ldr(0, 1)},
+                                  Target),
+            One);
+  // An instruction after the branch that has a PC-relative address
+  // is at the target.
+  EXPECT_EQ(findLoadsAcrossBranch(
+                {Adr, Branch}, Code,
+                {a64::adr(2, Target, Target + 0x100), a64::ldr(0, 2),
+                 a64::ldrLiteral(3, Target + 8, Target + 0x200)},
+                Target),
+            (Loads{load(Target + 0x100, 8), load(Target + 0x200, 8)}));
+  // The branch is one of the four instructions after the one that sets the
+  // register.
+  EXPECT_EQ(findLoadsAcrossBranch({Adr, Branch}, Code,
+                                  {Nop, Nop, a64::ldr(0, 1)}, Target),
+            One);
+  EXPECT_EQ(findLoadsAcrossBranch({Adr, Branch}, Code,
+                                  {Nop, Nop, Nop, a64::ldr(0, 1)}, Target),
+            Loads{});
+  EXPECT_EQ(
+      findLoadsAcrossBranch({Adr, Nop, Nop, a64::cbz(0, Code + 12, Target)},
+                            Code, {a64::ldr(0, 1)}, Target),
+      One);
+  EXPECT_EQ(findLoadsAcrossBranch(
+                {Adr, Nop, Nop, Nop, a64::cbz(0, Code + 16, Target)}, Code,
+                {a64::ldr(0, 1)}, Target),
+            Loads{});
+  // No code before the branch, and none after it.
+  EXPECT_EQ(findLoadsAcrossBranch({}, Code, {a64::ldr(0, 1)}, Target), Loads{});
+  EXPECT_EQ(findLoadsAcrossBranch({Adr, Branch}, Code, {}, Target), Loads{});
+}
+
+TEST(AArch64RawCodeHandlerTest, FindLoadsAcrossBranchKeepsAddresses) {
+  const uint32_t Adr = a64::adr(1, Code, Data);
+  const uint32_t Branch = a64::cbz(0, Code + 4, Target);
+  auto loadsAtTarget = [&](std::initializer_list<uint32_t> TargetCode) {
+    return findLoadsAcrossBranch({Adr, Branch}, Code, TargetCode, Target);
+  };
+  const Loads One{load(Data, 8)};
+  const uint32_t Load = a64::ldr(0, 1);
+  // Nothing but its age ends the address of a register, as in findLoads().
+  // An instruction that gives the register another value can be one that a
+  // branch skips: cbz x3, <the load>; mov x1, x2
+  EXPECT_EQ(
+      loadsAtTarget({a64::cbz(3, Target, Target + 8), a64::mov(1, 2), Load}),
+      One);
+  // The value can be the address again, from a copy that the code before
+  // the branch made: add x2, x1, #0 and mov x1, x2
+  EXPECT_EQ(findLoadsAcrossBranch(
+                {Adr, a64::addImm(2, 1, 0), a64::cbz(0, Code + 8, Target)},
+                Code, {a64::mov(1, 2), Load}, Target),
+            One);
+  // A load into the register, a move of another register or of a number,
+  // an addition of a number and another register: ldr x1, [x2];
+  // ldp x1, x3, [x2]; mov x1, x2; mov x1, #1; add x1, x2, #8
+  for (uint32_t Word : {a64::ldr(1, 2), a64::ldp(1, 3, 2), a64::mov(1, 2),
+                        a64::movImm(1, 1), a64::addImm(1, 2, 8)})
+    EXPECT_EQ(loadsAtTarget({Word, Load}), One) << Word;
+  // The same before the branch.
+  EXPECT_EQ(findLoadsAcrossBranch(
+                {Adr, a64::ldr(1, 2), a64::cbz(0, Code + 8, Target)}, Code,
+                {Load}, Target),
+            One);
+  // Another address in the register takes the place of the address, also
+  // where a branch can skip the instruction that sets it: a register has
+  // one address, and it is followed over one branch.
+  EXPECT_EQ(loadsAtTarget({a64::adr(1, Target, Target + 0x100), Load}),
+            Loads{load(Target + 0x100, 8)});
+  EXPECT_EQ(loadsAtTarget({a64::cbz(3, Target, Target + 8),
+                           a64::adr(1, Target + 4, Target + 0x100), Load}),
+            Loads{load(Target + 0x100, 8)});
+}
+
+TEST(AArch64RawCodeHandlerTest, FindLoadsAcrossBranchInCompiledCode) {
+  // Compiled code that has the address of a function in a register before
+  // a branch and uses the register for something else after it: the
+  // load after the branch is treated as a load of the code of the function,
+  // which is skipped for it.
+  //
+  // Code of sqlite3 that stores the address of a function. After the
+  // branch the register is loaded with something else:
+  //   adrp x10, ...; add x10, x10, #0x784; strh w9, [sp, #0x34];
+  //   stp x4, x10, [sp, #0x10]; adrp x9, ...; add x9, x9, #0x95c;
+  //   str x9, [sp, #0x20]; cbz x21, ...
+  //   ldur x9, [x25, #-0x58]; ldrb w9, [x9]; cmp w9, #0xb1; b.ne ...
+  const std::initializer_list<uint32_t> Stores = {
+      0xf000012a, 0x911e114a, 0x79006be9, 0xa9012be4,
+      0xf0000129, 0x91257129, 0xf90013e9, 0xb4000135};
+  EXPECT_EQ(
+      findLoadsAcrossBranch(Stores, 0x1000775e4ULL,
+                            {0xf85a8329, 0x39400129, 0x7102c53f, 0x54009aa1},
+                            0x100077624ULL),
+      Loads{load(0x10009e95cULL, 1)});
+  // Code of clang that compares a pointer with the address of a function:
+  //   stp x29, x30, [sp, #0x10]; add x29, sp, #0x10; adrp x8, ...;
+  //   ldr x1, [x8, #0x758]; adrp x8, ...; add x8, x8, #0x630; cmp x1, x8;
+  //   b.eq ...
+  //   ldr x8, [x0, #0x18]; ldr x9, [x8]; ldr x9, [x9, #0x28]; mov x1, x0
+  EXPECT_EQ(
+      findLoadsAcrossBranch({0xa9017bfd, 0x910043fd, 0xb002d1c8, 0xf943ad01,
+                             0x90000008, 0x9118c108, 0xeb08003f, 0x54000080},
+                            0x10105376cULL,
+                            {0xf9400c08, 0xf9400109, 0xf9401529, 0xaa0003e1},
+                            0x101053798ULL),
+      Loads{load(0x101053630ULL, 8)});
+}
+
 TEST(AArch64RawCodeHandlerTest, TrailingPadding) {
   // The number of bytes of padding, and of zeros at the end.
   using Padding = std::pair<uint64_t, uint64_t>;

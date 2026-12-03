@@ -242,4 +242,23 @@ TEST_F(BinarySectionMachO, AZeroFillSectionIsVirtual) {
   }
 }
 
+TEST_F(BinarySectionMachO, ASectionWithSomeInstructionsCanHaveInstructions) {
+  std::string Bytes = buildImage(ImageSpec());
+  setSectionFlags(Bytes, "__TEXT", "__unwind_info",
+                  MachO::S_REGULAR | MachO::S_ATTR_SOME_INSTRUCTIONS);
+  load(Bytes);
+  ASSERT_TRUE(BC);
+
+  const BinarySection *Text = find("__TEXT,__text");
+  const BinarySection *Some = find("__TEXT,__unwind_info");
+  const BinarySection *Data = find("__DATA,__data");
+  ASSERT_TRUE(Text && Some && Data);
+  EXPECT_TRUE(Text->isText());
+  EXPECT_TRUE(Text->canHaveInstructions());
+  EXPECT_FALSE(Some->isText());
+  EXPECT_TRUE(Some->canHaveInstructions());
+  EXPECT_FALSE(Data->isText());
+  EXPECT_FALSE(Data->canHaveInstructions());
+}
+
 } // namespace
