@@ -14,6 +14,7 @@
 #define BOLT_REWRITE_MACHO_X86_REWRITE_INSTANCE_H
 
 #include "bolt/Core/Linker.h"
+#include "bolt/Rewrite/RewriteInstanceBase.h"
 #include "bolt/Utils/NameResolver.h"
 #include "llvm/Support/Error.h"
 #include <memory>
@@ -27,13 +28,8 @@ class MachOObjectFile;
 
 namespace bolt {
 
-class BinaryContext;
-class ProfileReaderBase;
-
-class MachOX86RewriteInstance {
+class MachOX86RewriteInstance : public RewriteInstanceBase {
   object::MachOObjectFile *InputFile;
-  StringRef ToolPath;
-  std::unique_ptr<BinaryContext> BC;
 
   NameResolver NR;
 
@@ -41,13 +37,9 @@ class MachOX86RewriteInstance {
 
   std::unique_ptr<ToolOutputFile> Out;
 
-  std::unique_ptr<ProfileReaderBase> ProfileReader;
   void preprocessProfileData();
   void processProfileDataPreCFG();
   void processProfileData();
-
-  static StringRef getNewSecPrefix() { return ".bolt.new"; }
-  static StringRef getOrgSecPrefix() { return ".bolt.org"; }
 
   void mapInstrumentationSection(StringRef SectionName,
                                  BOLTLinker::SectionMapper MapSection);
@@ -70,16 +62,18 @@ public:
   // construction. Constructors can’t return errors, so clients must test \p Err
   // after the object is constructed. Use `create` method instead.
   MachOX86RewriteInstance(object::MachOObjectFile *InputFile,
-                          StringRef ToolPath, Error &Err);
+                          StringRef ToolPath, raw_ostream &Stdout,
+                          raw_ostream &Stderr, Error &Err);
 
   static Expected<std::unique_ptr<MachOX86RewriteInstance>>
-  create(object::MachOObjectFile *InputFile, StringRef ToolPath);
-  ~MachOX86RewriteInstance();
+  create(object::MachOObjectFile *InputFile, StringRef ToolPath,
+         raw_ostream &Stdout = outs(), raw_ostream &Stderr = errs());
+  ~MachOX86RewriteInstance() override;
 
-  Error setProfile(StringRef FileName);
+  Error setProfile(StringRef FileName) override;
 
   /// Run all the necessary steps to read, optimize and rewrite the binary.
-  void run();
+  Error run() override;
 };
 
 } // namespace bolt

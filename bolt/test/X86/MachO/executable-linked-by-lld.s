@@ -56,6 +56,18 @@
 # REVERSED-NEXT:   retq
 
 
+# RUN: llvm-bolt %t.exe -o %t.logged --log-file=%t.log 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=QUIET --allow-empty
+# RUN: FileCheck %s --check-prefix=BOLT < %t.log
+# RUN: rm -rf %t.dir
+# RUN: not llvm-bolt %t.exe -o %t.dir/out --log-file=%t.exit.log 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=CREATE
+# RUN: FileCheck %s --check-prefix=BOLT < %t.exit.log
+
+# QUIET-NOT: BOLT-INFO
+# QUIET-NOT: BOLT-WARNING
+# CREATE: BOLT-ERROR: 'cannot create output object file'
+
 ## The counters of instrumented code have no place in the output.
 # RUN: not llvm-bolt %t.exe -o %t.null -instrument 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=INSTRUMENT

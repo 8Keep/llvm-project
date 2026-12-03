@@ -58,13 +58,13 @@ public:
          const char *const *Argv, StringRef ToolPath,
          raw_ostream &Stdout = llvm::outs(),
          raw_ostream &Stderr = llvm::errs());
-  ~RewriteInstance();
+  ~RewriteInstance() override;
 
   /// Assign profile from \p Filename to this instance.
-  Error setProfile(StringRef Filename);
+  Error setProfile(StringRef Filename) override;
 
   /// Run all the necessary steps to read, optimize and rewrite the binary.
-  Error run();
+  Error run() override;
 
   /// Write run stats and resource usage as JSON to \p Path. Wall time is
   /// measured from \p StartTime.

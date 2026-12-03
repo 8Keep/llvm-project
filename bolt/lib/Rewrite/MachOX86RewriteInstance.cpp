@@ -58,18 +58,21 @@ namespace bolt {
 
 Expected<std::unique_ptr<MachOX86RewriteInstance>>
 MachOX86RewriteInstance::create(object::MachOObjectFile *InputFile,
-                                StringRef ToolPath) {
+                                StringRef ToolPath, raw_ostream &Stdout,
+                                raw_ostream &Stderr) {
   Error Err = Error::success();
-  auto MachORI =
-      std::make_unique<MachOX86RewriteInstance>(InputFile, ToolPath, Err);
+  auto MachORI = std::make_unique<MachOX86RewriteInstance>(InputFile, ToolPath,
+                                                           Stdout, Stderr, Err);
   if (Err)
     return std::move(Err);
   return std::move(MachORI);
 }
 
 MachOX86RewriteInstance::MachOX86RewriteInstance(
-    object::MachOObjectFile *InputFile, StringRef ToolPath, Error &Err)
-    : InputFile(InputFile), ToolPath(ToolPath) {
+    object::MachOObjectFile *InputFile, StringRef ToolPath, raw_ostream &Stdout,
+    raw_ostream &Stderr, Error &Err)
+    : RewriteInstanceBase(InputFile, ToolPath, Stdout, Stderr),
+      InputFile(InputFile) {
   ErrorAsOutParameter EAO(&Err);
 
   // The in-place rewriter cannot map the emitted counters and tables.
@@ -84,8 +87,7 @@ MachOX86RewriteInstance::MachOX86RewriteInstance(
   auto BCOrErr = BinaryContext::createBinaryContext(
       TT, TT, std::make_shared<orc::SymbolStringPool>(),
       InputFile->getFileName(), nullptr,
-      /* IsPIC */ true, DWARFContext::create(*InputFile),
-      {llvm::outs(), llvm::errs()});
+      /* IsPIC */ true, DWARFContext::create(*InputFile), {Stdout, Stderr});
   if (Error E = BCOrErr.takeError()) {
     Err = std::move(E);
     return;
@@ -242,8 +244,8 @@ void MachOX86RewriteInstance::discoverFileObjects() {
     // TODO: It happens for some symbols (e.g. __mh_execute_header).
     // Add proper logic to handle them correctly.
     if (!Section) {
-      errs() << "BOLT-WARNING: no section found for address " << Address
-             << "\n";
+      BC->errs() << "BOLT-WARNING: no section found for address " << Address
+                 << "\n";
       continue;
     }
 
@@ -582,7 +584,7 @@ void MachOX86RewriteInstance::adjustCommandLineOptions() {
   BC->X86AlignBranchBoundaryHotOnly = opts::X86AlignBranchBoundaryHotOnly;
 }
 
-void MachOX86RewriteInstance::run() {
+Error MachOX86RewriteInstance::run() {
   adjustCommandLineOptions();
 
   readSpecialSections();
@@ -606,6 +608,7 @@ void MachOX86RewriteInstance::run() {
   emitAndLink();
 
   rewriteFile();
+  return Error::success();
 }
 
 MachOX86RewriteInstance::~MachOX86RewriteInstance() {}
