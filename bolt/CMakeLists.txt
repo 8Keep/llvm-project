@@ -105,6 +105,14 @@ if (BOLT_ENABLE_RUNTIME)
   endif()
 endif()
 
+set(BOLT_ENABLE_DARWIN_RUNTIME_default OFF)
+if (CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+  set(BOLT_ENABLE_DARWIN_RUNTIME_default ON)
+endif()
+option(BOLT_ENABLE_DARWIN_RUNTIME
+  "Build and install the BOLT runtime for arm64 macOS binaries"
+  ${BOLT_ENABLE_DARWIN_RUNTIME_default})
+
 set(BOLT_CLANG_EXE "" CACHE FILEPATH "Path to clang executable for the target \
 architecture for use in BOLT tests")
 set(BOLT_LLD_EXE "" CACHE FILEPATH "Path to lld executable for the target \
@@ -140,8 +148,23 @@ if (LLVM_INCLUDE_TESTS)
   endif()
 endif()
 
+# libbolt_rt_instr_osx.a is the runtime of instrumented arm64 macOS binaries, so
+# it is of use only if llvm-bolt targets AArch64. BOLT_ENABLE_DARWIN_RUNTIME
+# makes it one of the runtime libraries, which are built by default and
+# installed. Otherwise only the tests build it, to instrument their inputs:
+# the build of llvm-bolt and the installation do not pay for it.
+set(BOLT_DARWIN_RUNTIME OFF)
+if (BOLT_ENABLE_RUNTIME AND "AArch64" IN_LIST BOLT_TARGETS_TO_BUILD)
+  if (BOLT_ENABLE_DARWIN_RUNTIME)
+    set(BOLT_DARWIN_RUNTIME ON)
+  elseif (BOLT_INCLUDE_TESTS)
+    set(BOLT_DARWIN_RUNTIME TEST_ONLY)
+  endif()
+endif()
+
 if (BOLT_ENABLE_RUNTIME)
   message(STATUS "Building BOLT runtime libraries for ${CMAKE_SYSTEM_PROCESSOR}")
+  message(STATUS "BOLT runtime library for Darwin: ${BOLT_DARWIN_RUNTIME}")
   set(extra_args "")
   if(CMAKE_SYSROOT)
     list(APPEND extra_args -DCMAKE_SYSROOT=${CMAKE_SYSROOT})
@@ -159,6 +182,7 @@ if (BOLT_ENABLE_RUNTIME)
                -DLLVM_LIBDIR_SUFFIX=${LLVM_LIBDIR_SUFFIX}
                -DLLVM_LIBRARY_DIR=${LLVM_LIBRARY_DIR}
                -DBOLT_BUILT_STANDALONE=${BOLT_BUILT_STANDALONE}
+               -DBOLT_DARWIN_RUNTIME=${BOLT_DARWIN_RUNTIME}
                ${extra_args}
     INSTALL_COMMAND ""
     BUILD_ALWAYS True
@@ -168,6 +192,29 @@ if (BOLT_ENABLE_RUNTIME)
   add_llvm_install_targets(install-bolt_rt
     DEPENDS bolt_rt bolt
     COMPONENT bolt)
+  if (BOLT_DARWIN_RUNTIME STREQUAL "TEST_ONLY")
+    # bolt_rt builds, and the rule above installs, the default targets of the
+    # runtime project. The Darwin runtime is not one of them in this mode.
+    set(build_config "")
+    if (CMAKE_CONFIGURATION_TYPES)
+      set(build_config --config $<CONFIG>)
+    endif()
+    ExternalProject_Add_Step(bolt_rt test-depends
+      COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR>
+              --target bolt_rt_test_depends ${build_config}
+      COMMENT "Building the BOLT runtime libraries used only by tests"
+      DEPENDEES build
+      EXCLUDE_FROM_MAIN TRUE
+      ALWAYS TRUE)
+    ExternalProject_Add_StepTargets(bolt_rt test-depends)
+    list(APPEND BOLT_TEST_DEPS bolt_rt-test-depends)
+  endif()
+  if (NOT BOLT_DARWIN_RUNTIME)
+    # The tests require the archive in the build directory of the runtime, among
+    # other things, for the Darwin runtime to count as available: do not keep
+    # one from an earlier configuration.
+    file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/bolt_rt-bins/lib${LLVM_LIBDIR_SUFFIX}/libbolt_rt_instr_osx.a")
+  endif()
   set(LIBBOLT_RT_INSTR "${CMAKE_CURRENT_BINARY_DIR}/bolt_rt-bins/lib${LLVM_LIBDIR_SUFFIX}/libbolt_rt_instr.a")
   set(LIBBOLT_RT_HUGIFY "${CMAKE_CURRENT_BINARY_DIR}/bolt_rt-bins/lib${LLVM_LIBDIR_SUFFIX}/libbolt_rt_hugify.a")
 endif()

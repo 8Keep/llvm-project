@@ -40,6 +40,55 @@
 
 #pragma GCC visibility push(hidden)
 
+extern "C" {
+
+// Main counters inserted by instrumentation, incremented during runtime when
+// points of interest (locations) in the program are reached. Those are direct
+// calls and direct and indirect branches (local ones). There are also counters
+// for basic block execution if they are a spanning tree leaf and need to be
+// counted in order to infer the execution count of other edges of the CFG.
+extern uint64_t __bolt_instr_locations[];
+extern uint32_t __bolt_num_counters;
+// Descriptions are serialized metadata about binary functions written by BOLT,
+// so we have a minimal understanding about the program structure. For a
+// reference on the exact format of this metadata, see *Description structs,
+// Location, IntrumentedNode and EntryNode.
+// Number of indirect call site descriptions
+extern uint32_t __bolt_instr_num_ind_calls;
+// Number of indirect call target descriptions
+extern uint32_t __bolt_instr_num_ind_targets;
+// Number of function descriptions
+extern uint32_t __bolt_instr_num_funcs;
+// Time to sleep across dumps (when we write the fdata profile to disk)
+extern uint32_t __bolt_instr_sleep_time;
+// Max size of bump allocator
+extern uint32_t __bolt_instr_max_size;
+// Do not clear counters across dumps, rewrite file with the updated values
+extern bool __bolt_instr_no_counters_clear;
+// Wait until all forks of instrumented process will finish
+extern bool __bolt_instr_wait_forks;
+// Filename to dump data to
+extern char __bolt_instr_filename[];
+// Instumented binary file path
+extern char __bolt_instr_binpath[];
+// If true, append current PID to the fdata filename when creating it so
+// different invocations of the same program can be differentiated.
+extern bool __bolt_instr_use_pid;
+// Functions that will be used to instrument indirect calls. BOLT static pass
+// will identify indirect calls and modify them to load the address in these
+// trampolines and call this address instead. BOLT can't use direct calls to
+// our handlers because our addresses here are not known at analysis time. We
+// only support resolving dependencies from this file to the output of BOLT,
+// *not* the other way around.
+// TODO: We need better linking support to make that happen.
+extern void (*__bolt_ind_call_counter_func_pointer)();
+extern void (*__bolt_ind_tailcall_counter_func_pointer)();
+// Function pointers to init/fini trampoline routines in the binary, so we can
+// resume regular execution of these functions that we hooked
+extern void __bolt_start_trampoline();
+extern void __bolt_fini_trampoline();
+}
+
 namespace {
 
 /// A simple allocator that mmaps a fixed size region and manages this space
@@ -85,13 +134,17 @@ public:
       boltHandleFatalAndRecover();
       return nullptr;
     }
+#elif defined(BOLT_RT_ASSERT_RETURNS)
+    // Check before writing the allocation header, including when even the
+    // header would not fit at the end of the mapping.
+    assert(Size <= MaxSize - StackSize, "allocator ran out of memory");
 #endif
     uint8_t *AllocAddress = StackBase + StackSize + sizeof(EntryMetadata);
     auto *M = reinterpret_cast<EntryMetadata *>(StackBase + StackSize);
     M->Magic = Magic;
     M->AllocSize = Size;
     StackSize += Size;
-#if !defined(ANDROID_AARCH64)
+#if !defined(ANDROID_AARCH64) && !defined(BOLT_RT_ASSERT_RETURNS)
     assert(StackSize < MaxSize, "allocator ran out of memory");
 #endif
     return AllocAddress;
@@ -142,7 +195,12 @@ public:
   void setShared(bool S) { Shared = S; }
 
   void destroy() {
+#if defined(BOLT_RT_ASSERT_RETURNS)
+    // Recovering from the first allocation can leave StackBase at MAP_FAILED.
+    if (StackBase == nullptr || StackBase == MAP_FAILED)
+#else
     if (StackBase == nullptr)
+#endif
       return;
     __munmap(StackBase, MaxSize);
   }
@@ -531,6 +589,9 @@ struct EntryNode {
   uint64_t Address;
 };
 
+// Match the serialized layouts in InstrumentationSummary.h.
+static_assert(sizeof(CallDescription) == 32 && sizeof(EntryNode) == 16);
+
 struct FunctionDescription {
   uint32_t NumLeafNodes;
   const InstrumentedNode *LeafNodes;
@@ -588,6 +649,15 @@ int compareStr(const char *Str1, const char *Str2, int Size) {
   return 1;
 }
 
+// A line of the profile is formatted on the stack, or in the one buffer of a
+// runtime whose system header names it (BOLT_RT_LINE_BUFFER).
+#if defined(BOLT_RT_LINE_BUFFER)
+char BOLT_RT_LINE_BUFFER[BufSize];
+#define BOLT_PROFILE_LINE_BUFFER char *LineBuf = BOLT_RT_LINE_BUFFER
+#else
+#define BOLT_PROFILE_LINE_BUFFER char LineBuf[BufSize]
+#endif
+
 /// Output Location to the fdata file
 #if defined(ANDROID_AARCH64)
 __attribute__((noinline))
@@ -639,6 +709,30 @@ FunctionDescription::FunctionDescription(const uint8_t *FuncDesc) {
   EntryNodes = reinterpret_cast<const EntryNode *>(
       FuncDesc + 16 + NumLeafNodes * sizeof(InstrumentedNode) +
       NumEdges * sizeof(EdgeDescription) + NumCalls * sizeof(CallDescription));
+}
+
+/// Decode the payload shared by the file note and the loaded tables.
+void decodeDescriptions(const uint8_t *Tables, ProfileWriterContext &Result) {
+  uint32_t IndCallDescSize = *reinterpret_cast<const uint32_t *>(Tables);
+  uint32_t IndCallTargetDescSize =
+      *reinterpret_cast<const uint32_t *>(Tables + 4 + IndCallDescSize);
+  uint32_t FuncDescSize = *reinterpret_cast<const uint32_t *>(
+      Tables + 8 + IndCallDescSize + IndCallTargetDescSize);
+  Result.IndCallDescriptions =
+      reinterpret_cast<const IndCallDescription *>(Tables + 4);
+  Result.IndCallTargets = reinterpret_cast<const IndCallTargetDescription *>(
+      Tables + 8 + IndCallDescSize);
+  Result.FuncDescriptions =
+      Tables + 12 + IndCallDescSize + IndCallTargetDescSize;
+  Result.Strings =
+      reinterpret_cast<const char *>(Result.FuncDescriptions + FuncDescSize);
+}
+
+/// Read the descriptions that BOLT has loaded with the image at \p Tables.
+ProfileWriterContext readDescriptions(const uint8_t *Tables) {
+  ProfileWriterContext Result{};
+  decodeDescriptions(Tables, Result);
+  return Result;
 }
 
 /// This is part of a simple CFG representation in memory, where we store
@@ -1203,7 +1297,7 @@ const uint8_t *writeFunctionProfile(int FD, ProfileWriterContext &Ctx,
     if (Freq == 0)
       continue;
     const EdgeDescription *Desc = &F.Edges[I];
-    char LineBuf[BufSize];
+    BOLT_PROFILE_LINE_BUFFER;
     char *Ptr = LineBuf;
     Ptr = serializeLoc(Ctx, Ptr, Desc->From, BufSize);
     Ptr = serializeLoc(Ctx, Ptr, Desc->To, BufSize - (Ptr - LineBuf));
@@ -1217,7 +1311,7 @@ const uint8_t *writeFunctionProfile(int FD, ProfileWriterContext &Ctx,
     const uint64_t Freq = G->CallFreqs[I];
     if (Freq == 0)
       continue;
-    char LineBuf[BufSize];
+    BOLT_PROFILE_LINE_BUFFER;
     char *Ptr = LineBuf;
     const CallDescription *Desc = &F.Calls[I];
     Ptr = serializeLoc(Ctx, Ptr, Desc->From, BufSize);
@@ -1231,6 +1325,58 @@ const uint8_t *writeFunctionProfile(int FD, ProfileWriterContext &Ctx,
   G->~Graph();
   Alloc.deallocate(G);
   return next;
+}
+
+const IndCallTargetDescription *
+ProfileWriterContext::lookupIndCallTarget(uint64_t Target) const {
+  uint32_t B = 0;
+  uint32_t E = __bolt_instr_num_ind_targets;
+  if (E == 0)
+    return nullptr;
+  do {
+    uint32_t I = (E - B) / 2 + B;
+    if (IndCallTargets[I].Address == Target)
+      return &IndCallTargets[I];
+    if (IndCallTargets[I].Address < Target)
+      B = I + 1;
+    else
+      E = I;
+  } while (B < E);
+  return nullptr;
+}
+
+/// Check a single call flow for a callee versus all known callers. If there are
+/// less callers than what the callee expects, write the difference with source
+/// [unknown] in the profile.
+void visitCallFlowEntry(CallFlowHashTable::MapEntry &Entry, int FD,
+                        ProfileWriterContext *Ctx) {
+  DEBUG(reportNumber("Call flow entry address: 0x", Entry.Key, 16));
+  DEBUG(reportNumber("Calls: ", Entry.Calls, 10));
+  DEBUG(reportNumber("Reported entry frequency: ", Entry.Val, 10));
+  DEBUG({
+    if (Entry.Calls > Entry.Val)
+      report("  More calls than expected!\n");
+  });
+  if (Entry.Val <= Entry.Calls)
+    return;
+  DEBUG(reportNumber(
+      "  Balancing calls with traffic: ", Entry.Val - Entry.Calls, 10));
+  const IndCallTargetDescription *TargetDesc =
+      Ctx->lookupIndCallTarget(Entry.Key);
+  if (!TargetDesc) {
+    // There is probably something wrong with this callee and this should be
+    // investigated, but I don't want to assert and lose all data collected.
+    DEBUG(report("WARNING: failed to look up call target!\n"));
+    return;
+  }
+  BOLT_PROFILE_LINE_BUFFER;
+  char *Ptr = LineBuf;
+  Ptr = strCopy(Ptr, "0 [unknown] 0 ", BufSize);
+  Ptr = serializeLoc(*Ctx, Ptr, TargetDesc->Loc, BufSize - (Ptr - LineBuf));
+  Ptr = strCopy(Ptr, "0 ", BufSize - (Ptr - LineBuf) - 25);
+  Ptr = intToStr(Ptr, Entry.Val - Entry.Calls, 10);
+  *Ptr++ = '\n';
+  __write(FD, LineBuf, Ptr - LineBuf);
 }
 
 } // anonymous namespace
