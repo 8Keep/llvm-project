@@ -188,13 +188,11 @@ MachORewriteInstance::create(object::MachOObjectFile *InputFile,
 StringRef MachORewriteInstance::findOwnOptionOnCommandLine() {
   // Every option that only this rewriter reads. The order decides which
   // of several the caller names.
-  const cl::Option *const Options[] = {&opts::MachOInstrumentPosixExit,
-                                       &opts::MachOInstrumentPartial,
-                                       &opts::MachOAllowSectionless,
-                                       &opts::MachOIndirectTargetsReadX16,
-                                       &opts::MachOKeepUUID,
-                                       &opts::MachONoUnwindFunctions,
-                                       &opts::MachOReuseUnwindEntries};
+  const cl::Option *const Options[] = {
+      &opts::MachOInstrumentationDumpFunction, &opts::MachOInstrumentPosixExit,
+      &opts::MachOInstrumentPartial,           &opts::MachOAllowSectionless,
+      &opts::MachOIndirectTargetsReadX16,      &opts::MachOKeepUUID,
+      &opts::MachONoUnwindFunctions,           &opts::MachOReuseUnwindEntries};
   for (const cl::Option *Option : Options)
     if (Option->getNumOccurrences())
       return Option->ArgStr;
@@ -1155,6 +1153,10 @@ MachORewriteInstance::planRoomForAll() const {
     NumHooks += 1 + ExitHooks->ExitStubs.size();
     for (const auto &Stub : ExitHooks->ExitStubs)
       Entries.push_back(Stub.Address);
+    if (ManualDumpFunction) {
+      ++NumHooks;
+      Entries.push_back(ManualDumpFunction->getAddress());
+    }
   }
 
   // The sections by address, with a bound of how far a link with other
@@ -1921,6 +1923,9 @@ Error MachORewriteInstance::runSteps() {
 
   if (Error E = collectCodeReferences())
     return E;
+  if (Error E = findManualDumpFunction())
+    return E;
+
   if (Error E = selectFunctionsToProcess())
     return E;
 

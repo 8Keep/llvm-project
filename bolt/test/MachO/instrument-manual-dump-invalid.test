@@ -1,0 +1,151 @@
+## Check that llvm-bolt rejects an --instrumentation-dump-function that it
+## cannot replace, before it writes an output. The option takes the exact name
+## of one function in the symbol table. Anything else is rejected: a name that
+## is absent, imported, used twice, shared, not a function, or not a function's
+## only entry, a function whose first instruction is also data, and a function
+## that the new code cannot be reached from.
+
+# REQUIRES: bolt-runtime-darwin-arm64
+# RUN: rm -rf %t && mkdir %t
+# RUN: %clang %macho_cflags -c %S/Inputs/instrument-manual-dump-invalid.S -o %t/first.o
+# RUN: %clang %macho_cflags -DSECOND -c %S/Inputs/instrument-manual-dump-invalid.S -o %t/second.o
+# RUN: %macho_lld_nopad -headerpad 0x8000 %t/first.o %t/second.o -o %t/exe
+# RUN: llvm-nm %t/exe | FileCheck %s --check-prefix=SYMBOLS
+
+# SYMBOLS-DAG: T _first_name
+# SYMBOLS-DAG: T _second_name
+# SYMBOLS-DAG: T _second_entry
+# SYMBOLS-DAG: t _same_name
+# SYMBOLS-DAG: t _same_name
+# SYMBOLS-DAG: U _exit
+# SYMBOLS-DAG: D _object
+
+# DEFINE: %{name} = _plain
+# DEFINE: %{exe} = %t/exe
+# DEFINE: %{bolt} = %macho_bolt %{exe} -instrument --instrumentation-file=%t/prof.fdata \
+# DEFINE:   --instrumentation-dump-function=%{name} -o %t/out
+## An error neither creates the output nor touches one that is there.
+# DEFINE: %{absent} = %python -c "import os, sys; sys.exit(os.path.exists(sys.argv[1]))" %t/out
+# DEFINE: %{rejected} = rm -f %t/out && not %{bolt} > %t/log 2>&1 && %{absent} && \
+# DEFINE:   cp %t/first.o %t/out && not %{bolt} > %t/log.again 2>&1 && cmp %t/first.o %t/out && \
+# DEFINE:   diff %t/log %t/log.again && \
+# DEFINE:   FileCheck %s --implicit-check-not='BOLT-INFO: Mach-O manual dump function' < %t/log --check-prefix
+
+## The fixture itself is fine: the plain function is accepted.
+# RUN: %{bolt} | FileCheck %s --check-prefix=PLAIN
+# RUN: %python %S/Inputs/instrument-manual-dump-check.py %t/exe %t/out _plain direct --wrapper __bolt_instr_dump_hook
+# RUN: rm %t/out
+# PLAIN: BOLT-INFO: Mach-O manual dump function _plain at 0x{{[0-9a-f]+}} redirects
+
+## A hook in its own linker atom after a BL or BLR. Nops may align the entry.
+# REDEFINE: %{name} = _after_bl
+# RUN: %{bolt} | FileCheck %s --check-prefix=BL
+# RUN: %python %S/Inputs/instrument-manual-dump-check.py %t/exe %t/out _after_bl direct --wrapper __bolt_instr_dump_hook
+# RUN: rm %t/out
+# REDEFINE: %{name} = _after_blr
+# RUN: %{bolt} | FileCheck %s --check-prefix=BLR
+# RUN: rm %t/out
+# BL: Mach-O manual dump function _after_bl at 0x{{[0-9a-f]+}} redirects
+# BLR: Mach-O manual dump function _after_blr at 0x{{[0-9a-f]+}} redirects
+
+## A call alone is not evidence of a dedicated entry. A branch from the
+## preceding atom enters the hook with a live frame, or linker starts are absent.
+# REDEFINE: %{name} = _after_branch
+# RUN: %{rejected} BRANCH
+# REDEFINE: %{name} = _after_split
+# RUN: %{rejected} SPLIT
+# REDEFINE: %{name} = _restores_frame
+# RUN: %{rejected} FRAME
+# SPLIT: manual dump function '_after_split': the preceding code can fall through into it
+# FRAME: manual dump function '_restores_frame': the preceding code can fall through into it
+# RUN: %macho_lld_nopad -headerpad 0x8000 -no_function_starts %t/first.o %t/second.o -o %t/no-starts
+# REDEFINE: %{exe} = %t/no-starts
+# REDEFINE: %{name} = _after_bl
+# RUN: %{rejected} NOSTART
+# BRANCH: manual dump function '_after_branch': the preceding code can fall through into it
+# NOSTART: manual dump function '_after_bl': the preceding code can fall through into it
+# REDEFINE: %{name} = _plain
+# RUN: rm %t/out && %{bolt} | FileCheck %s --check-prefix=PLAIN
+# REDEFINE: %{exe} = %t/exe
+# RUN: rm %t/out
+
+## The option belongs to instrumentation, and it needs a name.
+# RUN: not %macho_bolt %t/exe --instrumentation-dump-function=_plain -o %t/out > %t/log 2>&1
+# RUN: FileCheck %s --check-prefix=USAGE < %t/log
+# RUN: %{absent}
+# REDEFINE: %{name} =
+# RUN: %{rejected} USAGE
+# USAGE: --instrumentation-dump-function requires --instrument and a nonempty input symbol.
+
+## Names are matched exactly as the symbol table spells them: no C spelling
+## without the underscore, no prefix.
+# REDEFINE: %{name} = plain
+# RUN: %{rejected} SPELLING
+# REDEFINE: %{name} = _plai
+# RUN: %{rejected} PREFIX
+# REDEFINE: %{name} = _no_such_function
+# RUN: %{rejected} MISSING
+# SPELLING: manual dump function 'plain': input symbol not found.
+# PREFIX: manual dump function '_plai': input symbol not found.
+# MISSING: manual dump function '_no_such_function': input symbol not found.
+
+## An import.
+# REDEFINE: %{name} = _exit
+# RUN: %{rejected} UNDEFINED
+# UNDEFINED: manual dump function '_exit': not a defined section symbol.
+
+## One local function of that name in each of two objects.
+# REDEFINE: %{name} = _same_name
+# RUN: %{rejected} AMBIGUOUS
+# AMBIGUOUS: manual dump function '_same_name': ambiguous input symbol.
+
+## Not code.
+# REDEFINE: %{name} = _object
+# RUN: %{rejected} DATA
+# REDEFINE: %{name} = __mh_execute_header
+# RUN: %{rejected} HEADER
+# DATA: manual dump function '_object': not in a regular executable code section.
+# HEADER: manual dump function '__mh_execute_header': not a primary function entry
+
+## The program's entry point has a wrapper of its own.
+# REDEFINE: %{name} = _main
+# RUN: %{rejected} MAIN
+# MAIN: manual dump function '_main': cannot replace LC_MAIN.
+
+## Something reads the instruction that would be replaced.
+# REDEFINE: %{name} = _word_is_read
+# RUN: %{rejected} LOADED
+# LOADED: manual dump function '_word_is_read': the first instruction is also read as data.
+
+## Two names for one address: replacing one replaces the other.
+# REDEFINE: %{name} = _first_name
+# RUN: %{rejected} ALIAS1
+# REDEFINE: %{name} = _second_name
+# RUN: %{rejected} ALIAS2
+# ALIAS1: manual dump function '_first_name': aliased or alternate function entry.
+# ALIAS2: manual dump function '_second_name': aliased or alternate function entry.
+
+## 200 MiB of zero-fill put the new code out of reach of a direct branch, and
+## the header has room for the two segments but for no branch island.
+# RUN: %clang %macho_cflags -O2 -fno-unroll-loops -fno-optimize-sibling-calls -fno-jump-tables \
+# RUN:   -fno-stack-protector -DFAR_GAP -c %S/Inputs/instrument-manual-dump-daemon.c -o %t/gap.o
+# RUN: %clang %macho_cflags -c %S/Inputs/instrument-manual-dump-stub.S -o %t/stub.o
+# RUN: ld64.lld -arch arm64 -platform_version macos 13.0 13.0 \
+# RUN:   -syslibroot %S/Inputs/instrument-manual-dump.sdk -lSystem -headerpad 0x180 \
+# RUN:   %t/gap.o %t/stub.o -o %t/far
+# REDEFINE: %{exe} = %t/far
+# REDEFINE: %{name} = ___llvm_profile_write_file
+# RUN: %{rejected} ROOM
+# ROOM: cannot redirect manual dump function '___llvm_profile_write_file': no branch island in reach of the original code at 0x{{[0-9a-f]+}}. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions.{{$}}
+
+## A symbol inside a function that begins earlier: the code before it runs
+## into it with a frame already pushed. ld64.lld writes two unwind entries and
+## Apple's ld one; neither marks the symbol.
+# REDEFINE: %{exe} = %t/exe
+# REDEFINE: %{name} = _second_entry
+# RUN: %{rejected} ALTERNATE
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ xcrun --sdk macosx cc -arch arm64 -mmacosx-version-min=13.0 \
+# RUN:   -Wl,-headerpad,0x8000 %t/first.o %t/second.o -o %t/exe.apple %}
+# REDEFINE: %{exe} = %t/exe.apple
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{rejected} ALTERNATE %}
+# ALTERNATE: manual dump function '_second_entry': the preceding code can fall through into it

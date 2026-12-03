@@ -24,7 +24,7 @@ namespace llvm {
 namespace bolt {
 
 /// The outcome for the entries that instrumentation redirects: the stubs of the
-/// exit functions.
+/// exit functions and the function that is replaced by a profile dump.
 struct MachORewriteInstance::InstrumentationRedirects {
   uint64_t DirectHooks = 0, IslandHooks = 0;
   uint64_t DirectPosix = 0, IslandPosix = 0, DirectExit = 0, IslandExit = 0;

@@ -34,6 +34,7 @@ enum class SkipReason : uint8_t {
   // The user did not select the function.
   Excluded,
   NotInProfileOrExcluded,
+  ReplacedByProfileDumpFunction,
 
   // BOLT moves the code of one segment.
   CodeOutsideOfTextSegment,

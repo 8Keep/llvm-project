@@ -54,6 +54,24 @@
 # RUN: %macho_lld -segprot __CODE2 r r %t.o -o %t.r.exe
 # RUN: llvm-bolt %t.r.exe -o %t.r.bolt -v=2 | FileCheck %s
 
+## A function of the other segment can be the function that writes the
+## profile, like a function of __TEXT that is skipped: its first
+## instruction becomes a branch to the code that writes the profile.
+# RUN: %if bolt-runtime-darwin-arm64 %{ %macho_bolt %t.exe -o %t.dump.bolt \
+# RUN:   -instrument --instrumentation-file=%t.fdata -v=2 \
+# RUN:   --instrumentation-dump-function=_other \
+# RUN:   | FileCheck %s --check-prefix=DUMP %}
+# RUN: %if bolt-runtime-darwin-arm64 %{ llvm-objdump -d --no-show-raw-insn \
+# RUN:   %t.dump.bolt | FileCheck %s --check-prefix=DUMP-CODE %}
+
+# DUMP-DAG: BOLT-INFO: _other is skipped: replaced by the requested profile dump function
+# DUMP-DAG: BOLT-INFO: _inside is skipped: code outside the __TEXT segment
+# DUMP:     BOLT-INFO: Mach-O manual dump function _other at 0x{{[0-9a-f]+}} redirects directly
+
+# DUMP-CODE:      <_other>:
+# DUMP-CODE-NEXT:   b 0x{{.*}} <__bolt_instr_dump_hook>
+# DUMP-CODE-NEXT:   mov x29, sp
+
 ## The segment as the linker makes it, with the initial protections rwx, and
 ## with protections that the program can change to rwx. The same for __TEXT.
 # RUN: rm -f %t.bolt

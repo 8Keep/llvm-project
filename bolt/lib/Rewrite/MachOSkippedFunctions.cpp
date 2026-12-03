@@ -21,6 +21,8 @@ StringRef getSkipReasonText(SkipReason Reason) {
     return "excluded";
   case SkipReason::NotInProfileOrExcluded:
     return "not in the profile or excluded";
+  case SkipReason::ReplacedByProfileDumpFunction:
+    return "replaced by the requested profile dump function";
   case SkipReason::CodeOutsideOfTextSegment:
     return "code outside the __TEXT segment";
   case SkipReason::InteriorPointer:

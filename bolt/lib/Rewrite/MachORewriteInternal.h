@@ -46,6 +46,7 @@ enum MachONoUnwindFunctionsType : char {
 // Options of the rewriter. MachORewriteInstance.cpp,
 // MachORewriteInstrumentation.cpp and MachORewriteSelection.cpp define them.
 extern llvm::cl::opt<bool> MachOAllowSectionless;
+extern llvm::cl::opt<std::string> MachOInstrumentationDumpFunction;
 extern llvm::cl::opt<bool> MachOInstrumentPartial;
 extern llvm::cl::opt<bool> MachOInstrumentPosixExit;
 extern llvm::cl::opt<MachONoUnwindFunctionsType> MachONoUnwindFunctions;

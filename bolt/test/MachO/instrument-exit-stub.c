@@ -106,8 +106,8 @@
 
 // The warning does not name an option that is in use.
 // RUN: %macho_bolt %{input} -instrument --instrumentation-file=%{input}.fdata -o %{input}.opted \
-// RUN:   --macho-instrument-posix-exit 2>&1 | \
-// RUN:   FileCheck %s --check-prefix=OPTED \
+// RUN:   --macho-instrument-posix-exit --instrumentation-dump-function=_dump_profile 2>&1 | \
+// RUN:   FileCheck %s --check-prefix=OPTED --implicit-check-not='<symbol>' \
 // RUN:   --implicit-check-not='--macho-instrument-posix-exit'
 
 // atexit: the exit routine is registered first and runs last. The handler of
@@ -139,9 +139,9 @@
 // does not name the option for POSIX _exit.
 // NOSTUB-NOT: exit stub
 // NOPOSIX-NOT: macho-instrument-posix-exit
-// WARN-DUMP-DAG: BOLT-WARNING: Mach-O instrumentation: profiles are written only when main returns: no atexit import or exit() stub is usable, so exit() itself will not write a final profile{{$}}
-// WARN-BOTH-DAG: BOLT-WARNING: Mach-O instrumentation: profiles are written only when main returns: {{.*}} will not write a final profile. --macho-instrument-posix-exit also writes one at _exit(); do not use it if a signal handler or a vfork child before exec calls _exit(){{$}}
-// OPTED: BOLT-WARNING: Mach-O instrumentation: profiles are written only when main returns, or the image calls _exit() through a redirected stub: {{.*}} exit() itself will not write a final profile{{$}}
+// WARN-DUMP-DAG: BOLT-WARNING: Mach-O instrumentation: profiles are written only when main returns: no atexit import or exit() stub is usable, so exit() itself will not write a final profile. --instrumentation-dump-function=<symbol> replaces a dedicated int(void) function with a profile dump{{$}}
+// WARN-BOTH-DAG: BOLT-WARNING: Mach-O instrumentation: profiles are written only when main returns: {{.*}} will not write a final profile. --instrumentation-dump-function=<symbol> replaces a dedicated int(void) function with a profile dump. --macho-instrument-posix-exit also writes one at _exit(); do not use it if a signal handler or a vfork child before exec calls _exit(){{$}}
+// OPTED: BOLT-WARNING: Mach-O instrumentation: profiles are written only when main returns, or the image calls _exit() through a redirected stub, or the program calls _dump_profile: {{.*}} exit() itself will not write a final profile{{$}}
 // CLASSIC: <__stubs>:
 // CLASSIC-NEXT: nop
 // CLASSIC-NEXT: ldr x16, 0x
@@ -199,6 +199,12 @@ static const char *probe;
 static volatile unsigned ticks;
 
 __attribute__((noinline)) void tick(void) { ticks = ticks + 1; }
+
+#ifdef POSIX_ONLY
+// What --instrumentation-dump-function replaces: nothing else is at its
+// address, and the program does not call it.
+__attribute__((noinline)) int dump_profile(void) { return -1; }
+#endif
 
 __attribute__((noinline)) void leave(int how) {
   tick();

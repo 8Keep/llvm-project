@@ -347,6 +347,10 @@ struct ExitWrapper {
 Expected<ExitWrapper> buildExitWrapper(const ExitStub &Stub, uint64_t Address,
                                        uint64_t Fini);
 
+/// The int(void) input hook tail-calls the runtime and returns its status.
+inline constexpr uint64_t ManualWrapperSize = 12;
+Expected<ExitWrapper> buildManualWrapper(uint64_t Address, uint64_t Runtime);
+
 } // namespace macho_hooks
 } // namespace bolt
 } // namespace llvm

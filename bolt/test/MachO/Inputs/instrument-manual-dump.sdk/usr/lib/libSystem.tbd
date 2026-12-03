@@ -1,0 +1,13 @@
+--- !tapi-tbd
+tbd-version:      4
+targets:          [ arm64-macos ]
+install-name:     '/usr/lib/libSystem.B.dylib'
+current-version:  1
+exports:
+  - targets:      [ arm64-macos ]
+    symbols:      [ dyld_stub_binder, ___stack_chk_fail, ___stack_chk_guard,
+                    __exit, _bzero, _close, _dlopen, _dlsym, _execv, _exit, _fork,
+                    _getenv, _getpid, _getrlimit, _memcpy, _memset, _pthread_create,
+                    _pthread_join, _read, _setrlimit, _signal, _snprintf,
+                    _waitpid, _write ]
+...

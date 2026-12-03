@@ -3,6 +3,7 @@
 // syscall numbers come from the macOS 27.0 SDK's <sys/syscall.h>. A scripted
 // kernel checks the numbers and per-request EINTR retry bounds; it does not
 // issue Darwin syscalls or emulate pthread_cancel.
+// MachO/instrument-pthread-cancel.c tests pending cancellation on a Mac.
 
 // RUN: %clangxx %cxxflags -std=c++17 -I %S/../../runtime %s -o %t.exe
 // RUN: %t.exe | FileCheck %s

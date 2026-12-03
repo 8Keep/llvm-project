@@ -108,8 +108,11 @@ class MachORewriteInstance : public RewriteInstanceBase {
   };
   std::vector<HookUnwindRange> HookUnwind;
   uint64_t getExitWrapperAddress(size_t Index) const;
+  BinaryFunction *ManualDumpFunction{nullptr};
+  Error findManualDumpFunction();
   bool hasFrontHooks() const;
   uint64_t reservedHookBytes() const;
+  uint64_t getManualWrapperAddress() const;
 
   /// Name of the segment that holds the code emitted by BOLT.
   static StringRef getBOLTSegmentName() { return "__BOLT"; }
@@ -489,9 +492,10 @@ class MachORewriteInstance : public RewriteInstanceBase {
 
   struct InstrumentationRedirects;
   /// Add the entries that instrumentation redirects to \p Entries, after
-  /// the entries of the functions: the stubs of the exit functions. Return
-  /// the index of the entry after the exit stubs, and set \p NeedsIslands if
-  /// a branch does not reach from one of the entries to its new code.
+  /// the entries of the functions: the stubs of the exit functions, then the
+  /// function that is replaced by a profile dump. Return the index of the
+  /// entry after the exit stubs, and set \p NeedsIslands if a branch does
+  /// not reach from one of the entries to its new code.
   size_t addInstrumentationEntries(std::vector<EntryRedirect::Entry> &Entries,
                                    bool &NeedsIslands) const;
   /// Check the \p Routes of the entries that instrumentation added to \p
@@ -502,8 +506,9 @@ class MachORewriteInstance : public RewriteInstanceBase {
       size_t NumFunctions, size_t ExitEnd,
       const MachOWriter::LayoutPlan &Layout, const std::string &Table) const;
   /// Report to the user which exits of the program write a profile.
-  void
-  printInstrumentationRedirects(const InstrumentationRedirects &Hooks) const;
+  void printInstrumentationRedirects(const InstrumentationRedirects &Hooks,
+                                     const EntryRedirect::Plan &Routes,
+                                     size_t ExitEnd) const;
   /// Give \p Code, the segment for the new code and its read-only data, and \p
   /// Data, the segment for the data of the instrumentation runtime, their
   /// addresses and the contents that the linker gave their sections.

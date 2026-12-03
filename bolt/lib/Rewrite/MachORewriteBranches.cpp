@@ -455,7 +455,7 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
               (Advice.Text.empty() ? std::string() : ". " + Advice.Text));
   }
   if (ExitHooks)
-    printInstrumentationRedirects(*Hooks);
+    printInstrumentationRedirects(*Hooks, Routes, ExitEnd);
   if (!Table.empty())
     Writer->setUnwindInfo(std::move(Table));
   return Error::success();

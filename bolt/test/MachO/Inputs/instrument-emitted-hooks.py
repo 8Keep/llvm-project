@@ -253,6 +253,13 @@ def main(objdump, path, output, mode):
             max(row for row in rows if row[0] <= call)[1] == 0x04000000,
             "exit wrapper has no frame unwind at the call to fini",
         )
+        manual = new.address("__bolt_instr_dump_hook")
+        require(
+            macho.branch(new, old.address("_flush")) == manual,
+            "dump entry bypasses wrapper",
+        )
+        names[old.address("_flush")] = "flush"
+        show("manual wrapper", manual)
         # The input contains just one indirect call through x8. Find the added
         # call, then follow its actual target, not a handler elsewhere in text.
         end = next_symbol(new, target)

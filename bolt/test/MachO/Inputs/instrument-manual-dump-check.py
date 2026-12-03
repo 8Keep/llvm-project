@@ -1,4 +1,18 @@
+"""Compare the named dump function in the input and in the rewritten image.
+
+Only the first instruction of the function may differ: it is an unconditional
+branch to the wrapper, either straight into the segment BOLT added or through
+a branch island in the header padding. The rest of the function, and every
+byte of a caller that BOLT skips at the user's request, is what the linker
+wrote. No tool is run: this reads the two files.
+
+  instrument-manual-dump-check.py <input> <output> <symbol> direct|island|untouched
+      [--skipped <symbol>] [--wrapper <symbol>]
+"""
+
+import argparse
 import struct
+import sys
 from pathlib import Path
 
 LC_SEGMENT_64, LC_SYMTAB = 0x19, 0x2
@@ -86,3 +100,89 @@ def branch(image, address):
         return None
     offset = word & 0x03FFFFFF
     return address + 4 * (offset - (1 << 26) if offset >> 25 else offset)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("input")
+    parser.add_argument("output")
+    parser.add_argument("symbol")
+    parser.add_argument("route", choices=["direct", "island", "untouched"])
+    parser.add_argument("--skipped")
+    parser.add_argument("--wrapper")
+    args = parser.parse_args()
+    old, new = Image(args.input), Image(args.output)
+
+    start, end = old.address(args.symbol), old.end(args.symbol)
+    copies = [address for address in new.addresses(args.symbol) if address != start]
+    assert len(copies) + 1 == len(new.addresses(args.symbol)), "the function moved"
+    assert end - start >= 4 and start % 4 == 0, (start, end)
+    was, now = old.read(start, end), new.read(start, end)
+    assert branch(old, start) is None, "the input function already starts with a branch"
+    assert not any(
+        seg.startswith("__BOLT") for seg, *_ in old.segments
+    ), "input was rewritten before"
+
+    if args.route == "untouched":
+        assert args.wrapper is None or not [
+            1 for name, *_ in new.symbols if name == args.wrapper
+        ], f"{args.wrapper} exists without the option"
+        print(
+            f"{args.symbol} at {start:#x}: {end - start} bytes, no wrapper, {len(copies)} emitted copy"
+        )
+    else:
+        # A second body would let rewritten callers bypass the entry.
+        assert (
+            not copies
+        ), f"{args.symbol} was also emitted at {[hex(c) for c in copies]}"
+        assert (
+            was[4:] == now[4:]
+        ), f"{args.symbol}: bytes after the first instruction changed"
+        target = branch(new, start)
+        assert (
+            target is not None
+        ), f"{args.symbol}: first instruction {now[:4].hex()} is not a branch"
+        segment, section = new.section_for_address(target)
+        if args.route == "direct":
+            assert (
+                segment == "__BOLT"
+            ), f"entry branches to {segment},{section}, not to new code"
+        else:
+            # A branch island lies in what was padding before the first input
+            # section, far from the new segment, and passes control on.
+            first = min(addr for seg, _, addr, _ in old.sections if seg == "__TEXT")
+            assert (
+                segment == "__TEXT" and target < first
+            ), f"entry branches to {segment},{section} at {target:#x}"
+            assert (
+                abs(target - min(v for s, v, *_ in new.segments if s == "__BOLT"))
+                > 1 << 27
+            ), "new code is in reach of a direct branch: nothing to prove about islands"
+        if args.wrapper:
+            wrapper = new.address(args.wrapper)
+            assert (
+                new.section_for_address(wrapper)[0] == "__BOLT"
+            ), f"{args.wrapper} is outside of the new code"
+            if args.route == "direct":
+                assert (
+                    target == wrapper
+                ), f"entry branches to {target:#x}, {args.wrapper} is {wrapper:#x}"
+        print(
+            f"{args.symbol} at {start:#x}: {end - start} bytes, entry branches {args.route} "
+            f"to {target:#x} in {segment},{section}"
+        )
+
+    if args.skipped:
+        first, last = old.address(args.skipped), old.end(args.skipped)
+        assert new.addresses(args.skipped) == [first], f"{args.skipped} was emitted"
+        assert old.read(first, last) == new.read(
+            first, last
+        ), f"{args.skipped} was rewritten"
+        print(f"{args.skipped} at {first:#x}: {last - first} bytes unchanged")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except AssertionError as error:
+        sys.exit(f"{sys.argv[0]}: {error}")
