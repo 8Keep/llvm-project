@@ -986,11 +986,95 @@ TEST(AArch64RawCodeHandlerTest, RedirectLayout) {
   const RawCodeHandler::RedirectLayout &Layout = handler().getRedirectLayout();
   EXPECT_EQ(Layout.IslandSize, 16u);
   EXPECT_EQ(Layout.LandingSize, 8u);
+  EXPECT_EQ(Layout.StackAdjustment, 144u);
   EXPECT_EQ(Layout.LandingBranchOffset, 4u);
   EXPECT_EQ(Layout.PageSize, 4096u);
   EXPECT_EQ(Layout.IslandPageOffset, 4u);
   EXPECT_EQ(Layout.PagesBackward, 1u << 20);
   EXPECT_EQ(Layout.PagesForward, (1u << 20) - 1);
+}
+
+TEST(AArch64RawCodeHandlerTest, EncodeIsland) {
+  const RawCodeHandler &Handler = handler();
+  const RawCodeHandler::RedirectLayout &Layout = Handler.getRedirectLayout();
+  // The words that an assembler produces for the instructions.
+  const auto Island = Handler.encodeIsland(0x100003ff0, 0x10a004abc);
+  ASSERT_TRUE(Island);
+  ASSERT_EQ(4 * Island->size(), Layout.IslandSize);
+  // stp x16, x17, [sp, #-144]!
+  EXPECT_EQ((*Island)[0], 0xa9b747f0u);
+  // adrp x16, 0x10a004000 from 0x100003ff4: 0xa001 pages.
+  EXPECT_EQ((*Island)[1], 0x90000010u | (1u << 29) | (0x2800u << 5));
+  // add x16, x16, #0xabc
+  EXPECT_EQ((*Island)[2], 0x91000210u | (0xabcu << 10));
+  // br x16
+  EXPECT_EQ((*Island)[3], 0xd61f0200u);
+
+  // The handler reads the address that the last three instructions form.
+  auto continuesAt = [&](uint64_t At, uint64_t Landing) {
+    const auto Code = Handler.encodeIsland(At, Landing);
+    if (!Code)
+      return false;
+    EXPECT_EQ(Handler.matchThunk(bytes({(*Code)[1], (*Code)[2], (*Code)[3]}),
+                                 At + Layout.IslandPageOffset),
+              Landing);
+    return true;
+  };
+  EXPECT_TRUE(continuesAt(0x100003ff0, 0x10a004abc));
+  // A landing on a lower page: the preceding page, and one far away.
+  EXPECT_TRUE(continuesAt(0x100003ff0, 0x100002abc));
+  EXPECT_TRUE(continuesAt(0x100003ff0, 0xf0000abc));
+  // The pages count from the page of the second instruction: 2^20 - 1
+  // pages forward and 2^20 pages backward.
+  for (uint64_t At : {0x100003ff0ULL, 0x100003ffcULL, 0x100004000ULL}) {
+    const uint64_t Page = (At + 4) & ~0xfffULL;
+    EXPECT_TRUE(continuesAt(At, Page + 0xfffffffcULL)) << At;
+    EXPECT_FALSE(continuesAt(At, Page + 0x100000000ULL)) << At;
+    EXPECT_TRUE(continuesAt(At, Page - 0x100000000ULL)) << At;
+    EXPECT_FALSE(continuesAt(At, Page - 0x100000004ULL)) << At;
+  }
+  // Addresses that are not multiples of 4, and a branch island or a landing
+  // that does not end in the address space.
+  EXPECT_FALSE(continuesAt(0x100003ff2, 0x10a004abc));
+  EXPECT_FALSE(continuesAt(0x100003ff0, 0x10a004abe));
+  EXPECT_TRUE(continuesAt(0xfffffffffffffff0ULL, 0xfffffffffffffff8ULL));
+  EXPECT_FALSE(continuesAt(0xfffffffffffffff4ULL, 0xfffffffffffffff0ULL));
+  EXPECT_FALSE(continuesAt(0xfffffffffffffff0ULL, 0xfffffffffffffffcULL));
+}
+
+TEST(AArch64RawCodeHandlerTest, EncodeLanding) {
+  const RawCodeHandler &Handler = handler();
+  const RawCodeHandler::RedirectLayout &Layout = Handler.getRedirectLayout();
+  const auto Landing = Handler.encodeLanding(0x200000000, 0x200000100);
+  ASSERT_TRUE(Landing);
+  ASSERT_EQ(4 * Landing->size(), Layout.LandingSize);
+  // ldp x16, x17, [sp], #144
+  EXPECT_EQ((*Landing)[0], 0xa8c947f0u);
+  // b from 0x200000004 to 0x200000100
+  EXPECT_EQ((*Landing)[1], 0x14000000u | ((0x100 - 4) / 4));
+
+  // The branch is the instruction at LandingBranchOffset, and its range is
+  // the range of a branch from there.
+  const uint64_t At = 0x300000000;
+  const uint64_t Branch = At + Layout.LandingBranchOffset;
+  for (int64_t Offset :
+       {4, 0, -4, 0x7fffffc, -0x8000000, 0x8000000, -0x8000004, 2}) {
+    const uint64_t Copy = Branch + Offset;
+    const auto Code = Handler.encodeLanding(At, Copy);
+    const std::optional<uint32_t> Expected = Handler.encodeBranch(Branch, Copy);
+    ASSERT_EQ(Code.has_value(), Expected.has_value()) << Offset;
+    if (Code)
+      EXPECT_EQ((*Code)[Layout.LandingBranchOffset / 4], *Expected) << Offset;
+  }
+  // A landing that is not at a multiple of 4 or does not end in the
+  // address space.
+  EXPECT_FALSE(Handler.encodeLanding(0x1002, 0x2000));
+  EXPECT_TRUE(
+      Handler.encodeLanding(0xfffffffffffffff8ULL, 0xfffffffffffffff0ULL));
+  EXPECT_FALSE(
+      Handler.encodeLanding(0xfffffffffffffffcULL, 0xfffffffffffffff0ULL));
+  // Its branch would be at the address 0, in the range of the new code.
+  EXPECT_FALSE(Handler.encodeLanding(0xfffffffffffffffcULL, 0x100));
 }
 
 #endif // AARCH64_AVAILABLE

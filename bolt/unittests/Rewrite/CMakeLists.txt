@@ -9,12 +9,14 @@ set(LLVM_LINK_COMPONENTS
 if ("AArch64" IN_LIST BOLT_TARGETS_TO_BUILD)
   # The image of these tests initializes every target of BOLT.
   set(section_tests BinarySectionMachOTest.cpp JITLinkLinkerTest.cpp
-      MachOSkippedFunctionsTest.cpp MachOUnwindRewriterTest.cpp)
+      MachOLandingLayoutTest.cpp MachOSkippedFunctionsTest.cpp
+      MachOUnwindRewriterTest.cpp)
   list(APPEND LLVM_LINK_COMPONENTS MC ${BOLT_TARGETS_TO_BUILD})
   list(APPEND LLVM_LINK_COMPONENTS AArch64AsmParser AArch64Disassembler)
 else()
   set(LLVM_OPTIONAL_SOURCES BinarySectionMachOTest.cpp JITLinkLinkerTest.cpp
-      MachOSkippedFunctionsTest.cpp MachOUnwindRewriterTest.cpp)
+      MachOLandingLayoutTest.cpp MachOSkippedFunctionsTest.cpp
+      MachOUnwindRewriterTest.cpp)
 endif()
 
 add_bolt_unittest_with_input_files(RewriteTests

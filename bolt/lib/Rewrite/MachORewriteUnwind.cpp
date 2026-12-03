@@ -6,7 +6,10 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Steps of the Mach-O rewriter that use unwind information from the input.
+// This file implements the MachORewriteInstance member functions that deal with
+// unwind information: they read the unwind table and the DWARF CFI of the
+// input, check the exception tables and the personality routines of the
+// functions, and build the unwind table of the output.
 //
 //===----------------------------------------------------------------------===//
 
@@ -108,6 +111,11 @@ Error MachORewriteInstance::limitUnwindInfo() {
 
   removeSkippedFromOutput();
   return requireCodeSection(Plan);
+}
+
+Expected<std::string>
+MachORewriteInstance::buildLinkedUnwindInfo(BankRanges Banks) const {
+  return Unwind.buildLinkedUnwindInfo(*Linker, NewSegmentAddress, Banks);
 }
 
 } // namespace bolt

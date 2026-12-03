@@ -21,10 +21,9 @@
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld %t.o -o %t.exe
 # RUN: llvm-objdump -d --mattr=+pauth-lr %t.exe | FileCheck %s --check-prefix=INPUT
-# DEFINE: %{bolt} = not llvm-bolt %t.exe -v=2 \
+# DEFINE: %{bolt} = llvm-bolt %t.exe -v=2 \
 # DEFINE:   --skip-funcs=_reads_after,_writes_after
-# RUN: %{bolt} -o %t.bolt 2> %t.err | FileCheck %s --check-prefix=NONE
-# RUN: FileCheck %s --check-prefix=ENTRY < %t.err
+# RUN: %{bolt} -o %t.bolt | FileCheck %s --check-prefix=NONE
 # RUN: %{bolt} -o %t.branches.bolt \
 # RUN:   --macho-indirect-targets-read-x16=branches \
 # RUN:   | FileCheck %s --check-prefix=BRANCHES
@@ -43,10 +42,6 @@
 # BRANCHES-DAG: BOLT-INFO: _to_reads_after is skipped: branch to code that can read x16
 # BRANCHES-DAG: BOLT-INFO: _to_writes_after is skipped: branch to code that can read x16
 # BRANCHES:     BOLT-INFO: 1 out of 5 functions
-
-## A direct branch does not reach the new code from the entries of this
-## image, so BOLT writes no output for it.
-# ENTRY: BOLT-ERROR: the new code of {{.*}} is outside the range of a direct branch
 
   .text
 

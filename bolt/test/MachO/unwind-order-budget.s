@@ -13,7 +13,7 @@
 # RUN: %{rewrite} %t.exe -o %t.out | FileCheck %s
 # RUN: llvm-nm -nm %t.out | FileCheck %s --check-prefix=FAMILY
 # CHECK: the unwind table has room for the new code of 4 out of 32 functions that have unwind information.
-# CHECK: 4 functions were emitted, 4 of them are redirected from their original code
+# CHECK: entry redirects: 4 direct, 0 via branch islands, 0 not redirected
 # FAMILY-DAG: (__BOLT,__text) {{.*}}_main{{$}}
 # FAMILY-DAG: (__BOLT,__text) {{.*}}_f0_1{{$}}
 # FAMILY-DAG: (__BOLT,__text) {{.*}}_f0_2{{$}}
@@ -24,7 +24,7 @@
 # RUN: echo '1 _f7_3 0 1000' >> %t.fdata
 # RUN: %{rewrite} %t.exe -lite=0 -data %t.fdata -o %t.hot | FileCheck %s --check-prefix=HOT
 # RUN: llvm-nm -nm %t.hot | FileCheck %s --check-prefix=HOT-SYM
-# HOT: 1 functions were emitted, 1 of them are redirected from their original code
+# HOT: entry redirects: 1 direct, 0 via branch islands, 0 not redirected
 # HOT-SYM: (__BOLT,__text) {{.*}}_f7_3{{$}}
 
   .text

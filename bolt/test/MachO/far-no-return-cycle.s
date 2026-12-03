@@ -7,9 +7,9 @@
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld %t.o -o %t.exe
-# RUN: not llvm-bolt %t.exe -o %t.bolt -skip-funcs=_checked,_reads_x16 -v=2 \
-# RUN:   2> %t.err | FileCheck %s
-# RUN: FileCheck %s --check-prefix=ENTRY < %t.err
+# RUN: llvm-bolt %t.exe -o %t.bolt -skip-funcs=_checked,_reads_x16 -v=2 \
+# RUN:   | FileCheck %s
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
 
 ## _tail_checked branches to _checked, which calls _fail_a where it fails.
 ## _fail_a, _fail_b and _fail_c have no return and end in calls to each
@@ -20,10 +20,6 @@
 # CHECK:     BOLT-INFO: _tail_reader is skipped: branch to code that can read x16
 # CHECK-NOT: _tail_checked is skipped
 # CHECK:     BOLT-INFO: 5 out of 8 functions
-
-## A direct branch does not reach the new code from the entries of this
-## image, so BOLT writes no output for it.
-# ENTRY: BOLT-ERROR: the new code of {{.*}} is outside the range of a direct branch
 
   .text
 

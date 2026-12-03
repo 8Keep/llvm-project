@@ -921,7 +921,8 @@ public:
       Ranges.push_back({Address, End, Entry});
       Address = End;
     }
-    Expected<std::string> Table = Unwind.buildUnwindInfo(std::move(Ranges));
+    Expected<std::string> Table =
+        Unwind.buildUnwindInfo(std::move(Ranges), Segment);
     if (!Table) {
       ADD_FAILURE() << toString(Table.takeError());
       return 0;

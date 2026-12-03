@@ -8,17 +8,22 @@
 //
 // This file implements the MachORewriteInstance member functions for the
 // branches between the code of the input and the new code: which code reads the
-// register that a long-jump stub changes, and the redirection of the original
-// entries to the new code by a direct branch.
+// register that a long-jump stub changes, where the landing areas of the new
+// segment are, and the redirection of the original entries to the new code.
 //
 //===----------------------------------------------------------------------===//
 
 #include "MachORewriteInternal.h"
+#include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
+#include "bolt/Core/MCPlusBuilder.h"
+#include "bolt/Passes/EntryRedirect.h"
 #include "bolt/Passes/FarStubSafety.h"
 #include "bolt/Rewrite/MachORewriteInstance.h"
+#include "bolt/Rewrite/MachOWriter.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/Support/Endian.h"
+#include "llvm/Support/Errc.h"
 
 namespace opts {
 
@@ -48,6 +53,68 @@ cl::opt<IndirectTargets> MachOIndirectTargetsReadX16(
 namespace llvm {
 namespace bolt {
 
+uint64_t getLeadingLandingsSize(uint64_t NumFunctions, uint64_t CodeSize,
+                                uint64_t IslandRoom,
+                                const RawCodeHandler &RawCode) {
+  const uint64_t Reach = RawCode.getBranchRange().Backward;
+  const RawCodeHandler::RedirectLayout &Redirect = RawCode.getRedirectLayout();
+  const uint64_t Slots =
+      std::min(NumFunctions, IslandRoom / Redirect.IslandSize);
+  if (Slots && (CodeSize >= Reach / 2 || NumFunctions >= Reach / 1024))
+    return Slots * Redirect.LandingSize;
+  return 0;
+}
+
+SmallVector<EntryRedirect::Bank, 2>
+getLandingBanks(ArrayRef<std::pair<uint64_t, uint64_t>> LandingAreas,
+                uint64_t LayoutStartAddress) {
+  using namespace EntryRedirect;
+  SmallVector<Bank, 2> Landings;
+  for (auto [Begin, Size] : LandingAreas)
+    Landings.push_back({Begin, Begin + Size,
+                        Begin + Size == LayoutStartAddress
+                            ? BankFill::FromHigh
+                            : BankFill::FromLow});
+  return Landings;
+}
+
+Error MachORewriteInstance::prepareLandingAreas() {
+  // LongJmp estimates branch reach using LayoutStartAddress. If a leading
+  // bank is needed, reserve it before relaxation; inserting it afterwards
+  // can invalidate branches from moved callers back to original functions.
+  const uint64_t Reach = BC->getRawCodeHandler().getBranchRange().Backward;
+  uint64_t Count = 0, Bytes = 0;
+  bool Far = false;
+  for (const BinaryFunction *F : BC->getOutputBinaryFunctions()) {
+    if (!BC->shouldEmit(*F) || F->isInjected() || !F->hasCFG())
+      continue;
+    ++Count;
+    Bytes += F->getSize();
+    Far |= NewSegmentAddress >= F->getAddress() &&
+           NewSegmentAddress - F->getAddress() >= Reach;
+  }
+  // Always retain a front landing option for large functions/images, even
+  // when splitting is what finally makes the copy far.
+  if (!Count || !Unwind.hasInputTable() || (!Far && Bytes < Reach / 2))
+    return Error::success();
+  // The linked table may fit with named code even if the estimate did not.
+  // Don't lose a landing option that we can't add again after relaxation.
+  Expected<MachOWriter::LayoutPlan> Named = planLayout(1);
+  if (!Named)
+    return Named.takeError();
+  const uint64_t Size = getLeadingLandingsSize(
+      Count, Bytes, Named->Islands.Size, BC->getRawCodeHandler());
+  if (Size) {
+    if (Size > UINT64_MAX - NewSegmentAddress)
+      return createRejection(
+          "Mach-O landing bank VM address overflow",
+          errorCodeToError(make_error_code(errc::result_out_of_range)));
+    LandingAreas.emplace_back(NewSegmentAddress, Size);
+    BC->LayoutStartAddress = NewSegmentAddress + Size;
+  }
+  return Error::success();
+}
+
 /// Return the reason that is reported to the user for a function that cannot
 /// use a stub for a far branch because \p Reader can read x16.
 static SkipReason getSkipReason(FarStubSafety::ScratchRegReader Reader) {
@@ -75,8 +142,13 @@ void MachORewriteInstance::checkFarBranches() {
                        getSystemCallNumberReg());
   FarStubsAreSafe = false;
   // Allow for the alignment of the new text and the padding between its
-  // sections, in addition to the instructions that relaxation can add.
-  uint64_t MaxNewCodeSize = BC->AlignText + 16 * Writer->getPageSize();
+  // sections, the landings that can precede the copies, and the instructions
+  // that relaxation can add.
+  const uint64_t MaxLandingBytes =
+      BC->getRawCodeHandler().getRedirectLayout().LandingSize *
+      (BC->getOutputBinaryFunctions().size() + 1);
+  uint64_t MaxNewCodeSize =
+      MaxLandingBytes + BC->AlignText + 16 * Writer->getPageSize();
   for (const BinaryFunction *Function : BC->getOutputBinaryFunctions())
     if (BC->shouldEmit(*Function))
       MaxNewCodeSize += FarStubSafety::getMaxNewCodeSizeWithStubs(*Function);
@@ -95,21 +167,209 @@ void MachORewriteInstance::checkFarBranches() {
   removeSkippedFromOutput();
 }
 
-Error MachORewriteInstance::redirectEntries(uint64_t &NumRedirected) {
+Error MachORewriteInstance::redirectEntries(std::string &Code,
+                                            std::string BaseTable,
+                                            uint64_t &NumRedirected) {
+  using namespace EntryRedirect;
+  const RawCodeHandler &RawCode = BC->getRawCodeHandler();
+  const uint64_t IslandSize = RawCode.getRedirectLayout().IslandSize;
+  std::vector<Entry> Entries;
+  bool NeedsIslands = false;
   for (const auto &BFI : BC->getBinaryFunctions()) {
     const BinaryFunction &F = BFI.second;
     if (!F.isEmitted() || F.isInjected())
       continue;
-    const auto Branch = BC->getRawCodeHandler().encodeBranch(
-        F.getAddress(), F.getOutputAddress());
-    if (!Branch)
-      return createRejection("the new code of " + F.getPrintName() +
-                             " is outside the range of a direct branch");
-    uint8_t Bytes[4];
-    support::endian::write32le(Bytes, *Branch);
-    Writer->addPatch(F.getAddress(), Bytes);
-    ++NumRedirected;
+    Entries.push_back(
+        {F.getAddress(), F.getOutputAddress(), F.getKnownExecutionCount()});
+    NeedsIslands |=
+        !RawCode.encodeBranch(F.getAddress(), F.getOutputAddress()).has_value();
   }
+
+  const size_t NumFunctions = Entries.size();
+  Expected<MachOWriter::LayoutPlan> LayoutOrErr =
+      planLayout(CodeSections, BaseTable.size());
+  if (!LayoutOrErr)
+    return LayoutOrErr.takeError();
+  const MachOWriter::LayoutPlan &Layout = *LayoutOrErr;
+  if (!Layout.Fits)
+    return createStringError(
+        errc::no_space_on_device,
+        "the unwind table for the new code needs " + Twine(BaseTable.size()) +
+            " bytes in the __TEXT segment, " + Twine(Layout.UnwindCapacity) +
+            " are free. Link the input with " + headerPadOption(Layout));
+
+  const SmallVector<Bank, 2> Landings =
+      getLandingBanks(LandingAreas, BC->LayoutStartAddress);
+  auto headerBank = [&](MachOWriter::HeaderPadding Pad) {
+    uint64_t Begin = alignTo<4>(Pad.Address);
+    uint64_t End = alignDown(Pad.Address + Pad.Size, 4);
+    // Leave room for a load command that a tool adds to the output later,
+    // like install_name_tool does.
+    if (Pad.Size >= 2048)
+      Begin += HeaderReserve;
+    return Bank{std::min(Begin, End), End, BankFill::FromHigh};
+  };
+  Bank Header;
+  if (NeedsIslands && CodeSections && Unwind.hasInputTable() &&
+      !Landings.empty())
+    Header = headerBank(Layout.Islands);
+  // True if a bank was given up because the unwind table has no room for
+  // the entries that describe the banks.
+  bool TableLacksRoom = false;
+  std::string Table;
+  Plan Routes;
+  // Adding bank descriptors can enlarge the unwind table itself. Allocate
+  // from the high end, intersect successive offers, and never let a branch
+  // island consume space required by the final serialized table.
+  for (unsigned Attempt = 0;; ++Attempt) {
+    auto P = planRoutes(Entries, Header, Landings, RawCode);
+    if (!P)
+      return P.takeError();
+    Routes = std::move(*P);
+    if (Routes.count(RouteKind::Invalid))
+      return createStringError(
+          errc::invalid_argument,
+          "internal error: invalid or aliased Mach-O entry redirection");
+    if (!Routes.count(RouteKind::Island)) {
+      Table = std::move(BaseTable);
+      break;
+    }
+    SmallVector<std::pair<uint64_t, uint64_t>, 3> Ranges;
+    Ranges.emplace_back(Routes.IslandUse.Begin, Routes.IslandUse.End);
+    for (const auto &Use : Routes.LandingUse)
+      if (Use.Begin < Use.End)
+        Ranges.emplace_back(Use.Begin, Use.End);
+    Expected<std::string> WithBanks = buildLinkedUnwindInfo(Ranges);
+    if (!WithBanks)
+      return WithBanks.takeError();
+    Table = std::move(*WithBanks);
+    Expected<MachOWriter::LayoutPlan> Final =
+        planLayout(CodeSections, Table.size(), Routes.IslandUse.Code.size());
+    if (!Final)
+      return Final.takeError();
+    Bank Offer = headerBank(Final->Islands);
+    if (Final->Fits && Offer.Begin <= Routes.IslandUse.Begin &&
+        Routes.IslandUse.End <= Offer.End)
+      break;
+    TableLacksRoom |= Final->UnwindCapacity < Table.size();
+    Header.Begin = std::max(Header.Begin, Offer.Begin);
+    Header.End = std::min(Header.End, Offer.End);
+    if (Header.Begin >= Header.End)
+      Header = {};
+    if (Attempt >= 4 && Header.Begin < Header.End) {
+      Expected<MachOWriter::LayoutPlan> All = planLayout(
+          CodeSections, Table.size(), Routes.getNumFar() * IslandSize);
+      if (!All)
+        return All.takeError();
+      return createStringError(errc::no_space_on_device,
+                               "branch island and unwind table layout did not "
+                               "converge. Link the input "
+                               "with " +
+                                   headerPadOption(*All));
+    }
+  }
+
+  for (auto [I, R] : enumerate(Routes.Routes)) {
+    if (!R.isRedirected())
+      continue;
+    uint8_t Branch[4];
+    support::endian::write32le(Branch, R.Branch);
+    Writer->addPatch(Entries[I].OldAddress, Branch);
+  }
+  // Name the tail only if its extra header fits with the exact table and
+  // every chosen redirect, including a partial bank or protected entry stub.
+  if (CodeSections == 1 && NewCodeEndAddress < NewSegmentEndAddress) {
+    Expected<MachOWriter::LayoutPlan> Split =
+        planLayout(2, Table.size(), Routes.IslandUse.Code.size());
+    if (!Split)
+      return Split.takeError();
+    const Bank Offer = headerBank(Split->Islands);
+    if (Split->Fits && (Routes.IslandUse.Code.empty() ||
+                        (Offer.Begin <= Routes.IslandUse.Begin &&
+                         Routes.IslandUse.End <= Offer.End)))
+      CodeSections = 2;
+  }
+  if (!Routes.IslandUse.Code.empty())
+    Writer->setHeaderPaddingBytes(
+        Routes.IslandUse.Begin,
+        toStringRef(ArrayRef<uint8_t>(Routes.IslandUse.Code)).str());
+  for (const auto &Use : Routes.LandingUse) {
+    if (Use.Code.empty())
+      continue;
+    uint64_t Offset = Use.Begin - NewSegmentAddress;
+    if (Use.Begin < NewSegmentAddress || Offset > Code.size() ||
+        Use.Code.size() > Code.size() - Offset)
+      return createStringError(
+          errc::invalid_argument,
+          "internal error: Mach-O landing bank outside the new code segment");
+    memcpy(Code.data() + Offset, Use.Code.data(), Use.Code.size());
+  }
+  NumRedirected = Routes.getNumRedirected();
+  uint64_t Missed = NumFunctions - NumRedirected;
+  BC->outs() << "BOLT-INFO: entry redirects: "
+             << Routes.count(RouteKind::Direct) << " direct, "
+             << Routes.count(RouteKind::Island) << " via branch islands, "
+             << Missed << " not redirected\n";
+  if (Missed) {
+    Expected<MachOWriter::LayoutPlan> All =
+        planLayout(std::max(1u, CodeSections), Table.size(),
+                   Routes.getNumFar() * IslandSize);
+    // An image without a bank of branch islands lacks what a bank needs, and
+    // none of its entries is out of reach of a branch island. Report what it
+    // lacks.
+    StringRef NoBank;
+    if (Header.Begin == Header.End) {
+      if (!Unwind.hasInputTable())
+        NoBank = "no branch island for an input without an unwind table";
+      else if (!CodeSections)
+        NoBank = "no branch island for new code without a section";
+      else if (TableLacksRoom)
+        NoBank = "no room in the unwind table for the entries of the branch "
+                 "islands";
+      else if (All && All->SectionOrdinalsFit)
+        NoBank = "no room in the header padding for a section of branch "
+                 "islands";
+    }
+    for (auto K : {RouteKind::IslandCapacity, RouteKind::LandingCapacity,
+                   RouteKind::IslandReach, RouteKind::LandingReach,
+                   RouteKind::AdrpReach})
+      if (auto N = Routes.count(K))
+        BC->outs() << "BOLT-INFO:   " << N << " entries: "
+                   << (K == RouteKind::IslandReach && !NoBank.empty()
+                           ? NoBank
+                           : getRouteKindName(K))
+                   << '\n';
+    std::string Hint;
+    if (!All) {
+      // The branch islands are optional. An image for which no layout with
+      // all of them can be planned keeps the redirects that it has.
+      consumeError(All.takeError());
+      Hint = "no entry of this image gets a branch island: no layout with a "
+             "section for the branch islands can be planned for this image";
+    } else if (!All->SectionOrdinalsFit) {
+      Hint = "no section ordinal is available for the bank of branch islands";
+    } else if (Unwind.hasInputTable() &&
+               (!All->Fits || Routes.count(RouteKind::IslandCapacity))) {
+      // More header padding gives branch islands only to an input that has
+      // an unwind table and lacks room for them: the layout with the branch
+      // islands of all entries does not fit, or an entry found the bank
+      // full. An entry that is out of reach of the bank stays so.
+      Hint = "link the input with " + headerPadOption(*All) +
+             " to make room for all branch islands and the unwind table; "
+             "branch reach is checked separately";
+    }
+    if (!NumRedirected) {
+      BC->errs() << "BOLT-WARNING: no entry was redirected: the output runs "
+                    "the code of the input";
+      if (!Hint.empty())
+        BC->errs() << "; " << Hint;
+      BC->errs() << '\n';
+    } else if (!Hint.empty()) {
+      BC->outs() << "BOLT-INFO: " << Hint << '\n';
+    }
+  }
+  if (!Table.empty())
+    Writer->setUnwindInfo(std::move(Table));
   return Error::success();
 }
 

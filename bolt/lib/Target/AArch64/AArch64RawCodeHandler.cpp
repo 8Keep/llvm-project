@@ -52,6 +52,10 @@ public:
   std::optional<uint32_t> encodeBranch(uint64_t From,
                                        uint64_t To) const override;
   const RedirectLayout &getRedirectLayout() const override;
+  std::optional<SmallVector<uint32_t, 4>>
+  encodeIsland(uint64_t Island, uint64_t Landing) const override;
+  std::optional<SmallVector<uint32_t, 2>>
+  encodeLanding(uint64_t Landing, uint64_t Copy) const override;
 
 private:
   /// The addresses that instructions put into registers, and the positions of
@@ -459,6 +463,34 @@ AArch64RawCodeHandler::getTrailingPadding(ArrayRef<uint8_t> Code) const {
   return {Code.size() - Size, NumZeroBytes};
 }
 
+//===----------------------------------------------------------------------===//
+// The code that leads from the entry of a function in the input to its new
+// code (bolt/Passes/EntryRedirect.h).
+//
+// The original entry is replaced by one instruction:
+//
+//   b copy                          if the new code is in the range of b,
+//   b island                        otherwise.
+//
+// A branch island is 16 bytes:
+//
+//   stp x16, x17, [sp, #-144]!
+//   adrp x16, landing@PAGE          (pages of 4 KiB)
+//   add x16, x16, landing@PAGEOFF
+//   br x16
+//
+// A landing is 8 bytes:
+//
+//   ldp x16, x17, [sp], #144
+//   b copy
+//
+// The new code is entered with every register, sp and the flags as they were
+// at the original entry. x30 and x18 are not used. The only memory written is
+// [sp - 144, sp - 128), below the 128 bytes under sp that a function may use
+// without moving sp where the ABI has such a red zone. sp stays aligned to 16
+// bytes.
+//===----------------------------------------------------------------------===//
+
 namespace {
 
 /// Largest distances of b, backward and forward.
@@ -471,11 +503,16 @@ constexpr uint64_t AdrpForward = (1ULL << 20) - 1;
 constexpr RawCodeHandler::RedirectLayout Layout = {
     /*IslandSize=*/16,
     /*LandingSize=*/8,
+    /*StackAdjustment=*/144,
     /*LandingBranchOffset=*/4,
     /*PageSize=*/4096,
     /*IslandPageOffset=*/4,
     /*PagesBackward=*/AdrpBackward,
     /*PagesForward=*/AdrpForward};
+
+constexpr uint32_t StpX16X17 = 0xa9b747f0; // stp x16, x17, [sp, #-144]!
+constexpr uint32_t LdpX16X17 = 0xa8c947f0; // ldp x16, x17, [sp], #144
+constexpr uint32_t BrX16 = 0xd61f0200;     // br x16
 
 } // namespace
 
@@ -503,6 +540,40 @@ std::optional<uint32_t> AArch64RawCodeHandler::encodeBranch(uint64_t From,
 const RawCodeHandler::RedirectLayout &
 AArch64RawCodeHandler::getRedirectLayout() const {
   return Layout;
+}
+
+std::optional<SmallVector<uint32_t, 4>>
+AArch64RawCodeHandler::encodeIsland(uint64_t Island, uint64_t Landing) const {
+  if (Island % 4 || Landing % 4 ||
+      Island > UINT64_MAX - Layout.IslandSize + 1 ||
+      Landing > UINT64_MAX - Layout.LandingSize + 1)
+    return std::nullopt;
+  const uint64_t From = (Island + 4) >> 12;
+  const uint64_t To = Landing >> 12;
+  uint64_t Pages;
+  if (To >= From) {
+    if (To - From > AdrpForward)
+      return std::nullopt;
+    Pages = To - From;
+  } else {
+    if (From - To > AdrpBackward)
+      return std::nullopt;
+    Pages = 0 - (From - To);
+  }
+  const uint32_t Adrp =
+      0x90000010 | ((Pages & 3) << 29) | (((Pages >> 2) & 0x7ffff) << 5);
+  const uint32_t Add = 0x91000210 | ((Landing & 0xfff) << 10);
+  return SmallVector<uint32_t, 4>{StpX16X17, Adrp, Add, BrX16};
+}
+
+std::optional<SmallVector<uint32_t, 2>>
+AArch64RawCodeHandler::encodeLanding(uint64_t Landing, uint64_t Copy) const {
+  if (Landing % 4 || Landing > UINT64_MAX - Layout.LandingSize + 1)
+    return std::nullopt;
+  std::optional<uint32_t> Branch = encodeBranch(Landing + 4, Copy);
+  if (!Branch)
+    return std::nullopt;
+  return SmallVector<uint32_t, 2>{LdpX16X17, *Branch};
 }
 
 namespace llvm::bolt {

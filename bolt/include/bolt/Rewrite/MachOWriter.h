@@ -92,6 +92,10 @@ public:
   /// Size of the load command for a segment with \p NumSections sections.
   static uint64_t getSegmentCommandSize(unsigned NumSections);
 
+  struct HeaderPadding {
+    uint64_t Address = 0, Size = 0;
+  };
+
   /// The request to planLayout(): the sizes of what the caller is going to add.
   struct LayoutRequest {
     /// Size in bytes of the load commands of all new segments: the sum of
@@ -101,11 +105,15 @@ public:
     /// Size in bytes of the table that setUnwindInfo() will get; 0 if
     /// __unwind_info is not replaced.
     uint64_t UnwindSize = 0;
+    /// Size in bytes of the islands that setHeaderPaddingBytes() will get; 0
+    /// if there are none.
+    uint64_t IslandBytes = 0;
     /// True if the caller adds symbols; it counts as true once addSymbol()
     /// was called. An image without LC_SYMTAB then needs room for one.
     bool AddSymbols = false;
-    /// Number of sections of all new segments. It counts as at least the
-    /// number of sections that addSegment() already has.
+    /// Number of sections of all new segments, excluding __bolt_islands. It
+    /// counts as at least the number of sections that addSegment() already
+    /// has.
     uint64_t NewSectionCount = 0;
   };
 
@@ -114,18 +122,26 @@ public:
     /// Bytes available for the load commands of new segments: the unused
     /// bytes after the load commands and the bytes of load commands that
     /// write() can remove, less the room for an LC_CODE_SIGNATURE that the
-    /// image lacks and for an LC_SYMTAB that the request needs.
+    /// image lacks, for an LC_SYMTAB that the request needs and for the
+    /// section of the islands that it requests.
     uint64_t LoadCommandSpace = 0;
     /// Size of the largest table that could replace __unwind_info with this
-    /// request; 0 if it cannot be replaced or the rest of the request does
-    /// not fit.
+    /// request, before allocating any islands; 0 if it cannot be replaced or
+    /// the rest of the request does not fit.
     uint64_t UnwindCapacity = 0;
     /// The value of -Wl,-headerpad for a relink of the input that is to take
     /// this request: the total, not what is missing. It covers the new load
-    /// commands and a table that has no room elsewhere.
+    /// commands, a table that has no room elsewhere and the islands.
     uint64_t RequiredHeaderPad = 0;
+    /// Maximum contiguous file-backed RX bank (unslid VA), net of the extra
+    /// __TEXT section header even when IslandBytes is zero. Allocate downward
+    /// from Address + Size. The address and size are multiples of four on
+    /// arm64. No unwind table is required. A zero IslandBytes does not charge
+    /// the section header to the other fields of this plan.
+    HeaderPadding Islands;
     /// True if there is room for the request: for its load commands, for a
-    /// table of UnwindSize bytes and for the numbers of its sections.
+    /// table of UnwindSize bytes, for islands of IslandBytes bytes and for
+    /// the numbers of its sections.
     bool Fits = false;
     /// False if the image would have more than 255 sections, the most that
     /// a symbol can name. More room for load commands does not help then.
@@ -138,18 +154,28 @@ public:
   ///
   /// A request that there is no room for gives a plan with Fits == false.
   /// An error is returned for a size beyond the 4 GiB of the file format,
-  /// and for what depends on the image and its patches and not on the requested
-  /// sizes: a patch that addPatch() does not allow, with any request; a
-  /// table, whatever its size, if the image has no __unwind_info or if the
-  /// old table is referenced or patched.
+  /// for islands whose size is not a multiple of four, and for what depends
+  /// on the image and its patches and not on the requested sizes: a patch
+  /// that addPatch() does not allow, with any request; a table, whatever its
+  /// size, if the image has no __unwind_info or if the old table is
+  /// referenced or patched; islands, whatever their size, if __TEXT has a
+  /// section __bolt_islands.
   ///
   /// A table that does not fit where the old one is moves, if the image
   /// allows that, to the unused bytes after the last section of __TEXT, or
-  /// else to the end of the unused bytes after the load commands, so that
-  /// the bytes before it stay free for load commands that are added
-  /// later.
+  /// else to the end of the unused bytes after the load commands,
+  /// immediately before any islands, so that the bytes before it stay
+  /// free for load commands that are added later. The caller handles
+  /// instruction alignment and branch reachability.
   virtual Expected<LayoutPlan>
   planLayout(const LayoutRequest &Request) const = 0;
+
+  /// Request one bank at its exact unslid address; replaces the previous
+  /// request, and empty bytes clear it. write() rechecks the entire bank
+  /// against the final layout and emits a file-backed __TEXT,__bolt_islands
+  /// instruction section for it. Neither the requested address nor segment
+  /// protections are changed.
+  virtual void setHeaderPaddingBytes(uint64_t Address, std::string Bytes) = 0;
 
   /// Add a segment. The contents must not require new dyld fixups.
   virtual void addSegment(Segment S) = 0;

@@ -1,8 +1,28 @@
 ## Check that the sections of the segment that llvm-bolt adds to an arm64 Mach-O
-## executable cover the new exception tables. The test maps each relocated LSDA
+## executable cover the new exception tables. The 200 MiB zerofill gap makes VM
+## offsets different from file offsets, so the test maps each relocated LSDA
 ## through its section, as an external editor must.
+# RUN: %clang %macho_cflags -O2 -fno-optimize-sibling-calls -c %S/Inputs/far-island-main.cpp -o %t.main.o
+# RUN: %clang %macho_cflags -c %S/Inputs/far-island-probe.s -o %t.probe.o
+# DEFINE: %{link} = %macho_lld_nopad -fixup_chains %t.probe.o %t.main.o -lc++abi
+# DEFINE: %{rewrite} = %macho_bolt -skip-funcs=_far_seed
 # DEFINE: %{dump} = llvm-objdump --macho --private-headers --unwind-info
 # DEFINE: %{check} = %python %S/Inputs/check-rx-sections.py
+
+## With a roomy pad, the RX segment has a pure code section and a regular
+## section covering the complete tail.
+# RUN: %{link} -headerpad 0x800 -o %t.full
+# RUN: %{rewrite} %t.full -o %t.opt | FileCheck %s --check-prefix=ALL
+# RUN: %{dump} %t.opt | %{check} split %t.opt 0xc800000
+
+## This pad fits either two RX sections or one mixed RX section and a partial
+## branch island bank. The second RX header must not cost either of the two
+## redirects.
+# RUN: %{link} -headerpad 0x108 -o %t.tight
+# RUN: %{rewrite} %t.tight -o %t.mixed | FileCheck %s --check-prefix=PARTIAL
+# RUN: %{dump} %t.mixed | %{check} mixed %t.mixed
+# ALL: entry redirects: 0 direct, 4 via branch islands, 0 not redirected
+# PARTIAL: entry redirects: 0 direct, 2 via branch islands, 2 not redirected
 
 ## With just one virtual page of BSS, file and image-relative LSDA offsets
 ## can coincide without enlarging any original mapping. Unwinddump's check is

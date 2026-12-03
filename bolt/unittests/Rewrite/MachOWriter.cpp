@@ -2024,9 +2024,10 @@ TEST(MachOWriter, UnwindReferenceAtDataEnd) {
     ASSERT_THAT_EXPECTED(W, Succeeded());
     if (Case == "raw pointer") {
       // The same address must still denote a live table. A bigger table may
-      // not use the header.
+      // not use the header, even when paired with a branch island request.
       EXPECT_EQ(plan(**W).UnwindCapacity, Spec.UnwindInfoSize);
       EXPECT_FALSE(plan(**W, {0, Spec.UnwindInfoSize + 4}).Fits);
+      EXPECT_FALSE(plan(**W, {0, Spec.UnwindInfoSize + 4, 16}).Fits);
       Request TooBig;
       TooBig.UnwindInfo = unwindTable(Spec.UnwindInfoSize + 4);
       EXPECT_THAT(writeFailure(**In, TooBig),
@@ -2122,6 +2123,460 @@ TEST(MachOWriter, UnwindInfoOfLinkedImages) {
 }
 
 //===----------------------------------------------------------------------===//
+// Executable header padding
+//===----------------------------------------------------------------------===//
+
+TEST(MachOWriter, HeaderPaddingLoadCommandsAndSigning) {
+  for (bool IsMacOS : {true, false}) {
+    ImageSpec Spec;
+    Spec.Platform = IsMacOS ? MachO::PLATFORM_MACOS : MachO::PLATFORM_IOS;
+    Spec.HasStabs = true;
+    Spec.Signed = false;
+    Spec.HasFunctionStarts = false;
+    Spec.NumBuildTools = 0;
+    ImageLayout L;
+    auto In = build(Spec, &L);
+    ASSERT_TRUE(In);
+    auto Writer = MachOWriter::create(In->object());
+    ASSERT_THAT_EXPECTED(Writer, Succeeded());
+    MachOWriter &W = **Writer;
+    const uint64_t Cmd = MachOWriter::getSegmentCommandSize(1);
+    const uint64_t Size = 64, BankSize = 16;
+    MachOWriter::LayoutRequest R;
+    R.SegmentCommandBytes = Cmd;
+    R.UnwindSize = Size;
+    R.IslandBytes = BankSize;
+    R.AddSymbols = true;
+    auto P = plan(W, R);
+    ASSERT_TRUE(P.Fits);
+    W.addSymbol("_new", L.LinkEditAddress);
+    W.addFunctionStart(L.LinkEditAddress);
+    W.addSegment(codeSegment(L.LinkEditAddress));
+    EXPECT_EQ(plan(W, R).Islands.Size, P.Islands.Size);
+    const uint64_t Reserved = L.EndOfCommands + Cmd +
+                              sizeof(MachO::section_64) +
+                              sizeof(MachO::linkedit_data_command);
+    EXPECT_EQ(P.Islands.Address, L.ImageBase + Reserved);
+    EXPECT_EQ(P.Islands.Address + P.Islands.Size, L.ImageBase + L.TextOffset);
+    uint64_t Bank = L.TextOffset - BankSize;
+    W.setHeaderPaddingBytes(L.ImageBase + Bank, pattern(BankSize, 0x52));
+    W.setUnwindInfo(unwindTable(Size));
+    auto Out = writeImage(W);
+    ASSERT_THAT_EXPECTED(Out, Succeeded());
+    EXPECT_FALSE((*Out)->findCommand(MachO::LC_FUNCTION_STARTS));
+    EXPECT_EQ((*Out)->endOfCommands(),
+              Reserved - (IsMacOS ? 0 : sizeof(MachO::linkedit_data_command)));
+    const auto *Section = (*Out)->findSection("__TEXT", "__bolt_islands");
+    ASSERT_TRUE(Section);
+    EXPECT_EQ(Section->addr, L.ImageBase + Bank);
+    EXPECT_EQ(Section->offset, Bank);
+    EXPECT_EQ(Section->size, BankSize);
+    EXPECT_EQ(Section->flags, CodeFlags | MachO::S_REGULAR);
+    EXPECT_EQ((*Out)->firstSectionOffset(), Bank);
+    EXPECT_TRUE(isZero((*Out)->data().slice((*Out)->endOfCommands(), Bank)));
+    EXPECT_EQ((*Out)->data().substr(L.UnwindInfoOffset, Size),
+              unwindTable(Size));
+    EXPECT_EQ((*Out)->data().substr(Bank, BankSize), pattern(BankSize, 0x52));
+    // An island inserted as section 1 shifts __TEXT, __DATA, STABS, and
+    // the ordinal of the symbol in the newly appended code segment.
+    std::vector<unsigned> Map(In->numSections() + 1);
+    for (unsigned I = 1; I <= In->numSections(); ++I)
+      Map[I] = I + 1;
+    Request Symbols;
+    Symbols.Symbols = {{"_new", L.LinkEditAddress}};
+    checkSymbols(*In, Symbols, **Out, Map);
+    checkSignature(*In, Request(), **Out);
+    auto Second = writeImage(W);
+    ASSERT_THAT_EXPECTED(Second, Succeeded());
+    EXPECT_EQ((*Second)->data(), (*Out)->data());
+
+    // Model a late install_name_tool append using only the section offsets
+    // visible to an editor, not the writer's private layout plan.
+    const std::string RPath = makeRPathCommand("@loader_path/after-bolt");
+    size_t End = (*Out)->endOfCommands();
+    ASSERT_LE(End + RPath.size(), (*Out)->firstSectionOffset());
+    std::string Edited = (*Out)->data().str();
+    Edited.replace(End, RPath.size(), RPath);
+    write32le(Edited.data() + offsetof(MachO::mach_header_64, ncmds),
+              (*Out)->header().ncmds + 1);
+    write32le(Edited.data() + offsetof(MachO::mach_header_64, sizeofcmds),
+              (*Out)->header().sizeofcmds + RPath.size());
+    auto After = TestImage::create(Edited);
+    ASSERT_THAT_EXPECTED(After, Succeeded());
+    EXPECT_TRUE((*After)->findCommand(MachO::LC_RPATH));
+    EXPECT_EQ((*After)->data().slice(Bank - Size, L.TextOffset),
+              (*Out)->data().slice(Bank - Size, L.TextOffset));
+
+    for (uint64_t Bad :
+         {P.Islands.Address - 1, L.ImageBase + Bank + 1, UINT64_MAX}) {
+      W.setHeaderPaddingBytes(Bad, pattern(BankSize, 0x52));
+      EXPECT_THAT_EXPECTED(serialize(W),
+                           FailedWithMessage(HasSubstr("header padding bank")));
+    }
+    W.setHeaderPaddingBytes(0, {});
+    auto Cleared = writeImage(W);
+    ASSERT_THAT_EXPECTED(Cleared, Succeeded());
+    EXPECT_TRUE(isZero((*Cleared)->data().slice(Reserved, L.TextOffset)));
+  }
+}
+
+TEST(MachOWriter, HeaderPaddingNoFit) {
+  ImageSpec Spec;
+  Spec.NumBuildTools = 0;
+  Spec.HasSplitInfo = true;
+  const uint64_t Cmd = MachOWriter::getSegmentCommandSize(1);
+  Spec.HeaderPad = Cmd - sizeof(MachO::linkedit_data_command);
+  ImageLayout L;
+  auto In = build(Spec, &L);
+  ASSERT_TRUE(In);
+  auto Writer = MachOWriter::create(In->object());
+  ASSERT_THAT_EXPECTED(Writer, Succeeded());
+  MachOWriter &W = **Writer;
+  auto P = plan(W, {Cmd});
+  EXPECT_TRUE(P.Fits);
+  EXPECT_EQ(P.Islands.Size, 0u);
+  EXPECT_FALSE(plan(W, {Cmd + 1}).Fits);
+  EXPECT_THAT_EXPECTED(W.planLayout({UINT64_MAX}), Failed());
+  W.addSegment(codeSegment(L.LinkEditAddress));
+  EXPECT_THAT_EXPECTED(writeImage(W), Succeeded());
+  W.setHeaderPaddingBytes(L.ImageBase + L.TextOffset - 4, "BANK");
+  EXPECT_THAT_EXPECTED(serialize(W),
+                       FailedWithMessage(HasSubstr("load commands")));
+  W.setUnwindInfo(unwindTable(64));
+  auto Both = plan(W, {Cmd, 64, 4});
+  EXPECT_FALSE(Both.Fits);
+  auto FailedWrite = serialize(W);
+  ASSERT_FALSE(FailedWrite);
+  EXPECT_EQ(headerPadIn(toString(FailedWrite.takeError())),
+            Both.RequiredHeaderPad);
+  // Use the actual suggested total for a fresh link and replan the addresses.
+  Spec.HeaderPad = Both.RequiredHeaderPad;
+  auto Relink = build(Spec, &L);
+  ASSERT_TRUE(Relink);
+  auto W2 = MachOWriter::create(Relink->object());
+  ASSERT_THAT_EXPECTED(W2, Succeeded());
+  auto Final = plan(**W2, {Cmd, 64, 4});
+  ASSERT_TRUE(Final.Fits);
+  (*W2)->addSegment(codeSegment(L.LinkEditAddress));
+  (*W2)->setUnwindInfo(unwindTable(64));
+  (*W2)->setHeaderPaddingBytes(Final.Islands.Address + Final.Islands.Size - 4,
+                               "BANK");
+  EXPECT_THAT_EXPECTED(writeImage(**W2), Succeeded());
+}
+
+TEST(MachOWriter, HeaderPaddingSharesUnwindPlacement) {
+  for (UnwindTableLocation Where : {InPlace, AfterSections, AfterCommands}) {
+    SCOPED_TRACE(Where);
+    ImageSpec Spec;
+    Spec.UnwindInfoGap = 0x80;
+    Spec.TextSlack = 0x200;
+    ImageLayout L;
+    auto In = build(Spec, &L);
+    ASSERT_TRUE(In);
+    auto Writer = MachOWriter::create(In->object());
+    ASSERT_THAT_EXPECTED(Writer, Succeeded());
+    MachOWriter &W = **Writer;
+    const uint64_t Cmd = MachOWriter::getSegmentCommandSize(1);
+    const uint64_t CmdEnd = L.EndOfCommands + Cmd;
+    const uint64_t Size = 0x90;
+    // A patch in the in-place extension forces relocation. A second one at
+    // the tail forces the very same table into the header gap instead.
+    if (Where != InPlace)
+      W.addPatch(L.ImageBase + L.UnwindInfoOffset + Spec.UnwindInfoSize, {1});
+    if (Where == AfterCommands)
+      W.addPatch(L.ImageBase + L.TextSectionsEnd, {2});
+    auto P = plan(W, {Cmd, Size});
+    ASSERT_TRUE(P.Fits);
+    EXPECT_EQ(P.Islands.Address, L.ImageBase + CmdEnd +
+                                     sizeof(MachO::section_64) +
+                                     (Where == AfterCommands ? Size : 0));
+    EXPECT_EQ(P.Islands.Address + P.Islands.Size, L.ImageBase + L.TextOffset);
+    ASSERT_GE(P.Islands.Size, 8u);
+    W.addSegment(codeSegment(L.LinkEditAddress));
+    W.setUnwindInfo(unwindTable(Size));
+    auto Alone = writeImage(W);
+    ASSERT_THAT_EXPECTED(Alone, Succeeded());
+    const auto *U = (*Alone)->findSection("__TEXT", "__unwind_info");
+    ASSERT_TRUE(U);
+    EXPECT_EQ(U->offset, Where == InPlace         ? L.UnwindInfoOffset
+                         : Where == AfterSections ? L.TextSectionsEnd
+                                                  : L.TextOffset - Size);
+    std::string Bytes("BANK\0END", 8);
+    W.setHeaderPaddingBytes(P.Islands.Address + P.Islands.Size - Bytes.size(),
+                            Bytes);
+    auto Out = writeImage(W);
+    ASSERT_THAT_EXPECTED(Out, Succeeded());
+    U = (*Out)->findSection("__TEXT", "__unwind_info");
+    ASSERT_TRUE(U);
+    const uint64_t Bank = L.TextOffset - Bytes.size();
+    const uint64_t Table = Where == InPlace         ? L.UnwindInfoOffset
+                           : Where == AfterSections ? L.TextSectionsEnd
+                                                    : Bank - Size;
+    EXPECT_EQ(U->offset, Table);
+    EXPECT_EQ(U->size, Size);
+    // Resolve each original section's ordinal by name in the new image, not
+    // by assuming the old order. This also checks the table+bank permutation
+    // and the shift of symbols in segments after __TEXT in the same write.
+    std::vector<unsigned> Ordinals(In->numSections() + 1);
+    for (const auto &S : In->segments())
+      for (auto [I, H] : enumerate(S.Sections)) {
+        const auto *New = (*Out)->findSection(S.name(), sectionName(H));
+        ASSERT_TRUE(New);
+        Ordinals[S.FirstOrdinal + I] = (*Out)->sectionOrdinalOf(New->addr);
+      }
+    checkSymbols(*In, Request(), **Out, Ordinals);
+    EXPECT_EQ((*Out)->firstSectionOffset(), std::min(Table, Bank));
+    const auto *Islands = (*Out)->findSection("__TEXT", "__bolt_islands");
+    ASSERT_TRUE(Islands);
+    EXPECT_EQ(Islands->offset, Bank);
+    EXPECT_EQ(Islands->size, Bytes.size());
+    EXPECT_EQ((*Out)->data().substr(U->offset, U->size), unwindTable(Size));
+    EXPECT_EQ((*Out)->data().substr(L.TextOffset - Bytes.size(), Bytes.size()),
+              Bytes);
+    auto Larger = plan(W, {Cmd, Size + 4, Bytes.size()});
+    ASSERT_TRUE(Larger.Fits);
+    EXPECT_EQ(Larger.Islands.Address,
+              P.Islands.Address + (Where == AfterCommands ? 4 : 0));
+    EXPECT_EQ(Larger.Islands.Address + Larger.Islands.Size,
+              P.Islands.Address + P.Islands.Size);
+    W.setUnwindInfo(unwindTable(Size + 4));
+    EXPECT_THAT_EXPECTED(writeImage(W), Succeeded());
+    // Fill the header table space exactly, leaving no bytes for the bank.
+    // Other placements can still keep this table outside the header.
+    const uint64_t Full = L.TextOffset - CmdEnd - sizeof(MachO::section_64);
+    W.setUnwindInfo(unwindTable(Full));
+    EXPECT_EQ(plan(W, {Cmd, Full, Bytes.size()}).Fits, Where != AfterCommands);
+    if (Where == AfterCommands)
+      EXPECT_THAT_EXPECTED(serialize(W),
+                           FailedWithMessage(HasSubstr("header padding bank")));
+    else
+      EXPECT_THAT_EXPECTED(writeImage(W), Succeeded());
+    W.setHeaderPaddingBytes(0, {});
+    EXPECT_THAT_EXPECTED(writeImage(W), Succeeded());
+    if (Where == AfterCommands)
+      EXPECT_FALSE(plan(W, {Cmd, L.TextOffset - CmdEnd + 1}).Fits);
+    W.addPatch(L.ImageBase + L.UnwindInfoOffset, {1});
+    EXPECT_THAT_EXPECTED(
+        W.planLayout({Cmd, Size}),
+        FailedWithMessage(HasSubstr("patched original __unwind_info")));
+  }
+}
+
+TEST(MachOWriter, HeaderPaddingStopsAtReferencedOrOpaqueBytes) {
+  for (bool HasReference : {false, true}) {
+    ImageSpec Spec;
+    Spec.ChainedFixups = false;
+    ImageLayout L;
+    std::string Input = buildImage(Spec, &L);
+    const uint64_t Limit = L.EndOfCommands + sizeof(MachO::section_64) + 64;
+    if (HasReference)
+      write64le(Input.data() + L.DataOffset + 8, L.ImageBase + Limit);
+    else
+      Input[Limit] = 1;
+    auto In = TestImage::create(Input);
+    ASSERT_THAT_EXPECTED(In, Succeeded());
+    auto Writer = MachOWriter::create((*In)->object());
+    ASSERT_THAT_EXPECTED(Writer, Succeeded());
+    MachOWriter &W = **Writer;
+    auto Pad = plan(W, {0, 16}).Islands;
+    W.setUnwindInfo(unwindTable(16));
+    EXPECT_EQ(Pad.Address,
+              L.ImageBase + L.EndOfCommands + sizeof(MachO::section_64));
+    EXPECT_EQ(Pad.Size, 64u);
+    W.setHeaderPaddingBytes(Pad.Address, pattern(Pad.Size, 0x53));
+    auto Out = writeImage(W);
+    ASSERT_THAT_EXPECTED(Out, Succeeded());
+    EXPECT_EQ((*Out)->data().slice(Limit, L.TextOffset),
+              (*In)->data().slice(Limit, L.TextOffset));
+    W.setHeaderPaddingBytes(L.ImageBase + Limit + 4, "BANK");
+    EXPECT_THAT_EXPECTED(serialize(W),
+                         FailedWithMessage(HasSubstr("header padding bank")));
+  }
+}
+
+TEST(MachOWriter, HeaderPaddingRequiresRX) {
+  ImageSpec Spec;
+  Spec.FileType = MachO::MH_DYLIB;
+  auto Image = build(Spec);
+  ASSERT_TRUE(Image);
+  const auto *Text = Image->findSegment("__TEXT");
+  ASSERT_TRUE(Text);
+  uint64_t Command = Image->commands()[Text->CommandIndex].Offset;
+  for (auto [Initial, Maximum] :
+       {std::pair(ReadWrite, ReadWrite), std::pair(7u, 7u),
+        std::pair(ReadExecute, 7u), std::pair(1u, ReadExecute)}) {
+    std::string Input = Image->data().str();
+    write32le(Input.data() + Command +
+                  offsetof(MachO::segment_command_64, initprot),
+              Initial);
+    write32le(Input.data() + Command +
+                  offsetof(MachO::segment_command_64, maxprot),
+              Maximum);
+    auto In = TestImage::create(Input);
+    ASSERT_THAT_EXPECTED(In, Succeeded());
+    auto Writer = MachOWriter::create((*In)->object());
+    ASSERT_THAT_EXPECTED(Writer, Succeeded());
+    auto P = plan(**Writer, {0, 4, 4});
+    EXPECT_FALSE(P.Fits);
+    EXPECT_EQ(P.Islands.Size, 0u);
+    (*Writer)->setUnwindInfo(unwindTable(4));
+    (*Writer)->setHeaderPaddingBytes(
+        Image->imageBase() + Image->endOfCommands(), "BANK");
+    EXPECT_THAT_EXPECTED(serialize(**Writer),
+                         FailedWithMessage(HasSubstr("header padding bank")));
+  }
+}
+
+TEST(MachOWriter, BranchIslandSectionAlignment) {
+  ImageSpec Spec;
+  Spec.HeaderPad = 0x400;
+  Spec.TextSlack = 0;
+  Spec.EHFrameSize = 0x80;
+  ImageLayout L;
+  auto In = build(Spec, &L);
+  ASSERT_TRUE(In);
+  auto *Text = In->findSegment("__TEXT");
+  ASSERT_TRUE(Text);
+  ASSERT_EQ(L.UnwindInfoOffset % 64, 0u);
+  std::string Bytes = In->data().str();
+  // Section 2 is the unwind table. Raise its declared alignment to match
+  // its input location; its relocated address must keep that alignment.
+  size_t SH = In->commands()[Text->CommandIndex].Offset +
+              sizeof(MachO::segment_command_64) + sizeof(MachO::section_64);
+  write32le(Bytes.data() + SH + offsetof(MachO::section_64, align), 6);
+  // The first unknown byte leaves an odd upper limit for an arm64 bank.
+  Bytes[L.TextOffset - 1] = 1;
+  auto Aligned = TestImage::create(Bytes);
+  ASSERT_THAT_EXPECTED(Aligned, Succeeded());
+  auto Writer = MachOWriter::create((*Aligned)->object());
+  ASSERT_THAT_EXPECTED(Writer, Succeeded());
+  MachOWriter &W = **Writer;
+  constexpr uint64_t Size = 137, BankSize = 16;
+  auto P = plan(W, {0, Size, BankSize});
+  ASSERT_TRUE(P.Fits);
+  EXPECT_EQ(P.Islands.Address % 4, 0u);
+  uint64_t Top = P.Islands.Address + P.Islands.Size;
+  EXPECT_EQ(Top, L.ImageBase + L.TextOffset - 4);
+  uint64_t Bank = Top - BankSize;
+  EXPECT_THAT_EXPECTED(W.planLayout({0, Size, 3}),
+                       FailedWithMessage(HasSubstr("instruction aligned")));
+  W.setHeaderPaddingBytes(Bank - 1, pattern(BankSize, 0x50));
+  EXPECT_THAT_EXPECTED(serialize(W),
+                       FailedWithMessage(HasSubstr("instruction aligned")));
+  W.setHeaderPaddingBytes(Bank, pattern(BankSize, 0x50));
+  W.setUnwindInfo(unwindTable(Size));
+  auto Out = writeImage(W);
+  ASSERT_THAT_EXPECTED(Out, Succeeded());
+  const auto *U = (*Out)->findSection("__TEXT", "__unwind_info");
+  const auto *I = (*Out)->findSection("__TEXT", "__bolt_islands");
+  ASSERT_TRUE(U && I);
+  EXPECT_EQ(U->addr, alignDown(Bank - Size, 64));
+  EXPECT_EQ(U->size, Size);
+  EXPECT_EQ(I->addr, Bank);
+  EXPECT_EQ(I->align, 2u);
+  EXPECT_EQ(I->size, BankSize);
+  EXPECT_TRUE(isZero((*Out)->data().slice(U->offset + U->size, I->offset)));
+  EXPECT_EQ((*Out)->firstSectionOffset(), U->offset);
+}
+
+TEST(MachOWriter, BranchIslandSectionOrdinalBudget) {
+  ImageSpec Spec;
+  Spec.TextSegmentSize = 0xc000;
+  Spec.HeaderPad = 0x5000;
+  Spec.UnwindInfoSize = 0;
+  ImageLayout L;
+  auto In = build(Spec, &L);
+  ASSERT_TRUE(In);
+  const unsigned Room = UINT8_MAX - In->numSections();
+  for (unsigned Count : {Room - 1, Room}) {
+    auto Writer = MachOWriter::create(In->object());
+    ASSERT_THAT_EXPECTED(Writer, Succeeded());
+    MachOWriter &W = **Writer;
+    MachOWriter::LayoutRequest R;
+    R.SegmentCommandBytes = MachOWriter::getSegmentCommandSize(Count);
+    R.AddSymbols = true;
+    R.NewSectionCount = Count;
+    auto Zero = plan(W, R);
+    EXPECT_TRUE(Zero.Fits);
+    EXPECT_EQ(Zero.Islands.Size != 0, Count < Room);
+    R.IslandBytes = 4;
+    auto S = codeSegment(L.LinkEditAddress, Count * 16, Count);
+    const uint64_t Last = S.Sections.back().Address;
+    W.addSymbol("_last", Last);
+    W.addSegment(std::move(S));
+    W.setHeaderPaddingBytes(L.ImageBase + L.TextOffset - 4, "BANK");
+    if (Count == Room) {
+      auto Full = plan(W, R);
+      EXPECT_FALSE(Full.Fits);
+      EXPECT_FALSE(Full.SectionOrdinalsFit);
+      EXPECT_EQ(Full.Islands.Size, 0u);
+      EXPECT_THAT_EXPECTED(serialize(W),
+                           FailedWithMessage(HasSubstr("ordinal")));
+    } else {
+      EXPECT_TRUE(plan(W, R).Fits);
+      auto Out = writeImage(W);
+      ASSERT_THAT_EXPECTED(Out, Succeeded());
+      EXPECT_EQ((*Out)->numSections(), 255u);
+      EXPECT_EQ((*Out)->sectionOrdinalOf(Last), 255u);
+      auto Syms = readSymbols(**Out);
+      ASSERT_THAT_EXPECTED(Syms, Succeeded());
+      EXPECT_TRUE(llvm::any_of(*Syms, [&](const Symbol &S) {
+        return S.Name == "_last" && S.Value == Last && S.Section == 255;
+      }));
+    }
+  }
+}
+
+TEST(MachOWriter, HeaderPaddingPatchGapsAndStaleRequests) {
+  ImageSpec Spec;
+  Spec.HasFunctionStarts = false;
+  ImageLayout L;
+  auto In = build(Spec, &L);
+  ASSERT_TRUE(In);
+  auto Writer = MachOWriter::create(In->object());
+  ASSERT_THAT_EXPECTED(Writer, Succeeded());
+  MachOWriter &W = **Writer;
+  const uint64_t Begin = L.ImageBase + L.EndOfCommands;
+  constexpr unsigned TableSize = 16;
+  const uint64_t SH = sizeof(MachO::section_64);
+  auto Probe = plan(W);
+  EXPECT_TRUE(Probe.Fits);
+  EXPECT_EQ(Probe.LoadCommandSpace,
+            Spec.HeaderPad + sizeof(MachO::build_tool_version));
+  EXPECT_EQ(Probe.Islands.Size, Spec.HeaderPad - SH);
+  EXPECT_TRUE(plan(W, {0, 0, 4}).Fits);
+  W.setHeaderPaddingBytes(Begin + SH, "BANK");
+  EXPECT_THAT_EXPECTED(writeImage(W), Succeeded()); // No replacement table.
+  W.setUnwindInfo(unwindTable(TableSize));
+  auto Initial = plan(W, {0, TableSize}).Islands;
+  EXPECT_EQ(Initial.Address, Begin + SH);
+  EXPECT_EQ(Initial.Size, Probe.Islands.Size);
+  W.addSegment(codeSegment(L.LinkEditAddress));
+  EXPECT_THAT_EXPECTED(serialize(W),
+                       FailedWithMessage(HasSubstr("header padding bank")));
+  const uint64_t Cmd = MachOWriter::getSegmentCommandSize(1);
+  const uint64_t Low = Begin + Cmd + SH;
+  const uint64_t High = Begin + Spec.HeaderPad;
+  const uint64_t Mid = Low + (High - Low) / 2;
+  W.addPatch(Mid - 4, {1, 2, 3, 4, 5, 6, 7, 8});
+  auto Gap = plan(W, {Cmd, TableSize}).Islands;
+  EXPECT_EQ(Gap.Address, Mid + 4); // Equal gaps: prefer the high one.
+  EXPECT_EQ(Gap.Address + Gap.Size, High);
+  W.setHeaderPaddingBytes(Gap.Address, "SAFEBANK");
+  W.addPatch(High - 1, {2}); // The largest gap changed, but the pair is safe.
+  EXPECT_THAT_EXPECTED(writeImage(W), Succeeded());
+  W.addPatch(Gap.Address + 4, {3});
+  EXPECT_THAT_EXPECTED(serialize(W),
+                       FailedWithMessage(HasSubstr("header padding bank")));
+  W.setHeaderPaddingBytes(Gap.Address, "SAFE"); // Abuts the patch.
+  EXPECT_THAT_EXPECTED(writeImage(W), Succeeded());
+  W.addPatch(Mid - 1, {4});
+  EXPECT_THAT_EXPECTED(
+      W.planLayout({Cmd, TableSize}),
+      FailedWithMessage(HasSubstr("overlapping byte patches")));
+}
+
+//===----------------------------------------------------------------------===//
 // Symbols, function starts, fixups
 //===----------------------------------------------------------------------===//
 
@@ -2155,7 +2610,10 @@ TEST(MachOWriter, FunctionStartsCommandStaysAbsent) {
   ASSERT_TRUE(In);
   auto Writer = MachOWriter::create(In->object());
   ASSERT_THAT_EXPECTED(Writer, Succeeded());
-  auto P = plan(**Writer, {Spec.HeaderPad, 0, true});
+  MachOWriter::LayoutRequest Wanted;
+  Wanted.SegmentCommandBytes = Spec.HeaderPad;
+  Wanted.AddSymbols = true;
+  auto P = plan(**Writer, Wanted);
   EXPECT_TRUE(P.Fits);
   EXPECT_EQ(P.LoadCommandSpace, Spec.HeaderPad);
   Request R;

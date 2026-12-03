@@ -25,9 +25,9 @@
 //
 // The target provides the instructions of the branch, of an island and of a
 // landing, with their sizes and ranges (RawCodeHandler::encodeBranch(),
-// getBranchRange() and getRedirectLayout()). The planner only works with
-// addresses. It does not depend on the format of the file, and the caller
-// writes the instructions.
+// encodeIsland(), encodeLanding(), getBranchRange() and getRedirectLayout()).
+// The planner only works with addresses. It does not depend on the format of
+// the file, and the caller writes the instructions.
 //
 //===----------------------------------------------------------------------===//
 
@@ -35,6 +35,7 @@
 #define BOLT_PASSES_ENTRY_REDIRECT_H
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
 #include <array>
@@ -114,11 +115,18 @@ StringRef getRouteKindName(RouteKind Kind);
 
 struct Route {
   RouteKind Kind = RouteKind::Invalid;
+  /// The instruction to write to OldAddress (little endian). 0 unless
+  /// isRedirected().
+  uint32_t Branch = 0;
   /// For Island: index of the bank of landings, and the addresses of the
   /// island and of the landing.
   uint32_t LandingBank = 0;
   uint64_t Island = 0;
   uint64_t Landing = 0;
+
+  bool isRedirected() const {
+    return Kind == RouteKind::Direct || Kind == RouteKind::Island;
+  }
 };
 
 /// The part of a bank that a plan uses.
@@ -127,6 +135,8 @@ struct BankUse {
   /// slots are used from. Begin == End if no slot is used.
   uint64_t Begin = 0;
   uint64_t End = 0;
+  /// The code of [Begin, End).
+  SmallVector<uint8_t, 0> Code;
 };
 
 struct Plan {
@@ -164,7 +174,8 @@ struct Plan {
 /// could use reaches it, and an entry reaches a bank only through slot 0 and
 /// the slots that follow it.
 ///
-/// Fails only if the banks are not valid or there are 2^32 entries or more.
+/// Every displacement is checked with the final addresses. Fails only if the
+/// banks are not valid or there are 2^32 entries or more.
 Expected<Plan> planRoutes(ArrayRef<Entry> Entries, const Bank &IslandBank,
                           ArrayRef<Bank> LandingBanks,
                           const RawCodeHandler &RawCode);

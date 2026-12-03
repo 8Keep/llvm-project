@@ -5,8 +5,8 @@
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld %t.o -o %t.exe
 # RUN: %macho_bolt %t.exe -o /dev/null | FileCheck %s
-# CHECK-NOT:  entry redirects:
-# CHECK:      BOLT-INFO: 1 functions were emitted, 1 of them are redirected from their original code
+# CHECK:      BOLT-INFO: entry redirects: 1 direct, 0 via branch islands, 0 not redirected
+# CHECK-NEXT: BOLT-INFO: 1 functions were emitted, 1 of them are redirected from their original code
 # CHECK-NEXT: BOLT-INFO: skipping writing final binary to disk
 
 ## With no functions to move, BOLT still checks the minimum header room.

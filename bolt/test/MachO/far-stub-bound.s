@@ -14,14 +14,17 @@
 # KEPT-NEXT:   mov x16, #0x29
 # KEPT-NEXT:   b 0x{{[0-9a-f]+}} <_stay>
 
-## With only _main selected, its original entry still needs a branch that
-## reaches the new code. The in-function relaxation cannot redirect it.
-# RUN: rm -f %t.main
-# RUN: not %macho_bolt %t.exe -o %t.main --align-functions=32768 --funcs=_main \
-# RUN:   2> %t.main.err
-# RUN: FileCheck %s --check-prefix=ENTRY < %t.main.err
-# RUN: not ls %t.main
-# ENTRY: BOLT-ERROR: the new code of _main is outside the range of a direct branch
+## With only _main selected, its original entry cannot reach the new code
+## directly. It gets a branch island. The other two cases still check the
+## in-function register-safety decision independently of that entry route.
+# RUN: %macho_bolt %t.exe -o %t.main --align-functions=32768 --funcs=_main \
+# RUN:   > %t.main.log
+# RUN: FileCheck %s --check-prefix=ENTRY < %t.main.log
+# RUN: llvm-objdump -d --no-show-raw-insn -j __text %t.main \
+# RUN:   | FileCheck %s --check-prefix=ENTRY-CODE
+# ENTRY: entry redirects: 0 direct, 1 via branch islands, 0 not redirected{{$}}
+# ENTRY-CODE: <_main>:
+# ENTRY-CODE-NEXT: b 0x{{[0-9a-f]+}}
 
 ## The second input has room for the new segment command and 8,192 calls
 ## that can grow. A branch to _stay may need a stub, so _tail is skipped;
