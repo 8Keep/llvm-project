@@ -40,6 +40,9 @@ namespace bolt {
 class BinaryContext;
 class BinaryFunction;
 class JITLinkLinker;
+namespace macho_hooks {
+struct ExitHookPlan;
+} // namespace macho_hooks
 
 class MachORewriteInstance : public RewriteInstanceBase {
   class SelectOutputFunctions;
@@ -96,6 +99,7 @@ class MachORewriteInstance : public RewriteInstanceBase {
   uint64_t DataSegmentAddress{0};
   uint64_t DataSegmentEndAddress{0};
   uint64_t StartupAddress{0};
+  std::unique_ptr<macho_hooks::ExitHookPlan> ExitHooks;
   // A fixed slot may have unexecuted padding after its last instruction.
   struct HookUnwindRange {
     CompactUnwindEntry Entry;
@@ -426,7 +430,8 @@ class MachORewriteInstance : public RewriteInstanceBase {
   Error runSteps();
   Error discoverStorage();
   /// Reject instrumentation options that conflict with each other or with the
-  /// image. For an image that is instrumented, find its entry.
+  /// image. For an image that is instrumented, find its entry and decide what
+  /// makes the runtime write the profile when the program ends.
   Error planInstrumentation();
   Error readSpecialSections();
   Error adjustCommandLineOptions();

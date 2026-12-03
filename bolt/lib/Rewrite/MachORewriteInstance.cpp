@@ -1411,7 +1411,7 @@ Error MachORewriteInstance::runOptimizationPasses() {
 uint64_t MachORewriteInstance::getMaxFrontBytes() const {
   return BC->getRawCodeHandler().getRedirectLayout().LandingSize *
              (BC->getOutputBinaryFunctions().size() + 1) +
-         (opts::Instrument ? reservedHookBytes() : 0) + BC->AlignText;
+         (ExitHooks ? reservedHookBytes() : 0) + BC->AlignText;
 }
 
 uint64_t MachORewriteInstance::getMaxNewCodeEnd(uint64_t MaxNewCodeSize) const {
@@ -1798,7 +1798,7 @@ void MachORewriteInstance::registerNewCode() {
 }
 
 Error MachORewriteInstance::rewriteFile() {
-  if (opts::Instrument)
+  if (ExitHooks)
     registerInstrumentationHooks();
   registerNewCode();
   for (MachOWriter::Segment &Segment : NewSegments)

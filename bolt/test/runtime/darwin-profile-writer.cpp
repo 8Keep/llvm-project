@@ -102,6 +102,7 @@ void (*__bolt_ind_tailcall_counter_func_pointer)();
 void __bolt_instr_indirect_call() {}
 void __bolt_instr_indirect_tailcall() {}
 void __bolt_instr_record_indirect(uint64_t Target, uint64_t Site);
+void __bolt_instr_registration_failed();
 void __bolt_instr_setup();
 void __bolt_instr_fini();
 }
@@ -256,9 +257,18 @@ static const char *const Cases[] = {"publishes",
                                     "no-load-address",
                                     "no-target-storage",
                                     "targets",
-                                    "target-storage-full"};
+                                    "target-storage-full",
+                                    "registration-failed"};
 
 static int run() {
+  if (is("registration-failed")) {
+    // The startup code calls this if it could not register the exit
+    // routine. The routine then runs when main returns.
+    __bolt_instr_registration_failed();
+    CHECK(Messages == "BOLT: exit callback registration failed; the profile "
+                      "will be written only if main returns\n");
+    return Failures;
+  }
   const std::string Earlier = Profile;
   const char *const NotPublished =
       "BOLT: could not publish instrumentation profile\n";
