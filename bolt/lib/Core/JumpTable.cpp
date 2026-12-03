@@ -90,7 +90,7 @@ void bolt::JumpTable::updateOriginal() {
         Type == JTT_NORMAL ? 0 : EntryOffset - BaseOffset;
     // Replace existing relocation with the new one to allow any modifications
     // to the original jump table.
-    if (BC.HasRelocations)
+    if (BC.usesInputRelocations())
       getOutputSection().removeRelocationAt(EntryOffset);
     getOutputSection().addRelocation(EntryOffset, Entry, RelType, RelAddend);
     EntryOffset += EntrySize;

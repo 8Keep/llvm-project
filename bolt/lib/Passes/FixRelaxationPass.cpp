@@ -56,7 +56,9 @@ void FixRelaxations::runOnFunction(BinaryFunction &BF) {
 }
 
 Error FixRelaxations::runOnFunctions(BinaryContext &BC) {
-  if (!BC.isAArch64() || !BC.HasRelocations)
+  // The references that this pass fixes come from the relocations of the
+  // input.
+  if (!BC.isAArch64() || !BC.usesInputRelocations())
     return Error::success();
 
   ParallelUtilities::WorkFuncTy WorkFun = [&](BinaryFunction &BF) {

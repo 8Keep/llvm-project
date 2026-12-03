@@ -1,0 +1,14 @@
+## Check that llvm-bolt rejects the instrumentation of a file whose code it
+## cannot move: a file that was linked without relocations, and a file whose
+## relocations are not to be used.
+
+REQUIRES: system-linux
+
+RUN: %clang %cflags %S/Inputs/hello.c -o %t.exe
+RUN: not llvm-bolt %t.exe -o %t.null --instrument 2>&1 | FileCheck %s
+
+RUN: %clang %cflags %S/Inputs/hello.c -o %t.q.exe -Wl,-q
+RUN: not llvm-bolt %t.q.exe -o %t.null --instrument --relocs=0 2>&1 \
+RUN:   | FileCheck %s
+
+CHECK: BOLT-ERROR: instrumentation runtime libraries require code that BOLT can move (relocation mode for an ELF file)

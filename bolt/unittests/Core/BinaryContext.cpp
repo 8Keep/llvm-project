@@ -323,3 +323,24 @@ TEST_P(BinaryContextTester, SelectPseudoFunction) {
   EXPECT_TRUE(Pseudo.hasExternalRefRelocations());
   EXPECT_TRUE(Pseudo.isSimple());
 }
+
+TEST_P(BinaryContextTester, CodeMovementMode) {
+  // Code is rewritten in place unless the rewriter selects another mode.
+  EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::InPlace);
+  EXPECT_FALSE(BC->HasRelocations);
+  EXPECT_FALSE(BC->relocatesFunctions());
+  EXPECT_FALSE(BC->usesInputRelocations());
+
+  // ELF relocation mode uses the input relocations to move functions.
+  BC->setCodeMovementMode(CodeMovementMode::Relocations);
+  EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::Relocations);
+  EXPECT_TRUE(BC->HasRelocations);
+  EXPECT_TRUE(BC->relocatesFunctions());
+  EXPECT_TRUE(BC->usesInputRelocations());
+
+  BC->setCodeMovementMode(CodeMovementMode::InPlace);
+  EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::InPlace);
+  EXPECT_FALSE(BC->HasRelocations);
+  EXPECT_FALSE(BC->relocatesFunctions());
+  EXPECT_FALSE(BC->usesInputRelocations());
+}

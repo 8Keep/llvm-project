@@ -44,10 +44,13 @@ extern cl::opt<JumpTableSupportLevel> JumpTables;
 
 Error InstrumentationRuntimeLibrary::adjustCommandLineOptions(
     const BinaryContext &BC) const {
-  if (!BC.HasRelocations)
+  // Instrumented functions are larger than those of the input: they have to
+  // be emitted at new addresses.
+  if (!BC.relocatesFunctions())
     return createStringError(
         errc::invalid_argument,
-        "instrumentation runtime libraries require relocations");
+        "instrumentation runtime libraries require code that BOLT can move "
+        "(relocation mode for an ELF file)");
   if (opts::JumpTables != JTS_MOVE) {
     opts::JumpTables = JTS_MOVE;
     BC.outs() << "BOLT-INFO: forcing -jump-tables=move for instrumentation\n";

@@ -635,7 +635,7 @@ BinaryContext::handleAddressRef(uint64_t Address, BinaryFunction &BF,
 
   // With relocations, catch jump table references outside of the basic block
   // containing the indirect jump.
-  if (HasRelocations) {
+  if (usesInputRelocations()) {
     const MemoryContentsType MemType = analyzeMemoryAt(Address, BF);
     if (MemType == MemoryContentsType::POSSIBLE_PIC_JUMP_TABLE && IsPCRel) {
       const MCSymbol *Symbol =
@@ -802,7 +802,7 @@ bool BinaryContext::analyzeJumpTable(const uint64_t Address,
     LLVM_DEBUG(dbgs() << "  * Checking 0x" << Twine::utohexstr(EntryAddress)
                       << " -> ");
     // Check if there's a proper relocation against the jump table entry.
-    if (HasRelocations) {
+    if (usesInputRelocations()) {
       if (Type == JumpTable::JTT_PIC &&
           !DataPCRelocations.count(EntryAddress)) {
         LLVM_DEBUG(

@@ -17,5 +17,5 @@ REORDER: BOLT-ERROR: function reordering only works when relocations are enabled
 RUN: not llvm-bolt %t.exe -o %t.null --instrument --relocs=0 \
 RUN:   --log-file=%t.log 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
 RUN: FileCheck %s --check-prefix=RUNTIME --input-file %t.log
-RUNTIME: BOLT-ERROR: instrumentation runtime libraries require relocations
+RUNTIME: BOLT-ERROR: instrumentation runtime libraries require code that BOLT can move (relocation mode for an ELF file)
 TERMINAL-NOT: BOLT-
