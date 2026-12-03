@@ -267,7 +267,7 @@ AArch64RawCodeHandler::matchAddImmediate(uint32_t Word) const {
   const uint64_t Imm = (Word >> 10) & 0xfff;
   const bool IsShifted = Word & 0x00400000;
   return AddImmediate{getRegister(Word & 31), getRegister((Word >> 5) & 31),
-                      IsShifted ? Imm << 12 : Imm};
+                      IsShifted ? Imm << 12 : Imm, IsShifted};
 }
 
 std::optional<uint64_t>

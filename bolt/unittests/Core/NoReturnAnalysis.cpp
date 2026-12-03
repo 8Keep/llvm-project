@@ -386,6 +386,40 @@ TEST_F(NoReturnAnalysisTest, LimitOnCode) {
   EXPECT_TRUE(Third.isNoReturn(function(NumFunctions - 256)));
 }
 
+TEST_F(NoReturnAnalysisTest, Callees) {
+  const uint64_t Trap = addFunction({a64::brk(1)});
+  // A function that returns, with a linker thunk after it that belongs to
+  // the function as far as BOLT can determine.
+  const uint64_t Address = here();
+  const uint64_t WithThunk =
+      addFunction({a64::ret(), a64::adrp(16, Address + 4, Trap),
+                   a64::addImm(16, 16, Trap & 0xfff), a64::br(16)});
+
+  NoReturnAnalysis &Analysis = analyze();
+  BinaryContext &BC = Image.getBC();
+  BinaryFunction *TrapFunction = BC.getBinaryFunctionAtAddress(Trap);
+  BinaryFunction *ThunkFunction = BC.getBinaryFunctionAtAddress(WithThunk);
+  ASSERT_TRUE(TrapFunction && ThunkFunction);
+  Image.addName("thunk", WithThunk + 4, 12);
+  const MCSymbol *ThunkSymbol = ThunkFunction->addEntryPointAtOffset(4);
+
+  EXPECT_TRUE(Analysis.isNoReturnCallee(*TrapFunction->getSymbol()));
+  EXPECT_FALSE(Analysis.isNoReturnCallee(*ThunkFunction->getSymbol()));
+  // A place inside a function.
+  EXPECT_TRUE(Analysis.isNoReturnCallee(*ThunkSymbol));
+  // The names of the stubs.
+  EXPECT_TRUE(
+      Analysis.isNoReturnCallee(*BC.Ctx->getOrCreateSymbol("abort@PLT")));
+  EXPECT_FALSE(
+      Analysis.isNoReturnCallee(*BC.Ctx->getOrCreateSymbol("puts@PLT")));
+  // A symbol that BOLT knows nothing about.
+  EXPECT_FALSE(
+      Analysis.isNoReturnCallee(*BC.Ctx->getOrCreateSymbol("unknown")));
+  // Code that BOLT adds returns.
+  BinaryFunction *Injected = BC.createInjectedBinaryFunction("injected");
+  EXPECT_FALSE(Analysis.isNoReturnCallee(*Injected->getSymbol()));
+}
+
 } // namespace
 
 #endif // AARCH64_AVAILABLE

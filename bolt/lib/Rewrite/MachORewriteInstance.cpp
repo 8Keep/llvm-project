@@ -74,6 +74,16 @@ static cl::opt<bool> MachOAllowSectionless(
         "option BOLT stops and prints the -Wl,-headerpad value to relink with"),
     cl::init(false), cl::cat(BoltCategory));
 
+cl::opt<bool> MachOReuseUnwindEntries(
+    "macho-reuse-unwind-entries",
+    cl::desc(
+        "if the unwind table of an arm64 Mach-O file has no room for the new "
+        "code of all functions, leave out the entries of the original code "
+        "that BOLT expects not to run: more functions get new code. If "
+        "the program enters such code in a way that BOLT does not see, it "
+        "can no longer unwind from there"),
+    cl::init(true), cl::cat(BoltCategory));
+
 static cl::opt<bool> MachOKeepUUID(
     "macho-keep-uuid",
     cl::desc("keep the UUID of a Mach-O input file instead of giving the "
@@ -163,7 +173,8 @@ StringRef MachORewriteInstance::findOwnOptionOnCommandLine() {
   // of several the caller names.
   const cl::Option *const Options[] = {
       &opts::MachOAllowSectionless, &opts::MachOIndirectTargetsReadX16,
-      &opts::MachOKeepUUID, &opts::MachONoUnwindFunctions};
+      &opts::MachOKeepUUID, &opts::MachONoUnwindFunctions,
+      &opts::MachOReuseUnwindEntries};
   for (const cl::Option *Option : Options)
     if (Option->getNumOccurrences())
       return Option->ArgStr;
@@ -865,6 +876,9 @@ Error MachORewriteInstance::postProcessFunctions() {
     BC->TotalScore += Function.getFunctionScore();
     BC->SumExecutionCount += Function.getKnownExecutionCount();
   }
+  // Only the plan of an unwind table that reuses entries reads the result.
+  if (opts::MachOReuseUnwindEntries)
+    FunctionsWithUnreachedCode = findFunctionsWithUnreachedCode();
 
   // Without relocations, BOLT cannot find every destination of an indirect
   // branch and all the data that refers to the code. A function is emitted only
@@ -1007,6 +1021,16 @@ Error MachORewriteInstance::requireCodeSection(
   if (!Named)
     return Named.takeError();
   return createRejection("Mach-O layout", rejectSectionlessCode(*Named));
+}
+
+uint64_t MachORewriteInstance::getMaxFrontBytes() const {
+  return BC->getRawCodeHandler().getRedirectLayout().LandingSize *
+             (BC->getOutputBinaryFunctions().size() + 1) +
+         BC->AlignText;
+}
+
+bool MachORewriteInstance::canEmitCode() const {
+  return CodeSections || allowsSectionlessCode();
 }
 
 Expected<std::optional<std::string>>
@@ -1240,9 +1264,38 @@ Error MachORewriteInstance::chooseCodeSections(uint64_t NumEmitted,
   const MachOWriter::LayoutPlan &Named = *NamedOrErr;
   CodeSections = NewCodeEndAddress != NewSegmentAddress && Named.Fits;
   const bool HasSymbols = CodeSections != 0;
-  // The estimate of the table has the entries of the table: the same
-  // functions in the same order. No input is known for which the table
-  // needs more room than its estimate; none has a test.
+  // Linked addresses can exceed the estimates used to select input rows for
+  // reuse. A shared row was budgeted away only if every function it covers
+  // was expected to be dead. Prefer an allowed layout that keeps the row.
+  if (NumEmitted && !HasSymbols && Unwind.reusesDeadEntries()) {
+    Expected<MachOWriter::LayoutPlan> WithoutTable = planLayout(1);
+    if (!WithoutTable)
+      return WithoutTable.takeError();
+    bool HasTableRoom = !WithoutTable->Fits;
+    if (!HasTableRoom && allowsSectionlessCode()) {
+      Expected<MachOWriter::LayoutPlan> Bare = planLayout(0, UnwindInfoSize);
+      if (!Bare)
+        return Bare.takeError();
+      HasTableRoom = Bare->Fits;
+    }
+    if (!HasTableRoom)
+      if (const uint64_t NumFunctions = Unwind.countLiveCodeWithoutEntry())
+        return createRejection(
+            "the new code is larger than the bound that the unwind table was "
+            "planned with: no direct branch reaches the new code of " +
+            Twine(NumFunctions) +
+            " functions from their entries, and the table has no room for "
+            "the entries of their original code, which it was to reuse. "
+            "Link the input with " +
+            headerPadOption(Named) +
+            " for the linked table, or pass --macho-reuse-unwind-entries=0 "
+            "for a table that keeps the entries of all original code and "
+            "has room for the new code of fewer functions");
+  }
+  // Beyond that case, the estimate of the table has the entries of the
+  // table: the same functions in the same order. No input is known for
+  // which the table then needs more room than its estimate; none has a
+  // test.
   if (NumEmitted && !HasSymbols && !opts::MachOAllowSectionless)
     return createStringError(
         errc::invalid_argument,

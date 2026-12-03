@@ -144,11 +144,7 @@ void MachORewriteInstance::checkFarBranches() {
   // Allow for the alignment of the new text and the padding between its
   // sections, the landings that can precede the copies, and the instructions
   // that relaxation can add.
-  const uint64_t MaxLandingBytes =
-      BC->getRawCodeHandler().getRedirectLayout().LandingSize *
-      (BC->getOutputBinaryFunctions().size() + 1);
-  uint64_t MaxNewCodeSize =
-      MaxLandingBytes + BC->AlignText + 16 * Writer->getPageSize();
+  uint64_t MaxNewCodeSize = getMaxFrontBytes() + 16 * Writer->getPageSize();
   for (const BinaryFunction *Function : BC->getOutputBinaryFunctions())
     if (BC->shouldEmit(*Function))
       MaxNewCodeSize += FarStubSafety::getMaxNewCodeSizeWithStubs(*Function);
