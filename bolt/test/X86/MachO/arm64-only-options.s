@@ -12,6 +12,8 @@
 # RUN:   | FileCheck %s -DOPTION=macho-keep-uuid
 
 # DEFINE: %{macho} = not llvm-bolt %t.macho -o %t.out
+# RUN: %{macho} --macho-allow-sectionless 2>&1 \
+# RUN:   | FileCheck %s -DOPTION=macho-allow-sectionless
 ## For a Mach-O file the line is in the file that --log-file names too.
 # RUN: %{macho} --macho-keep-uuid --log-file=%t.log 2>&1 \
 # RUN:   | FileCheck %s -DOPTION=macho-keep-uuid

@@ -24,6 +24,7 @@ add_llvm_library(LLVMBOLTRewrite
   MachORewriteBranches.cpp
   MachORewriteInstance.cpp
   MachORewriteSelection.cpp
+  MachORewriteUnwind.cpp
   MachOSkippedFunctions.cpp
   MachOUnwindInfo.cpp
   MachOUnwindRewriter.cpp

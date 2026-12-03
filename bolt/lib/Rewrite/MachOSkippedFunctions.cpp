@@ -41,6 +41,8 @@ StringRef getSkipReasonText(SkipReason Reason) {
     return "unsupported unwind information";
   case SkipReason::SeveralUnwindEntries:
     return "several unwind entries";
+  case SkipReason::NoRoomInUnwindTable:
+    return "no room in the unwind table";
   case SkipReason::UnsupportedExceptionTable:
     return "unsupported exception table";
   case SkipReason::NoInstructions:

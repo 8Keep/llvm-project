@@ -28,6 +28,7 @@
 #include "llvm/Support/Error.h"
 #include <memory>
 #include <optional>
+#include <string>
 
 namespace llvm {
 namespace object {
@@ -40,6 +41,7 @@ class BinaryContext;
 class BinaryFunction;
 
 class MachORewriteInstance : public RewriteInstanceBase {
+  class SelectOutputFunctions;
   object::MachOObjectFile *InputFile;
 
   NameResolver NR;
@@ -76,7 +78,7 @@ class MachORewriteInstance : public RewriteInstanceBase {
   uint64_t NewSegmentAddress{0};
   uint64_t NewSegmentEndAddress{0};
   uint64_t NewCodeEndAddress{0};
-  // Number of section headers for the new code and its read-only data.
+  // Prefer named code, but not at the expense of fitting the unwind table.
   unsigned CodeSections{0};
 
   /// Name of the segment that holds the code emitted by BOLT.
@@ -84,6 +86,11 @@ class MachORewriteInstance : public RewriteInstanceBase {
 
   /// Skip \p Function and record \p Reason.
   void skipFunction(BinaryFunction &Function, SkipReason Reason);
+
+  /// Remove the functions that are no longer emitted from the list of the
+  /// functions of the output. A step that skips functions after the passes have
+  /// made that list calls this.
+  void removeSkippedFromOutput();
 
   /// Return the reason why \p Function cannot be emitted at a new address,
   /// independently of the selection of functions, if there is one: the location
@@ -106,12 +113,44 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// has the address of the end of the section.
   void checkSectionBounds();
 
+  /// Skip functions if the unwind table of the output has no room to describe
+  /// their new code. Reject an input whose header cannot describe the new code.
+  Error limitUnwindInfo();
+
   void registerStubNames();
 
   /// Plan the complete proposed layout with the writer, including the metadata
   /// for new code.
   Expected<MachOWriter::LayoutPlan> planLayout(unsigned CodeSections,
-                                               uint64_t Table) const;
+                                               uint64_t Table = 0) const;
+
+  /// The result of planCodeSections().
+  struct CodeSectionPlan {
+    /// The bytes that the load commands leave for the unwind table of the
+    /// output.
+    uint64_t UnwindCapacity{0};
+    /// The size of an unwind table for all functions, if a layout can be
+    /// planned with it.
+    std::optional<uint64_t> UnwindInfoSize;
+  };
+
+  /// Before the passes lay the code out, reject an input whose load commands
+  /// have no room for the commands of the new segments, and choose whether
+  /// the new code gets a section header: it does, unless the output is
+  /// allowed to have code without one and that leaves more room for the
+  /// unwind table. \p UnwindInfoSize is the size of a table that describes
+  /// all functions.
+  Expected<CodeSectionPlan> planCodeSections(uint64_t UnwindInfoSize);
+
+  /// Reject the input if a function is emitted, the new code gets no section
+  /// header and the output has to have one.
+  Error requireCodeSection(const CodeSectionPlan &Plan) const;
+
+  /// Return the linker option that makes room in the load commands of the
+  /// input for an unwind table that describes all functions, if there is
+  /// one.
+  Expected<std::optional<std::string>>
+  getHeaderPadForAll(const CodeSectionPlan &Plan) const;
 
   /// The steps of run(). A step that rejects the input or the options with a
   /// line of BOLT's output returns a RejectionError. Not every failure is
@@ -122,6 +161,7 @@ class MachORewriteInstance : public RewriteInstanceBase {
   Error readSpecialSections();
   Error adjustCommandLineOptions();
   Error discoverFileObjects();
+  Error readUnwindInfo();
   Error preprocessProfileData();
   Error selectFunctionsToProcess();
   Error disassembleFunctions();
@@ -139,6 +179,10 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// Give \p Code, the segment for the new code and its read-only data, its
   /// address and the contents that the linker gave its sections.
   Error createNewSegments(MachOWriter::Segment &Code);
+  /// Decide whether the new code gets a section header and symbols, now that
+  /// the size of the unwind table is known, and reject an output that the
+  /// options do not allow.
+  Error chooseCodeSections(uint64_t NumEmitted, uint64_t UnwindInfoSize);
   /// Give \p Code the section headers that were decided on.
   void addCodeSections(MachOWriter::Segment &Code) const;
   /// Complete what the output adds to the input, now that the new code has

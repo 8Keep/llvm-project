@@ -48,8 +48,15 @@ public:
   /// Run all registered passes in the order they were added.
   Error runPasses();
 
-  /// Runs all enabled implemented passes on all functions.
-  static Error runAllPasses(BinaryContext &BC);
+  /// Run the standard pipeline. After the final section assignment and before
+  /// branch relaxation, \p SelectOutput may remove functions from the output.
+  /// It must not add a function, reorder the functions that stay or change
+  /// the number of their instructions, not counting pseudo instructions: the
+  /// pass manager checks that when the pass has returned without an error.
+  /// A pass that did is defective: the fatal error is an internal error.
+  static Error
+  runAllPasses(BinaryContext &BC,
+               std::unique_ptr<BinaryFunctionPass> SelectOutput = nullptr);
 };
 
 } // namespace bolt

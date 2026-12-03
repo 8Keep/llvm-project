@@ -7,6 +7,7 @@ set(LLVM_LINK_COMPONENTS
   )
 
 add_bolt_unittest(PassTests
+  BinaryPassManager.cpp
   InstructionRuns.cpp
   LivenessAnalysis.cpp
   LoadsFromCode.cpp

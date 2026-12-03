@@ -7,7 +7,7 @@
 // RUN: %macho_lld_nopad -headerpad 0 %t.o -o %t.nopad.exe
 // RUN: not llvm-bolt %t.nopad.exe -o %t.null 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=NOPAD
-// NOPAD: no room for the new code, its section or the compact unwind table
+// NOPAD: no room for the load command of a new segment: {{[0-9]+}} bytes are free, 72 are required. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}}
 
 // Do not manufacture a partial function-starts table when the input linker
 // deliberately omitted one. Check all load commands, not just the new segment.
