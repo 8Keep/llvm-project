@@ -17,8 +17,29 @@
 // RUN:   FileCheck %s --check-prefix=PROFILE < %t.log && \
 // RUN:   %t.opt | FileCheck %s --check-prefix=OUTPUT %}
 
+// The same if the branch leaves the values of the input in its registers:
+// the counts of the edges of the branch are those of the new blocks that
+// set the register of the branch.
+// RUN: rm -f %t.exact.fdata
+// RUN: %macho_bolt %t.exe -instrument --macho-exact-jump-tables \
+// RUN:   -o %t.exact.instr --instrumentation-file=%t.exact.fdata \
+// RUN:   | FileCheck %s --check-prefix=EXACT
+// RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ \
+// RUN:   %t.exact.instr | FileCheck %s --check-prefix=OUTPUT && \
+// RUN:   llvm-bolt %t.exe -data %t.exact.fdata -o %t.exact.opt \
+// RUN:     --macho-exact-jump-tables --reorder-blocks=ext-tsp \
+// RUN:     --split-functions --print-cfg --print-jump-tables \
+// RUN:     --print-only=_select > %t.exact.log && \
+// RUN:   FileCheck %s --check-prefix=PROFILE < %t.exact.log && \
+// RUN:   %t.exact.opt | FileCheck %s --check-prefix=OUTPUT %}
+
 // CHECK: BOLT-INFO: 1 jump tables in 1 functions were analyzed
 // CHECK: BOLT-INFO: {{[0-9]+}} out of {{[0-9]+}} functions (100.0% of the code) were optimized
+
+// EXACT: BOLT-INFO: 1 jump tables in 1 functions were analyzed
+// EXACT: BOLT-INFO: 1 of the jump table branches leave the values of the input
+// in the registers that compute the destination, 1 of them in the register of
+// the branch
 
 // OUTPUT: checksum=7237
 

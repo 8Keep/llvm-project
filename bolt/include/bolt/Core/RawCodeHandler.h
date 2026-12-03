@@ -303,6 +303,10 @@ public:
   /// bytes before the instruction, or less than this number of bytes after it.
   virtual uint64_t getPCRelativeLoadRange() const = 0;
 
+  /// Return true if \p Word is a load or a store at an address that is the
+  /// sum of two registers.
+  virtual bool hasRegisterOffset(uint32_t Word) const = 0;
+
   /// Bytes that a load in the code appears to read.
   struct LoadedBytes {
     /// The address of the first byte.

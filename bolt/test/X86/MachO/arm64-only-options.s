@@ -24,6 +24,8 @@
 # RUN:   | FileCheck %s -DOPTION=macho-indirect-targets-read-x16
 # RUN: %{macho} --macho-allow-sectionless 2>&1 \
 # RUN:   | FileCheck %s -DOPTION=macho-allow-sectionless
+# RUN: %{macho} --macho-exact-jump-tables 2>&1 \
+# RUN:   | FileCheck %s -DOPTION=macho-exact-jump-tables
 # RUN: %{macho} -instrument --macho-instrument-partial 2>&1 \
 # RUN:   | FileCheck %s -DOPTION=macho-instrument-partial
 ## For a Mach-O file the line is in the file that --log-file names too.

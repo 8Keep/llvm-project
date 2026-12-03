@@ -40,6 +40,7 @@ namespace bolt {
 
 class BinaryContext;
 class BinaryFunction;
+class EntryValueAnalysis;
 class JITLinkLinker;
 class JumpTableBoundsAnalysis;
 namespace macho_hooks {
@@ -69,6 +70,10 @@ class MachORewriteInstance : public RewriteInstanceBase {
 
   /// The jump tables that the functions use.
   std::unique_ptr<JumpTableBoundsAnalysis> JumpTables;
+
+  /// The analysis of what the code of the input does with the values that
+  /// registers have when it is entered.
+  std::unique_ptr<EntryValueAnalysis> EntryValues;
 
   /// Functions without unwind information that are emitted only if code that
   /// is known to be code calls them.

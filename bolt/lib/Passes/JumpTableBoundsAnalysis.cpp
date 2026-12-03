@@ -37,6 +37,11 @@ namespace {
 /// address of a jump table. The value of the annotation is the address.
 constexpr StringLiteral TableAddressAnnotation("JumpTableAddress");
 
+/// Name of the annotation of a call or a branch that takes its destination
+/// from a register: the address that the instructions right before it
+/// set the register to.
+constexpr StringLiteral CallTargetAnnotation("ComputedTarget");
+
 /// A table without a known limit of its index is not read beyond this many
 /// entries.
 constexpr uint64_t MaxScannedEntries = 1 << 16;
@@ -253,6 +258,24 @@ public:
 };
 
 namespace {
+
+/// Return true if the instructions before \p Inst, a call or a branch
+/// that takes its destination from a register, set that register to an
+/// address: \p PrevInst, and \p PrevPrevInst before that one, are
+/// `adr`, or `adrp` and `add`.
+bool isDestinationSet(const BinaryContext &BC, const MCInst &Inst,
+                      const MCInst *PrevInst, const MCInst *PrevPrevInst) {
+  if (!PrevInst || !Inst.getNumOperands() || !Inst.getOperand(0).isReg())
+    return false;
+  const MCPhysReg Reg = Inst.getOperand(0).getReg();
+  if (BC.MIB->isADR(*PrevInst))
+    return PrevInst->getOperand(0).getReg() == Reg;
+  return BC.MIB->isAddXri(*PrevInst) && PrevPrevInst &&
+         BC.MIB->isADRP(*PrevPrevInst) &&
+         PrevInst->getOperand(0).getReg() == Reg &&
+         PrevInst->getOperand(1).getReg() == Reg &&
+         PrevPrevInst->getOperand(0).getReg() == Reg;
+}
 
 /// Return true if \p Inst, which \p PrevInst precedes in its basic block, was
 /// found to set \p Reg to the address \p Address of a jump table.
@@ -1006,8 +1029,19 @@ JumpTableBoundsAnalysis::analyze() {
 
   CalleeSavedRegs.resize(BC.MRI->getNumRegs());
   BC.MIB->getCalleeSavedRegs(CalleeSavedRegs);
+  ArgumentRegs = BC.MIB->getRegsUsedAsParams();
+  // A function also reads the register with the address of a result that
+  // it returns in memory.
+  if (const MCPhysReg Reg = BC.MIB->getIndirectResultReg())
+    ArgumentRegs |= BC.MIB->getAliases(Reg);
+  ResultRegs.resize(BC.MRI->getNumRegs());
+  BC.MIB->getDefaultLiveOut(ResultRegs);
 
   std::vector<FoundSite> FoundSites;
+  // The calls and branches of a function whose destination the instructions
+  // right before them set: their addresses and the destinations.
+  DenseMap<const BinaryFunction *, std::vector<std::pair<uint64_t, uint64_t>>>
+      CallTargets;
 
   for (auto &BFI : BC.getBinaryFunctions()) {
     BinaryFunction &Function = BFI.second;
@@ -1042,6 +1076,25 @@ JumpTableBoundsAnalysis::analyze() {
     DecodedFunction Decoded;
     if (!Decoded.decode(BC, Function))
       continue;
+
+    // The calls and branches to an address that the instruction right before
+    // them sets, with at most a nop between the two.
+    for (uint64_t Index = 1; IsEmitted && Index < Decoded.size(); ++Index) {
+      if (!Decoded.IsValid.test(Index))
+        continue;
+      const MCInst &Inst = Decoded.Insts[Index];
+      if (!BC.MIB->isIndirectCall(Inst) && !BC.MIB->isIndirectBranch(Inst))
+        continue;
+      uint64_t Setter = Index - 1;
+      if (Setter && Decoded.IsValid.test(Setter) &&
+          BC.MIB->isNoop(Decoded.Insts[Setter]))
+        --Setter;
+      MCPhysReg SetReg;
+      uint64_t Target;
+      if (Decoded.getAddressSet(BC, Setter, SetReg, Target) &&
+          Inst.getOperand(0).isReg() && Inst.getOperand(0).getReg() == SetReg)
+        CallTargets[&Function].emplace_back(Decoded.getAddress(Index), Target);
+    }
 
     for (uint64_t Index = 0; Index < Decoded.size(); ++Index) {
       FoundSite Found;
@@ -1134,6 +1187,66 @@ JumpTableBoundsAnalysis::analyze() {
     if (!registerTables(Function, FunctionSites, Explanation)) {
       reject(Function, Obstacle::UnknownTable, std::move(Explanation));
       continue;
+    }
+
+    auto getInstruction = [&](uint64_t Address) {
+      return Function.getInstructionAtOffset(Address - Function.getAddress());
+    };
+    const auto FunctionCallTargets = CallTargets.find(&Function);
+    if (FunctionCallTargets != CallTargets.end())
+      for (const auto &[Address, Target] : FunctionCallTargets->second)
+        if (MCInst *Inst = getInstruction(Address))
+          BC.MIB->addAnnotation(*Inst, CallTargetAnnotation, Target);
+  }
+
+  // Code that forms an address inside a function, other than for a jump table:
+  // the code of that function in the input, which stays where it is, can be
+  // entered there, with the address as the return address of a call for
+  // example. `adr`, `adrp` with the `add` that follows it, and the page of any
+  // other `adrp`.
+  for (const auto &BFI : BC.getBinaryFunctions()) {
+    const BinaryFunction &Function = BFI.second;
+    ErrorOr<ArrayRef<uint8_t>> Data = Function.getData();
+    if (!Data || Function.getSize() % 4)
+      continue;
+    auto addRange = [&](uint64_t Begin, uint64_t End) {
+      ErrorOr<BinarySection &> Section = BC.getSectionForAddress(Begin);
+      if (!Section || !Section->isText())
+        return;
+      for (auto It = BC.getBinaryFunctions().upper_bound(Begin);
+           It != BC.getBinaryFunctions().begin();) {
+        --It;
+        const BinaryFunction &Other = It->second;
+        if (Other.getAddress() + Other.getMaxSize() <= Begin)
+          break;
+        if (Other.getAddress() != Begin || End - Begin > 1)
+          InteriorAddressFunctions.insert(&Other);
+      }
+      for (auto It = BC.getBinaryFunctions().upper_bound(Begin);
+           It != BC.getBinaryFunctions().end() && It->first < End; ++It)
+        InteriorAddressFunctions.insert(&It->second);
+    };
+    const uint64_t NumInsts = Function.getSize() / 4;
+    for (uint64_t Index = 0; Index < NumInsts; ++Index) {
+      const uint64_t Address = Function.getAddress() + 4 * Index;
+      const std::optional<RawCodeHandler::AddressInfo> Set =
+          RawCode.matchAddress(
+              support::endian::read32le(Data->data() + 4 * Index), Address);
+      if (!Set || TableBaseSetters.count(Address))
+        continue;
+      // The address of a page and the instruction that adds the rest of the
+      // address to the same register.
+      if (Set->isPage() && Index + 1 < NumInsts) {
+        const std::optional<RawCodeHandler::AddImmediate> Add =
+            RawCode.matchAddImmediate(
+                support::endian::read32le(Data->data() + 4 * (Index + 1)));
+        if (Add && !Add->IsShifted && Add->Rd == Set->Reg &&
+            Add->Rn == Set->Reg) {
+          addRange(Set->Value + Add->Imm, Set->Value + Add->Imm + 1);
+          continue;
+        }
+      }
+      addRange(Set->Value, Set->Value + Set->Size);
     }
   }
 
@@ -1238,6 +1351,194 @@ bool JumpTableBoundsAnalysis::isTableAddressKnownAt(
   const AddressState State =
       getAddressStateAfter(SiteBB, States.lookup(&SiteBB), Reg, &SiteInst);
   return State.Kind == AddressState::Known && State.Address == S.TableAddress;
+}
+
+bool JumpTableBoundsAnalysis::isDeadAfter(const BinaryFunction &Function,
+                                          const BinaryBasicBlock &SiteBB,
+                                          MCPhysReg Reg,
+                                          EntryValueAnalysis &EntryValues) {
+  const bool IsCalleeSaved = CalleeSavedRegs.test(Reg);
+  using Fate = EntryValueAnalysis::Fate;
+  auto reportUse = [&](const BinaryBasicBlock &BB, const MCInst &Inst) {
+    LLVM_DEBUG({
+      dbgs() << "BOLT-DEBUG: register " << BC.MRI->getName(Reg)
+             << " can be used by the code that " << BB.getName() << " of "
+             << Function << " calls or branches to after the jump table "
+             << "branch in " << SiteBB.getName() << ":\n";
+      BC.printInstruction(dbgs(), Inst);
+    });
+  };
+  SmallPtrSet<const BinaryBasicBlock *, 16> Visited;
+  std::vector<const BinaryBasicBlock *> Worklist;
+  auto addBlock = [&](const BinaryBasicBlock *BB) {
+    if (Visited.insert(BB).second)
+      Worklist.push_back(BB);
+  };
+
+  for (const BinaryBasicBlock *Succ : SiteBB.successors())
+    addBlock(Succ);
+  while (!Worklist.empty()) {
+    const BinaryBasicBlock *BB = Worklist.back();
+    Worklist.pop_back();
+    // What happens to the value at the end of the block: it is replaced, or
+    // execution ends, or execution continues in the blocks that follow.
+    bool IsDone = false;
+    const MCInst *LastInst = nullptr;
+    const MCInst *PrevInst = nullptr;
+    for (const MCInst &Inst : *BB) {
+      if (BC.MIB->isPseudo(Inst) || BC.MIB->isNoop(Inst))
+        continue;
+      const MCInst *const PrevPrevInst = PrevInst;
+      PrevInst = LastInst;
+      LastInst = &Inst;
+      if (readsRegister(Inst, Reg)) {
+        LLVM_DEBUG({
+          dbgs() << "BOLT-DEBUG: register " << BC.MRI->getName(Reg)
+                 << " is used in " << BB->getName() << " of " << Function
+                 << " after the jump table branch in " << SiteBB.getName()
+                 << ":\n";
+          BC.printInstruction(dbgs(), Inst);
+        });
+        return false;
+      }
+      if (definesRegister(Inst, Reg)) {
+        IsDone = true;
+        break;
+      }
+      const bool IsReturn = BC.MIB->isReturn(Inst) || BC.MIB->isTailCall(Inst);
+      const bool IsCall = BC.MIB->isCall(Inst);
+      // The caller of this function can read the registers that pass
+      // results. The register for the address of a result in memory is not
+      // one of them: what the branch leaves in the two registers is not the
+      // address of memory that can be written.
+      if (IsReturn && !IsCall && ResultRegs.test(Reg))
+        return false;
+      // The address of the code that is called, if the instruction names
+      // it, or if the instructions right before it set the register
+      // that it takes the address from. In the second case the call has
+      // other destinations too if a branch from elsewhere leads to it.
+      std::optional<uint64_t> CalleeAddress;
+      bool IsOnlyCallee = true;
+      const MCSymbol *Target = IsCall ? BC.MIB->getTargetSymbol(Inst) : nullptr;
+      if (Target) {
+        uint64_t EntryID = 0;
+        const BinaryFunction *Callee =
+            BC.getFunctionForSymbol(Target, &EntryID);
+        if (Callee && !EntryID)
+          CalleeAddress = Callee->getAddress();
+        else if (ErrorOr<uint64_t> Address = BC.getSymbolValue(*Target))
+          CalleeAddress = *Address;
+      } else if (IsCall) {
+        if (ErrorOr<const uint64_t &> Address =
+                BC.MIB->tryGetAnnotationAs<uint64_t>(Inst,
+                                                     CallTargetAnnotation)) {
+          CalleeAddress = *Address;
+          IsOnlyCallee = isDestinationSet(BC, Inst, PrevInst, PrevPrevInst);
+        }
+      }
+      // A branch to an address in a register that ends the function goes
+      // to code that is not known. So does a return to an address in a
+      // register other than the link register, and one after the code gave
+      // the link register a value that it did not load.
+      const MCPhysReg LinkReg = BC.MRI->getRARegister();
+      if ((IsReturn && IsCall && !Target && !CalleeAddress) ||
+          (IsReturn && !IsCall && Inst.getNumOperands() &&
+           Inst.getOperand(0).isReg() &&
+           Inst.getOperand(0).getReg() != LinkReg) ||
+          (!IsCall && !BC.MIB->mayLoad(Inst) &&
+           definesRegister(Inst, LinkReg))) {
+        reportUse(*BB, Inst);
+        return false;
+      }
+      // A function that is called can read a register that it has to
+      // preserve, if it is from an assembly source. A function that is
+      // called through a pointer can take an argument in such a register:
+      // there are calling conventions that pass a context in one.
+      if (IsCalleeSaved && IsCall &&
+          (!CalleeAddress || !IsOnlyCallee ||
+           EntryValues.getFate(*CalleeAddress, Reg) == Fate::Read)) {
+        reportUse(*BB, Inst);
+        return false;
+      }
+      // The register can have its value at a landing pad too, if the
+      // function that is called throws.
+      if (IsCall)
+        for (const BinaryBasicBlock *LP : BB->landing_pads())
+          addBlock(LP);
+      if (IsCall && !IsCalleeSaved) {
+        // A register that a function does not have to preserve. Code that the
+        // compiler generated expects no value in it that the caller left there,
+        // other than an argument. A function from an assembly source can, and
+        // so can the code that the compiler has moved out of functions to share
+        // it: check what the code that is called does with the value. A
+        // function that is called through a pointer which the code does not set
+        // right before the call follows the rules for calls: it can read an
+        // argument, and leaves the value of another register alone or replaces
+        // it.
+        Fate CalleeFate = ArgumentRegs.test(Reg) ? Fate::Read : Fate::Survives;
+        // The address of the code that the instruction names is not known.
+        if (Target && !CalleeAddress) {
+          reportUse(*BB, Inst);
+          return false;
+        }
+        if (CalleeAddress) {
+          const Fate KnownFate = EntryValues.getFate(*CalleeAddress, Reg);
+          if (IsOnlyCallee || KnownFate == Fate::Read)
+            CalleeFate = KnownFate;
+        }
+        if (CalleeFate == Fate::Read) {
+          reportUse(*BB, Inst);
+          return false;
+        }
+        if (CalleeFate == Fate::Written) {
+          IsDone = true;
+          break;
+        }
+        // The function that is called returns to the caller of this one.
+        if (IsReturn && ResultRegs.test(Reg))
+          return false;
+      }
+      if (IsReturn) {
+        // The caller expects the value that it left in the register.
+        if (IsCalleeSaved)
+          return false;
+        IsDone = true;
+        break;
+      }
+      // The code after a call to a function that does not return does not
+      // belong to this path.
+      if (IsCall && CalleeAddress && IsOnlyCallee &&
+          BC.getNoReturnAnalysis().isNoReturn(*CalleeAddress)) {
+        IsDone = true;
+        break;
+      }
+    }
+    if (IsDone)
+      continue;
+    if (BB->succ_empty()) {
+      // Execution ends with a trap that the target recognizes. After anything
+      // else, such as a call that is not known not to return, it could continue
+      // after the function.
+      if (LastInst && BC.MIB->stopsExecution(*LastInst))
+        continue;
+      if (IsCalleeSaved)
+        return false;
+      // The code that follows the function. If it returns, it returns to
+      // the caller of this function.
+      const Fate NextFate = EntryValues.getFate(
+          Function.getAddress() + Function.getMaxSize(), Reg);
+      if (NextFate == Fate::Read ||
+          (NextFate == Fate::Survives && ResultRegs.test(Reg))) {
+        if (LastInst)
+          reportUse(*BB, *LastInst);
+        return false;
+      }
+      continue;
+    }
+    for (const BinaryBasicBlock *Succ : BB->successors())
+      addBlock(Succ);
+  }
+  return true;
 }
 
 bool JumpTableBoundsAnalysis::locateDispatch(
@@ -1484,7 +1785,8 @@ bool JumpTableBoundsAnalysis::getBranchTargets(
 }
 
 std::optional<JumpTableBoundsAnalysis::Obstacle>
-JumpTableBoundsAnalysis::rewriteDispatches(BinaryFunction &Function) {
+JumpTableBoundsAnalysis::rewriteDispatches(BinaryFunction &Function,
+                                           EntryValueAnalysis &EntryValues) {
   assert(AreTablesVerified && "the jump tables have to be verified");
   const auto CheckIt = Checks.find(&Function);
   if (CheckIt == Checks.end())
@@ -1498,23 +1800,35 @@ JumpTableBoundsAnalysis::rewriteDispatches(BinaryFunction &Function) {
         BC.outs() << " at 0x" << Twine::utohexstr(Check.ProblemAddress);
       BC.outs() << " in " << Function << ": " << Check.Problem << '\n';
     }
+    for (BinaryBasicBlock &BB : Function)
+      for (MCInst &Inst : BB)
+        BC.MIB->removeAnnotation(Inst, CallTargetAnnotation);
     return Obstacle::UnknownTable;
   }
 
   // The new instructions leave other values in the two registers that the
   // original ones use to compute the destination: the scratch register gets
   // an entry of the new table, and the destination register the new address
-  // of the destination. Code that is executed after the branch can read
-  // them, so both get the values that the code of the input gives them. An
-  // instruction before the branch can give the scratch register a new
-  // value.
+  // of the destination. Find out which of the two can be read by code that
+  // is executed after the branch. An instruction before the branch can
+  // give the scratch register a new value.
   struct Exact {
     bool Scratch;
     bool Dest;
   };
+  // Code of the function in the input that can be entered after a branch of the
+  // new code is not examined.
+  const bool IsAlwaysExact = ThePolicy.PreserveInputValues ||
+                             InteriorAddressFunctions.count(&Function);
   std::vector<Exact> Exacts;
   for (const Dispatch &D : Check.Dispatches)
-    Exacts.push_back({!D.IsScratchRegWritten, true});
+    Exacts.push_back(
+        {!D.IsScratchRegWritten &&
+             (IsAlwaysExact ||
+              !isDeadAfter(Function, *D.BB, D.S->Dispatch.ScratchReg,
+                           EntryValues)),
+         IsAlwaysExact || !isDeadAfter(Function, *D.BB, D.S->Dispatch.DestReg,
+                                       EntryValues)});
 
   // The blocks that the branches go to, with their addresses in the input.
   std::vector<std::vector<std::pair<BinaryBasicBlock *, uint64_t>>>
@@ -1542,6 +1856,9 @@ JumpTableBoundsAnalysis::rewriteDispatches(BinaryFunction &Function) {
       return Obstacle::UnknownTable;
     }
   }
+  for (BinaryBasicBlock &BB : Function)
+    for (MCInst &Inst : BB)
+      BC.MIB->removeAnnotation(Inst, CallTargetAnnotation);
 
   // Take the destination from the table that is emitted with the function:
   // the table of the input is for the original code.
@@ -1582,6 +1899,8 @@ JumpTableBoundsAnalysis::rewriteDispatches(BinaryFunction &Function) {
       }
     }
     if (E.Scratch || E.Dest) {
+      ++Stats.NumExact;
+      Stats.NumExactDest += E.Dest;
       if (opts::Verbosity >= 1) {
         BC.outs() << "BOLT-INFO: the jump table branch at 0x"
                   << Twine::utohexstr(D.S->BranchAddress) << " in " << Function
@@ -1610,6 +1929,11 @@ void JumpTableBoundsAnalysis::printStatistics(raw_ostream &OS) const {
      << Stats.NumFunctions << " functions were analyzed, the limit of the "
      << "index gives the number of entries of " << Stats.NumSizedByBound
      << " of them\n";
+  if (Stats.NumExact)
+    OS << "BOLT-INFO: " << Stats.NumExact << " of the jump table branches "
+       << "leave the values of the input in the registers that compute the "
+       << "destination, " << Stats.NumExactDest << " of them in the register "
+       << "of the branch\n";
 }
 
 } // namespace bolt
