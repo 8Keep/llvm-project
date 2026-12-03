@@ -111,6 +111,7 @@ extern llvm::cl::opt<bool> HotFunctionsAtEnd;
 extern llvm::cl::opt<bool> HotText;
 extern llvm::cl::opt<bool> Hugify;
 extern llvm::cl::opt<bool> Instrument;
+extern llvm::cl::opt<bool> NoLSEAtomics;
 extern llvm::cl::opt<std::string> OutputFilename;
 extern llvm::cl::list<std::string> PerfData;
 extern llvm::cl::opt<bool> PrintCacheMetrics;

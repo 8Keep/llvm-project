@@ -9,6 +9,7 @@ set(LLVM_LINK_COMPONENTS
   )
 
 add_bolt_unittest(CoreTests
+  AArch64InstrumentationCode.cpp
   BinaryContext.cpp
   BinaryEmitter.cpp
   Relocation.cpp

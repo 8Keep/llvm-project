@@ -315,7 +315,7 @@ MCPlusBuilder *createMCPlusBuilder(const Triple::ArchType Arch,
                                    const MCInstrAnalysis *Analysis,
                                    const MCInstrInfo *Info,
                                    const MCRegisterInfo *RegInfo,
-                                   const MCSubtargetInfo *STI) {
+                                   const MCSubtargetInfo *STI, AArch64PCS PCS) {
 #ifdef X86_AVAILABLE
   if (Arch == Triple::x86_64)
     return createX86MCPlusBuilder(Analysis, Info, RegInfo, STI);
@@ -323,7 +323,7 @@ MCPlusBuilder *createMCPlusBuilder(const Triple::ArchType Arch,
 
 #ifdef AARCH64_AVAILABLE
   if (Arch == Triple::aarch64)
-    return createAArch64MCPlusBuilder(Analysis, Info, RegInfo, STI);
+    return createAArch64MCPlusBuilder(Analysis, Info, RegInfo, STI, PCS);
 #endif
 
 #ifdef RISCV_AVAILABLE
