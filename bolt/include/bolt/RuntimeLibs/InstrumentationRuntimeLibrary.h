@@ -69,6 +69,9 @@ public:
   /// Return the requested archive, or the default one for this runtime ABI.
   std::string getRuntimePath(StringRef ToolPath) const;
 
+  /// Return the file name under which that archive is searched for.
+  StringRef getRuntimeFileName() const;
+
 private:
   void resolveEntryHooks(StringRef LibPath, BOLTLinker &Linker);
 
