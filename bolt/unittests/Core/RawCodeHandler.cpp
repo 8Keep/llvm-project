@@ -200,6 +200,7 @@ TEST(AArch64RawCodeHandlerTest, MatchAddress) {
     EXPECT_EQ(Address->Reg, 3) << Offset;
     EXPECT_EQ(Address->Value, PC + Offset) << Offset;
     EXPECT_EQ(Address->Size, 1u) << Offset;
+    EXPECT_FALSE(Address->isPage()) << Offset;
   }
   // adrp x5: the address of a page of 4 KiB, up to 4 GiB away. The page of
   // the instruction counts, not the instruction.
@@ -213,6 +214,7 @@ TEST(AArch64RawCodeHandlerTest, MatchAddress) {
     EXPECT_EQ(Address->Reg, 5) << Pages;
     EXPECT_EQ(Address->Value, Page) << Pages;
     EXPECT_EQ(Address->Size, 0x1000u) << Pages;
+    EXPECT_TRUE(Address->isPage()) << Pages;
   }
   // The address space is a ring.
   EXPECT_EQ(Handler.matchAddress(a64::adr(0, 4, 0), 0)->Value,

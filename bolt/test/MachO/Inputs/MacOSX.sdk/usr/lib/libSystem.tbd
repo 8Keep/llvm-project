@@ -9,5 +9,5 @@ exports:
   - targets:      [ x86_64-macos ]
     symbols:      [ _puts ]
   - targets:      [ arm64-macos ]
-    symbols:      [ __tlv_bootstrap ]
+    symbols:      [ __tlv_bootstrap, _exit, _puts ]
 ...

@@ -22,6 +22,7 @@ namespace bolt {
 
 class BinaryContext;
 class BinaryFunction;
+class BinarySection;
 
 /// Return the functions with a pointer in the data of the image to an address
 /// inside them, other than their start. The program can compare such a pointer
@@ -29,6 +30,22 @@ class BinaryFunction;
 /// the function has to be skipped.
 DenseSet<const BinaryFunction *>
 findFunctionsWithInteriorPointers(const BinaryContext &BC);
+
+/// Return the code sections whose functions have to be skipped because the
+/// image has the address of the end of the section: a program that takes the
+/// bounds of a section from the linker expects the functions of the section
+/// between them. The address counts if a pointer in the data of the image has
+/// it, or if the code forms it: with `adr`, or with `adrp` and an `add` of an
+/// immediate to the register of the `adrp` among the four instructions that
+/// follow it. The address of the start of a section is no evidence: the first
+/// function of the section has it. A section can be in the result only if it
+/// has a function that is not ignored, and \p MainSection cannot: the rewriter
+/// passes the section that normally has most functions of an image, which would
+/// all be skipped. The search for the address is not limited to the code of
+/// these sections.
+DenseSet<const BinarySection *>
+findSectionsWithAddressOfEnd(const BinaryContext &BC,
+                             const BinarySection *MainSection);
 
 /// A property of the bytes of a function that keeps BOLT from emitting the
 /// function at another address.

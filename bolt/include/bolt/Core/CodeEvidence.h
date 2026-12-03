@@ -60,9 +60,23 @@ public:
     return PointersIntoCode;
   }
 
+  /// Record that the data of the image has a pointer to \p Address, which is
+  /// the address after the last byte of a code section. A program has such
+  /// a pointer if it takes the bounds of the section from the linker.
+  void addPointerToCodeEnd(uint64_t Address) {
+    PointersToCodeEnds.insert(Address);
+  }
+
+  /// Return the addresses after the last byte of a code section that the
+  /// data of the image has pointers to.
+  const DenseSet<uint64_t> &getPointersToCodeEnds() const {
+    return PointersToCodeEnds;
+  }
+
 private:
   std::vector<std::pair<uint64_t, uint64_t>> DataInCode;
   DenseSet<uint64_t> PointersIntoCode;
+  DenseSet<uint64_t> PointersToCodeEnds;
 };
 
 } // namespace bolt
