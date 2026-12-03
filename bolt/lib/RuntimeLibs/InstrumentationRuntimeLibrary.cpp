@@ -18,6 +18,7 @@
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Errc.h"
 
 using namespace llvm;
 using namespace bolt;
@@ -41,38 +42,37 @@ extern cl::opt<JumpTableSupportLevel> JumpTables;
 
 } // namespace opts
 
-void InstrumentationRuntimeLibrary::adjustCommandLineOptions(
+Error InstrumentationRuntimeLibrary::adjustCommandLineOptions(
     const BinaryContext &BC) const {
-  if (!BC.HasRelocations) {
-    errs() << "BOLT-ERROR: instrumentation runtime libraries require "
-              "relocations\n";
-    exit(1);
-  }
+  if (!BC.HasRelocations)
+    return createStringError(
+        errc::invalid_argument,
+        "instrumentation runtime libraries require relocations");
   if (opts::JumpTables != JTS_MOVE) {
     opts::JumpTables = JTS_MOVE;
-    outs() << "BOLT-INFO: forcing -jump-tables=move for instrumentation\n";
+    BC.outs() << "BOLT-INFO: forcing -jump-tables=move for instrumentation\n";
   }
-  if (!BC.StartFunctionAddress) {
-    errs() << "BOLT-ERROR: instrumentation runtime libraries require a known "
-              "entry point of "
-              "the input binary\n";
-    exit(1);
-  }
+  if (!BC.StartFunctionAddress)
+    return createStringError(errc::invalid_argument,
+                             "instrumentation runtime libraries require a "
+                             "known entry point of the input binary");
 
-  if (BC.IsStaticExecutable && !opts::InstrumentationSleepTime) {
-    errs() << "BOLT-ERROR: instrumentation of static binary currently does not "
-              "support profile output on binary finalization, so it "
-              "requires -instrumentation-sleep-time=N (N>0) usage\n";
-    exit(1);
-  }
+  if (BC.IsStaticExecutable && !opts::InstrumentationSleepTime)
+    return createStringError(
+        errc::invalid_argument,
+        "instrumentation of static binary currently does not support profile "
+        "output on binary finalization, so it requires "
+        "-instrumentation-sleep-time=N (N>0) usage");
 
-  if (opts::InstrumentationWaitForks && opts::InstrumentationFileAppendPID) {
-    errs() << "BOLT-ERROR: instrumentation-file-append-pid is not compatible "
-              "with instrumentation-wait-forks. If you want a separate profile "
-              "for each fork, it can only be dumped in the end of process when "
-              "instrumentation-file-append-pid is used.\n";
-    exit(1);
-  }
+  if (opts::InstrumentationWaitForks && opts::InstrumentationFileAppendPID)
+    return createStringError(
+        errc::invalid_argument,
+        "instrumentation-file-append-pid is not compatible with "
+        "instrumentation-wait-forks. If you want a separate profile for each "
+        "fork, it can only be dumped in the end of process when "
+        "instrumentation-file-append-pid is used.");
+
+  return Error::success();
 }
 
 void InstrumentationRuntimeLibrary::emitBinary(BinaryContext &BC,

@@ -12,4 +12,10 @@ RUN: FileCheck %s --check-prefixes=CHECK,REORDER --input-file %t.log
 CHECK: BOLT-INFO: Target architecture: x86_64
 SELECTION: BOLT-ERROR: cannot select functions to process and skip at the same time
 REORDER: BOLT-ERROR: function reordering only works when relocations are enabled
+
+## The runtime-option error for an input without relocations uses BOLT's output.
+RUN: not llvm-bolt %t.exe -o %t.null --instrument --relocs=0 \
+RUN:   --log-file=%t.log 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
+RUN: FileCheck %s --check-prefix=RUNTIME --input-file %t.log
+RUNTIME: BOLT-ERROR: instrumentation runtime libraries require relocations
 TERMINAL-NOT: BOLT-

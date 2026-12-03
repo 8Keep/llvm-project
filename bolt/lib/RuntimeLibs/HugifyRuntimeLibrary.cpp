@@ -15,6 +15,7 @@
 #include "bolt/Core/Linker.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Errc.h"
 
 using namespace llvm;
 using namespace bolt;
@@ -32,24 +33,22 @@ static cl::opt<std::string>
 
 } // namespace opts
 
-void HugifyRuntimeLibrary::adjustCommandLineOptions(
+Error HugifyRuntimeLibrary::adjustCommandLineOptions(
     const BinaryContext &BC) const {
-  if (opts::HotText) {
-    errs()
-        << "BOLT-ERROR: -hot-text should be applied to binaries with "
-           "pre-compiled manual hugify support, while -hugify will add hugify "
-           "support automatically. These two options cannot both be present.\n";
-    exit(1);
-  }
+  if (opts::HotText)
+    return createStringError(
+        errc::invalid_argument,
+        "-hot-text should be applied to binaries with pre-compiled manual "
+        "hugify support, while -hugify will add hugify support "
+        "automatically. These two options cannot both be present.");
   // After the check, we set HotText to be true because automated hugify support
   // relies on it.
   opts::HotText = true;
-  if (!BC.StartFunctionAddress) {
-    errs() << "BOLT-ERROR: hugify runtime libraries require a known entry "
-              "point of "
-              "the input binary\n";
-    exit(1);
-  }
+  if (!BC.StartFunctionAddress)
+    return createStringError(errc::invalid_argument,
+                             "hugify runtime libraries require a known entry "
+                             "point of the input binary");
+  return Error::success();
 }
 
 void HugifyRuntimeLibrary::link(BinaryContext &BC, StringRef ToolPath,

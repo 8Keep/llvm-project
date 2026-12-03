@@ -24,7 +24,7 @@ public:
   /// SecNames.
   void addRuntimeLibSections(std::vector<std::string> &SecNames) const final {}
 
-  void adjustCommandLineOptions(const BinaryContext &BC) const final;
+  Error adjustCommandLineOptions(const BinaryContext &BC) const final;
 
   void emitBinary(BinaryContext &BC, MCStreamer &Streamer) final {}
 

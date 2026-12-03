@@ -1,0 +1,35 @@
+## Check that llvm-bolt prints what it has to say about the options of a
+## runtime library like its other messages: with --log-file to that file, and
+## to the standard streams without it.
+
+REQUIRES: system-linux
+
+RUN: %clang %cflags %S/Inputs/hello.c -o %t.exe -Wl,-q
+DEFINE: %{instrument} = not llvm-bolt %t.exe -o %t.null --instrument \
+DEFINE:   --jump-tables=basic --instrumentation-wait-forks \
+DEFINE:   --instrumentation-file-append-pid
+DEFINE: %{hugify} = not llvm-bolt %t.exe -o %t.null --hugify --hot-text
+
+RUN: %{instrument} --log-file=%t.log 2>&1 | FileCheck %s --allow-empty --check-prefix=CONSOLE
+RUN: FileCheck %s --check-prefixes=FORCE,INSTRUMENT --input-file %t.log
+RUN: %{hugify} --log-file=%t.log 2>&1 | FileCheck %s --allow-empty --check-prefix=CONSOLE
+RUN: FileCheck %s --check-prefix=HUGIFY --input-file %t.log
+
+RUN: %{instrument} > %t.stdout 2> %t.stderr
+RUN: FileCheck %s --check-prefix=FORCE --input-file %t.stdout
+RUN: FileCheck %s --check-prefix=INSTRUMENT --input-file %t.stderr
+RUN: %{hugify} 2>&1 >/dev/null | FileCheck %s --check-prefix=HUGIFY
+
+FORCE: BOLT-INFO: forcing -jump-tables=move for instrumentation
+INSTRUMENT: BOLT-ERROR: instrumentation-file-append-pid is not compatible with instrumentation-wait-forks.
+HUGIFY: BOLT-ERROR: -hot-text should be applied to binaries with pre-compiled manual hugify support
+
+## Selecting a log must not change the rewritten ELF file. Do not record
+## the command line or worker scheduling in the comparison.
+RUN: llvm-bolt %t.exe -o %t.plain --bolt-info=0 --thread-count=1
+RUN: llvm-bolt %t.exe -o %t.logged --bolt-info=0 --thread-count=1 \
+RUN:   --log-file=%t.success.log 2>&1 | FileCheck %s --allow-empty --check-prefix=CONSOLE
+RUN: cmp %t.plain %t.logged
+RUN: FileCheck %s --check-prefix=SUCCESS --input-file %t.success.log
+SUCCESS: BOLT-INFO: Target architecture:
+CONSOLE-NOT: BOLT-

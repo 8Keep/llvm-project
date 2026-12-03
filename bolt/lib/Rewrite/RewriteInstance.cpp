@@ -2583,8 +2583,12 @@ void RewriteInstance::adjustCommandLineOptions() {
     exit(1);
   }
 
-  if (RuntimeLibrary *RtLibrary = BC->getRuntimeLibrary())
-    RtLibrary->adjustCommandLineOptions(*BC);
+  if (RuntimeLibrary *RtLibrary = BC->getRuntimeLibrary()) {
+    if (Error E = RtLibrary->adjustCommandLineOptions(*BC)) {
+      BC->errs() << "BOLT-ERROR: " << toString(std::move(E)) << '\n';
+      exit(1);
+    }
+  }
 
   if (BC->isX86() && BC->MAB->allowAutoPadding()) {
     if (!BC->HasRelocations) {

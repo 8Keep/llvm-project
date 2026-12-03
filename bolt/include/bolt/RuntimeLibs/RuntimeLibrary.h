@@ -17,6 +17,7 @@
 
 #include "bolt/Core/Linker.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Error.h"
 #include <vector>
 
 namespace llvm {
@@ -43,8 +44,9 @@ public:
   addRuntimeLibSections(std::vector<std::string> &SecNames) const = 0;
 
   /// Validity check and modify if necessary all the command line options
-  /// for this runtime library.
-  virtual void adjustCommandLineOptions(const BinaryContext &BC) const = 0;
+  /// for this runtime library. Return an error if the library cannot be
+  /// used with them.
+  virtual Error adjustCommandLineOptions(const BinaryContext &BC) const = 0;
 
   /// Emit data structures that will be necessary during runtime.
   virtual void emitBinary(BinaryContext &BC, MCStreamer &Streamer) = 0;
