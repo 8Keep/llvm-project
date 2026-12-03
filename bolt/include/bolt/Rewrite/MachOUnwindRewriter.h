@@ -14,6 +14,7 @@
 #define BOLT_REWRITE_MACHO_UNWIND_REWRITER_H
 
 #include "bolt/Rewrite/MachOUnwindInfo.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/Error.h"
 #include <cstdint>
 
@@ -21,6 +22,7 @@ namespace llvm {
 namespace bolt {
 
 class BinaryContext;
+class BinaryFunction;
 
 class MachOUnwindRewriter {
 public:
@@ -33,9 +35,23 @@ public:
   /// The unwind table of the input.
   const MachOUnwindInfo &getInputTable() const { return UnwindInfo; }
 
+  /// Set the unwind description of \p Function, which can be emitted.
+  void setFunctionEntry(const BinaryFunction &Function,
+                        const CompactUnwindEntry &Entry) {
+    FunctionUnwindInfo[&Function] = Entry;
+  }
+
+  /// Drop the unwind description of \p Function, which is not emitted.
+  void forgetFunction(const BinaryFunction &Function) {
+    FunctionUnwindInfo.erase(&Function);
+  }
+
 private:
   /// The unwind table of the input.
   MachOUnwindInfo UnwindInfo;
+
+  /// Unwind description of the functions that can be emitted.
+  DenseMap<const BinaryFunction *, CompactUnwindEntry> FunctionUnwindInfo;
 };
 
 } // namespace bolt

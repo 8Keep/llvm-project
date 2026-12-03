@@ -3353,7 +3353,9 @@ void BinaryFunction::setIgnored() {
 
   resetState();
 
-  // Fix external references in the original function body.
+  // Fix external references in the original function body. With entry
+  // redirection the code that stays in place is not changed: it reaches a
+  // function that is emitted through the original entry of that function.
   if (BC.usesInputRelocations()) {
     LLVM_DEBUG(dbgs() << "Scanning refs in " << *this << '\n');
     scanExternalRefs();

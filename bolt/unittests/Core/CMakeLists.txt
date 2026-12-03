@@ -12,6 +12,7 @@ add_bolt_unittest(CoreTests
   BinaryContext.cpp
   Relocation.cpp
   ClusteredRows.cpp
+  CodeEvidence.cpp
   LSDATable.cpp
   MCPlusBuilder.cpp
   MemoryMaps.cpp

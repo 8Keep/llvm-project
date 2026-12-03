@@ -24,6 +24,7 @@ add_llvm_library(LLVMBOLTCore
   BranchLivenessInfo.cpp
   CallGraph.cpp
   CallGraphWalker.cpp
+  CodeEvidence.cpp
   DebugData.cpp
   DebugNames.cpp
   DIEBuilder.cpp

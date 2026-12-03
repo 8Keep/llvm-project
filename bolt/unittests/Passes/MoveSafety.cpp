@@ -20,6 +20,44 @@ namespace {
 
 #ifdef AARCH64_AVAILABLE
 
+TEST(MoveSafety, FunctionsWithInteriorPointers) {
+  AArch64TestImage Image;
+  AArch64TestImage::Section &Text = Image.addSection(".text", 0x1000);
+  for (unsigned I = 0; I < 16; ++I)
+    Text.emit(a64::ret());
+  ASSERT_TRUE(Image.create());
+  BinaryContext &BC = Image.getBC();
+  // The third function has room after its code: padding, or code that has
+  // no symbol.
+  const BinaryFunction &First = Image.addFunction("first", 0x1000, 2);
+  const BinaryFunction &Second = Image.addFunction("second", 0x1008, 2);
+  BinaryFunction &Third = Image.addFunction("third", 0x1010, 2);
+  Third.setMaxSize(16);
+  const BinaryFunction &Fourth = Image.addFunction("fourth", 0x1020, 2);
+  const BinaryFunction &Fifth = Image.addFunction("fifth", 0x1028, 2);
+
+  EXPECT_TRUE(findFunctionsWithInteriorPointers(BC).empty());
+  CodeEvidence &Evidence = BC.getCodeEvidence();
+  // The start of a function, like the pointers to functions.
+  Evidence.addPointerIntoCode(0x1000);
+  Evidence.addPointerIntoCode(0x1020);
+  EXPECT_TRUE(findFunctionsWithInteriorPointers(BC).empty());
+  // A place inside a function, and one in what follows a function.
+  Evidence.addPointerIntoCode(0x100c);
+  Evidence.addPointerIntoCode(0x101c);
+  // An address that belongs to no function.
+  Evidence.addPointerIntoCode(0x1030);
+  Evidence.addPointerIntoCode(0x800);
+  const DenseSet<const BinaryFunction *> Functions =
+      findFunctionsWithInteriorPointers(BC);
+  EXPECT_EQ(Functions.size(), 2u);
+  EXPECT_FALSE(Functions.count(&First));
+  EXPECT_TRUE(Functions.count(&Second));
+  EXPECT_TRUE(Functions.count(&Third));
+  EXPECT_FALSE(Functions.count(&Fourth));
+  EXPECT_FALSE(Functions.count(&Fifth));
+}
+
 using SectionKind = AArch64TestImage::SectionKind;
 using Obstacle = std::optional<MoveObstacle>;
 

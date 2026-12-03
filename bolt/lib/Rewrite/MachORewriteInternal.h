@@ -25,6 +25,14 @@
 namespace llvm {
 namespace bolt {
 
+// Compact unwind encodings, see <mach-o/compact_unwind_encoding.h>.
+enum : uint32_t {
+  UnwindARM64ModeMask = 0x0F000000,
+  UnwindARM64ModeFrameless = 0x02000000,
+  UnwindARM64ModeDwarf = 0x03000000,
+  UnwindARM64ModeFrame = 0x04000000,
+};
+
 /// The address space that the segments of an image can take. The new code
 /// refers to the code and the data of the image with fields of 32 bits: the
 /// exception tables to the type information relative to themselves, the
@@ -50,7 +58,8 @@ private:
 
 // Defined in MachORewriteInstance.cpp.
 Error createRejection(const Twine &Message);
-
+/// Return the rejection for the error \p E of the step \p Step.
+Error createRejection(StringRef Step, Error E);
 /// An option, or a value of an option, that the rewriter does not support. \p
 /// Requested says whether the command line requests it.
 struct UnsupportedOption {

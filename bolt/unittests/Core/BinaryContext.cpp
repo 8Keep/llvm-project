@@ -331,12 +331,19 @@ TEST_P(BinaryContextTester, CodeMovementMode) {
   EXPECT_FALSE(BC->relocatesFunctions());
   EXPECT_FALSE(BC->usesInputRelocations());
 
-  // ELF relocation mode uses the input relocations to move functions.
+  // Functions get new addresses in the two other modes. Only one of them
+  // has the relocations of the input.
   BC->setCodeMovementMode(CodeMovementMode::Relocations);
   EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::Relocations);
   EXPECT_TRUE(BC->HasRelocations);
   EXPECT_TRUE(BC->relocatesFunctions());
   EXPECT_TRUE(BC->usesInputRelocations());
+
+  BC->setCodeMovementMode(CodeMovementMode::EntryRedirect);
+  EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::EntryRedirect);
+  EXPECT_TRUE(BC->HasRelocations);
+  EXPECT_TRUE(BC->relocatesFunctions());
+  EXPECT_FALSE(BC->usesInputRelocations());
 
   BC->setCodeMovementMode(CodeMovementMode::InPlace);
   EXPECT_EQ(BC->getCodeMovementMode(), CodeMovementMode::InPlace);
