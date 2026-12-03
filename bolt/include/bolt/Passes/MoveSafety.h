@@ -19,6 +19,7 @@
 #define BOLT_PASSES_MOVE_SAFETY_H
 
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/Support/Error.h"
 #include <cstdint>
 #include <optional>
 
@@ -79,6 +80,13 @@ enum class MoveObstacle : uint8_t {
 /// instructions. The check uses the bytes of the input and runs before the
 /// function is disassembled.
 std::optional<MoveObstacle> checkFunctionBytes(const BinaryFunction &Function);
+
+/// Make sure that execution does not continue past the last instruction of
+/// \p Function: after a call, add a branch to what follows the function in
+/// the input. Return false if execution can continue past the function in
+/// another way. The blocks of \p Function are the ones that were built from
+/// its code; it is an error if they do not end the way the code does.
+Expected<bool> addContinuation(BinaryFunction &Function);
 
 } // namespace bolt
 } // namespace llvm

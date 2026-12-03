@@ -21,6 +21,7 @@
 #include "bolt/Core/MCPlusBuilder.h"
 #include "bolt/Core/ParallelUtilities.h"
 #include "bolt/Passes/BinaryPasses.h"
+#include "bolt/Passes/MoveSafety.h"
 #include "bolt/Passes/PLTCall.h"
 #include "bolt/Profile/ProfileReaderBase.h"
 #include "bolt/Rewrite/BinaryPassManager.h"
@@ -687,17 +688,9 @@ Error MachORewriteInstance::disassembleFunctions() {
     if (!shouldDisassemble(Function))
       continue;
 
-    // A function with an unknown end or an indirect jump needs more than
-    // the compact description and ordinary control-flow graph.
+    // A function with an indirect jump needs more than the compact
+    // description and ordinary control-flow graph.
     const RawCodeHandler &Raw = BC->getRawCodeHandler();
-    const uint64_t Last = Function.getSize() - 4;
-    const auto End =
-        Raw.classify(support::endian::read32le(FunctionData->data() + Last));
-    if (End.Kind != RawCodeHandler::InstKind::Return &&
-        End.Kind != RawCodeHandler::InstKind::Branch) {
-      skipFunction(Function, SkipReason::UnsupportedControlFlow);
-      continue;
-    }
     bool HasUnknownJump = false;
     for (uint64_t Off = 0; Off < Function.getSize(); Off += 4) {
       const uint32_t Word =
@@ -776,7 +769,7 @@ void MachORewriteInstance::buildFunctionsCFG() {
   buildCFGs(WorkFun, opts::PrintAll);
 }
 
-void MachORewriteInstance::postProcessFunctions() {
+Error MachORewriteInstance::postProcessFunctions() {
   BC->TotalScore = 0;
   BC->SumExecutionCount = 0;
   for (auto &BFI : BC->getBinaryFunctions()) {
@@ -806,6 +799,21 @@ void MachORewriteInstance::postProcessFunctions() {
       continue;
     }
   }
+
+  for (auto &BFI : BC->getBinaryFunctions()) {
+    BinaryFunction &Function = BFI.second;
+    if (Function.isIgnored())
+      continue;
+    Expected<bool> HasEnd = addContinuation(Function);
+    if (!HasEnd)
+      return HasEnd.takeError();
+    if (!*HasEnd)
+      skipFunction(Function, SkipReason::NoEndOfFunction);
+  }
+
+  // This checks the functions that are left.
+  checkSectionBounds();
+  return Error::success();
 }
 
 Expected<MachOWriter::LayoutPlan>
@@ -1158,8 +1166,8 @@ Error MachORewriteInstance::runSteps() {
   if (Error E = processProfileData())
     return E;
 
-  postProcessFunctions();
-  checkSectionBounds();
+  if (Error E = postProcessFunctions())
+    return E;
 
   if (InspectOnly) {
     uint64_t TotalSize = 0;

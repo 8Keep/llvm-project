@@ -128,7 +128,7 @@ class MachORewriteInstance : public RewriteInstanceBase {
   Error processProfileDataPreCFG();
   void buildFunctionsCFG();
   Error processProfileData();
-  void postProcessFunctions();
+  Error postProcessFunctions();
   Error runOptimizationPasses();
   Error emitAndLink();
   /// Assign the sections that the linker created their addresses in the new

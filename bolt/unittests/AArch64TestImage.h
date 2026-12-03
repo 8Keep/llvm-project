@@ -43,6 +43,7 @@ inline uint32_t ret() { return 0xd65f03c0; }
 inline uint32_t retaa() { return 0xd65f0bff; }
 inline uint32_t retab() { return 0xd65f0fff; }
 inline uint32_t br(unsigned Reg) { return 0xd61f0000 | (Reg << 5); }
+inline uint32_t blr(unsigned Reg) { return 0xd63f0000 | (Reg << 5); }
 inline uint32_t brk(unsigned Imm) { return 0xd4200000 | (Imm << 5); }
 inline uint32_t udf(unsigned Imm = 0) { return Imm & 0xffff; }
 inline uint32_t b(uint64_t From, uint64_t To) {
@@ -298,6 +299,11 @@ public:
         BC->createBinaryFunction(Name.str(), *S, Address, 4 * NumWords);
     Function->setMaxSize(4 * NumWords);
     return *Function;
+  }
+
+  /// Give the address a name, like the name of a symbol of the input.
+  MCSymbol *addName(StringRef Name, uint64_t Address, uint64_t Size) {
+    return BC->registerNameAtAddress(Name, Address, Size, /*Alignment=*/4);
   }
 
 private:

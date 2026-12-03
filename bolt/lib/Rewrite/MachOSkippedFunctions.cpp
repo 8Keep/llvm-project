@@ -61,6 +61,8 @@ StringRef getSkipReasonText(SkipReason Reason) {
     return "cannot be disassembled";
   case SkipReason::UnsupportedControlFlow:
     return "unsupported control flow";
+  case SkipReason::NoEndOfFunction:
+    return "no instruction that ends the function";
   }
   llvm_unreachable("unknown reason");
 }

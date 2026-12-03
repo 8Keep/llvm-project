@@ -536,6 +536,213 @@ TEST_F(FunctionBytesTest, Sizes) {
   EXPECT_EQ(checkFunctionBytes(Function), MoveObstacle::NoInstructions);
 }
 
+/// An image of functions with control flow graphs, for the rule about the
+/// end of a function.
+class ContinuationTest : public testing::Test {
+protected:
+  void SetUp() override { Text = &Image.addSection(".text", 0x10000); }
+
+  uint64_t here() const { return Text->here(); }
+
+  uint64_t addFunction(std::initializer_list<uint32_t> Words) {
+    Functions.push_back({here(), Words.size()});
+    return Text->emit(Words);
+  }
+
+  /// Complete the image and give the functions their control flow graphs,
+  /// the way a rewriter does it.
+  void create() {
+    ASSERT_TRUE(Image.create());
+    BinaryContext &BC = Image.getBC();
+    BC.setCodeMovementMode(CodeMovementMode::EntryRedirect);
+    for (const uint64_t Address : OtherNames)
+      Image.addName("name_" + utohexstr(Address), Address, 4);
+    std::vector<BinaryFunction *> Created;
+    for (const auto &[Address, NumWords] : Functions)
+      Created.push_back(&Image.addFunction("function_" + utohexstr(Address),
+                                           Address, NumWords));
+    for (BinaryFunction *Function : Created)
+      ASSERT_FALSE(errorToBool(Function->disassemble()));
+    BC.processInterproceduralReferences();
+    for (BinaryFunction *Function : Created)
+      ASSERT_FALSE(errorToBool(Function->buildCFG(/*AllocatorId=*/0)));
+  }
+
+  BinaryFunction &function(uint64_t Address) {
+    return *Image.getBC().getBinaryFunctionAtAddress(Address);
+  }
+
+  /// addContinuation() for a function whose blocks were built from its
+  /// code.
+  bool addContinuation(BinaryFunction &Function) {
+    return cantFail(bolt::addContinuation(Function));
+  }
+
+  /// Return the number of instructions that the function at \p Address has
+  /// in its control flow graph.
+  unsigned getNumInstructions(uint64_t Address) {
+    unsigned Num = 0;
+    for (const BinaryBasicBlock &BB : function(Address))
+      Num += BB.getNumNonPseudos();
+    return Num;
+  }
+
+  /// Return the symbol that the last instruction of the function at
+  /// \p Address branches to without a call, if it is such a branch.
+  const MCSymbol *getContinuation(uint64_t Address) {
+    BinaryFunction &Function = function(Address);
+    BinaryContext &BC = Image.getBC();
+    BinaryBasicBlock *BB =
+        Function.getBasicBlockContainingOffset(Function.getSize() - 4);
+    if (!BB)
+      return nullptr;
+    const MCInst *Last = BB->getLastNonPseudoInstr();
+    if (!Last || !BC.MIB->isTailCall(*Last))
+      return nullptr;
+    return BC.MIB->getTargetSymbol(*Last);
+  }
+
+  AArch64TestImage Image;
+  AArch64TestImage::Section *Text;
+  /// Addresses that have a name of their own before the functions get
+  /// theirs, like a symbol of the input that is not that of a function.
+  std::vector<uint64_t> OtherNames;
+
+private:
+  std::vector<std::pair<uint64_t, uint64_t>> Functions;
+};
+
+TEST_F(ContinuationTest, FunctionsThatEnd) {
+  const uint64_t Returns = addFunction({a64::nop(), a64::ret()});
+  // The returns that check the address first, with either key.
+  const uint64_t ReturnsChecked = addFunction({a64::nop(), a64::retaa()});
+  const uint64_t ReturnsCheckedB = addFunction({a64::retab()});
+  uint64_t Address = here();
+  const uint64_t Branches = addFunction({a64::b(Address, Returns)});
+  const uint64_t BranchesToRegister = addFunction({a64::br(16)});
+  const uint64_t Traps = addFunction({a64::brk(1)});
+  create();
+
+  for (const uint64_t Function : {Returns, ReturnsChecked, ReturnsCheckedB,
+                                  Branches, BranchesToRegister, Traps}) {
+    const unsigned NumInstructions = getNumInstructions(Function);
+    EXPECT_TRUE(addContinuation(function(Function)));
+    // Nothing is added to such a function.
+    EXPECT_EQ(getNumInstructions(Function), NumInstructions);
+  }
+}
+
+TEST_F(ContinuationTest, FunctionsThatDoNotEnd) {
+  // After a conditional branch, BOLT expects code that cannot be reached.
+  uint64_t Address = here();
+  const uint64_t EndsInConditionalBranch =
+      addFunction({a64::nop(), a64::cbz(0, Address + 4, Address)});
+  Address = here();
+  const uint64_t EndsInFlagsBranch =
+      addFunction({a64::nop(), a64::bcond(Address + 4, Address)});
+  Address = here();
+  const uint64_t EndsInBitBranch =
+      addFunction({a64::nop(), a64::tbz(0, 3, Address + 4, Address)});
+  // Where execution continues past the function without a call, what
+  // follows can expect any register to have its value, and a branch that has
+  // to reach far changes a register.
+  const uint64_t FallsThrough = addFunction({a64::nop(), a64::mov(1, 2)});
+  // A trap that a debugger continues after.
+  const uint64_t EndsInDebuggerTrap = addFunction({a64::brk(0xf000)});
+  addFunction({a64::ret()});
+  create();
+
+  for (const uint64_t Function :
+       {EndsInConditionalBranch, EndsInFlagsBranch, EndsInBitBranch,
+        FallsThrough, EndsInDebuggerTrap}) {
+    const unsigned NumInstructions = getNumInstructions(Function);
+    EXPECT_FALSE(addContinuation(function(Function)));
+    EXPECT_EQ(getNumInstructions(Function), NumInstructions);
+    EXPECT_EQ(getContinuation(Function), nullptr);
+  }
+}
+
+TEST_F(ContinuationTest, FunctionsThatEndInACall) {
+  const uint64_t Callee = addFunction({a64::ret()});
+  // The call can return: execution continues with what follows the
+  // function in the input.
+  uint64_t Address = here();
+  const uint64_t EndsInCall =
+      addFunction({a64::nop(), a64::bl(Address + 4, Callee)});
+  // The function that follows has another name as well: the branch goes to
+  // the symbol of the function.
+  OtherNames.push_back(here());
+  const uint64_t EndsInCallThroughRegister = addFunction({a64::blr(8)});
+  // Nothing follows the last function of the section.
+  Address = here();
+  const uint64_t Last = addFunction({a64::bl(Address, Callee)});
+  const uint64_t End = here();
+  create();
+  BinaryContext &BC = Image.getBC();
+
+  EXPECT_EQ(getContinuation(EndsInCall), nullptr);
+  EXPECT_TRUE(addContinuation(function(EndsInCall)));
+  EXPECT_EQ(getNumInstructions(EndsInCall), 3u);
+  EXPECT_EQ(getContinuation(EndsInCall),
+            function(EndsInCallThroughRegister).getSymbol());
+
+  EXPECT_TRUE(addContinuation(function(EndsInCallThroughRegister)));
+  EXPECT_EQ(getNumInstructions(EndsInCallThroughRegister), 2u);
+  EXPECT_EQ(getContinuation(EndsInCallThroughRegister),
+            function(Last).getSymbol());
+
+  EXPECT_EQ(BC.getBinaryDataAtAddress(End), nullptr);
+  EXPECT_TRUE(addContinuation(function(Last)));
+  EXPECT_EQ(getNumInstructions(Last), 2u);
+  const MCSymbol *Continuation = getContinuation(Last);
+  ASSERT_NE(Continuation, nullptr);
+  const BinaryData *EndData = BC.getBinaryDataAtAddress(End);
+  ASSERT_NE(EndData, nullptr);
+  EXPECT_EQ(EndData->getSymbol(), Continuation);
+}
+
+TEST_F(ContinuationTest, BlocksThatDoNotEndLikeTheCode) {
+  const uint64_t Callee = addFunction({a64::ret()});
+  uint64_t Address = here();
+  const uint64_t HasSuccessor =
+      addFunction({a64::nop(), a64::bl(Address + 4, Callee)});
+  Address = here();
+  const uint64_t Continued = addFunction({a64::bl(Address, Callee)});
+  addFunction({a64::ret()});
+  create();
+
+  // The block of the call got a successor: nothing in the code says so.
+  BinaryFunction &First = function(HasSuccessor);
+  BinaryBasicBlock *BB = First.getBasicBlockContainingOffset(4);
+  ASSERT_NE(BB, nullptr);
+  BB->addSuccessor(BB);
+  Expected<bool> Result = bolt::addContinuation(First);
+  ASSERT_FALSE(Result);
+  EXPECT_EQ(toString(Result.takeError()),
+            "internal error: the code of function_" + utohexstr(HasSuccessor) +
+                " ends in a call, and its last block does not");
+
+  // A function has its continuation once: after it, the block ends in a
+  // branch.
+  EXPECT_TRUE(addContinuation(function(Continued)));
+  Result = bolt::addContinuation(function(Continued));
+  ASSERT_FALSE(Result);
+  consumeError(Result.takeError());
+}
+
+TEST_F(ContinuationTest, FunctionWithoutAnInstruction) {
+  addFunction({a64::ret()});
+  const uint64_t Address = addFunction({a64::ret()});
+  create();
+  BinaryFunction &Function = function(Address);
+  EXPECT_TRUE(addContinuation(Function));
+  // The return before the function does not end it.
+  Function.setSize(2);
+  EXPECT_FALSE(addContinuation(Function));
+  Function.setSize(0);
+  EXPECT_FALSE(addContinuation(Function));
+}
+
 #endif // AARCH64_AVAILABLE
 
 } // namespace

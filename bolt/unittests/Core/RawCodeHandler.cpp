@@ -32,6 +32,7 @@ constexpr uint32_t BraaX16 = 0xd71f0a10;
 constexpr uint32_t BlrX8 = 0xd63f0100;
 constexpr uint32_t Brk1 = 0xd4200020;
 constexpr uint32_t Hlt = 0xd4400000;
+constexpr uint32_t Svc = 0xd4001001;
 constexpr uint32_t Udf = 0x0000dead;
 constexpr uint32_t AddX0X0X1 = 0x8b010000;
 /// cbgt x0, x1, with the destination 16 bytes on.
@@ -109,6 +110,7 @@ TEST(AArch64RawCodeHandlerTest, IsTrap) {
   EXPECT_FALSE(isTrap(DebuggerTrap));
   EXPECT_EQ(DebuggerTrap, 0xd4200000u | (0xf000u << 5));
   EXPECT_FALSE(isTrap(Hlt));
+  EXPECT_FALSE(isTrap(Svc));
   EXPECT_FALSE(isTrap(0x00010000));
   for (uint32_t Word : {Nop, Ret, BrX16, BlrX8, AddX0X0X1, b(8), bl(8)})
     EXPECT_FALSE(isTrap(Word)) << Word;
@@ -157,6 +159,17 @@ TEST(AArch64RawCodeHandlerTest, BranchKinds) {
   for (uint32_t Word : {BraaX16, 0xd69f0bffu, 0xd65f0bfeu, 0xd65f0bdfu,
                         0xd65f03ffu, 0xd65f0b7fu})
     EXPECT_NE(kind(Word), InstKind::AuthReturn) << Word;
+}
+
+TEST(AArch64RawCodeHandlerTest, CallKinds) {
+  EXPECT_EQ(kind(BlrX8), InstKind::IndirectCall);
+  // blraaz x8, blrabz x8, blraa x8, x9 and blrab x8, sp.
+  for (uint32_t Word : {0xd63f091fu, 0xd63f0d1fu, 0xd73f0909u, 0xd73f0d1fu})
+    EXPECT_EQ(kind(Word), InstKind::AuthIndirectCall) << Word;
+  for (uint32_t Word : {bl(8), BlrX8, 0xd63f091fu, 0xd73f0909u})
+    EXPECT_TRUE(classify(Word).isCall()) << Word;
+  for (uint32_t Word : {b(8), BrX16, Ret, BraaX16, Svc, Nop})
+    EXPECT_FALSE(classify(Word).isCall()) << Word;
 }
 
 TEST(AArch64RawCodeHandlerTest, ExceptionAndSystemKinds) {

@@ -123,13 +123,21 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE InstInfo classifyBranchOrSystem(uint32_t Word) {
   // The branches that compare two registers or a register and a number.
   if ((Word & 0x7e000000) == 0x74000000)
     return makeInfo(InstKind::CompareAndBranch);
-  if ((Word & 0xfffffc1f) == 0xd61f0000)
-    return makeInfo(InstKind::IndirectBranch);
-  if ((Word & 0xfffffc1f) == 0xd65f0000)
-    return makeInfo(InstKind::Return);
-  // retaa and retab.
-  if ((Word & 0xfffffbff) == 0xd65f0bff)
-    return makeInfo(InstKind::AuthReturn);
+  // br, blr, ret and the like.
+  if ((Word & 0xfe000000) == 0xd6000000) {
+    if ((Word & 0xfffffc1f) == 0xd61f0000)
+      return makeInfo(InstKind::IndirectBranch);
+    if ((Word & 0xfffffc1f) == 0xd63f0000)
+      return makeInfo(InstKind::IndirectCall);
+    if ((Word & 0xfffffc1f) == 0xd65f0000)
+      return makeInfo(InstKind::Return);
+    // retaa and retab.
+    if ((Word & 0xfffffbff) == 0xd65f0bff)
+      return makeInfo(InstKind::AuthReturn);
+    // blraa, blrab, blraaz and blrabz.
+    if ((Word & 0xfefff000) == 0xd63f0000)
+      return makeInfo(InstKind::AuthIndirectCall);
+  }
   if ((Word & 0xffe0001f) == 0xd4200000)
     return makeInfo(Word == DebuggerTrap ? InstKind::DebuggerTrap
                                          : InstKind::Trap);

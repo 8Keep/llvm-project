@@ -68,6 +68,7 @@ enum class SkipReason : uint8_t {
   // Not all of the control flow of the function is known.
   CannotDisassemble,
   UnsupportedControlFlow,
+  NoEndOfFunction,
 };
 
 /// Return the text that describes \p Reason to the user.
