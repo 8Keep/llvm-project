@@ -9,6 +9,7 @@
 #include "bolt/Passes/MoveSafety.h"
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
+#include "bolt/Core/MCPlusBuilder.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/Support/Endian.h"
 
@@ -164,6 +165,47 @@ std::optional<MoveObstacle> checkFunctionBytes(const BinaryFunction &Function) {
       return MoveObstacle::BranchToNoCode;
   }
   return std::nullopt;
+}
+
+Expected<bool> addContinuation(BinaryFunction &Function) {
+  BinaryContext &BC = Function.getBinaryContext();
+  // The last instruction of the function in the input. The blocks of the
+  // function can be in another order by now.
+  ErrorOr<ArrayRef<uint8_t>> Data = Function.getData();
+  if (!Data || Function.getSize() < 4)
+    return false;
+  const uint64_t LastOffset = Function.getSize() - 4;
+  const RawCodeHandler::InstInfo Info = BC.getRawCodeHandler().classify(
+      support::endian::read32le(Data->data() + LastOffset));
+  if (Info.isEndOfExecution())
+    return true;
+
+  // Where execution continues past the function without a call, the next
+  // instruction can expect the value of any register to be what it is. A branch
+  // to it that needs a long-jump stub changes a register.
+  if (!Info.isCall())
+    return false;
+
+  // The call ends a block that nothing follows.
+  BinaryBasicBlock *BB = Function.getBasicBlockContainingOffset(LastOffset);
+  const MCInst *LastInst =
+      BB && BB->succ_size() == 0 ? BB->getLastNonPseudoInstr() : nullptr;
+  if (!LastInst || BC.MIB->isBranch(*LastInst) || BC.MIB->isReturn(*LastInst) ||
+      BC.MIB->isTailCall(*LastInst))
+    return createStringError(errc::invalid_argument,
+                             "internal error: the code of " +
+                                 Function.getPrintName() +
+                                 " ends in a call, and its last block does "
+                                 "not");
+
+  // Execution continues with what follows the function in the input. This
+  // is also where a call returns to that is the last instruction of the
+  // function, unless its callee does not return, which is not known.
+  const uint64_t Address = Function.getAddress() + Function.getSize();
+  const BinaryFunction *Next = BC.getBinaryFunctionAtAddress(Address);
+  BB->addTailCallInstruction(
+      Next ? Next->getSymbol() : BC.getOrCreateGlobalSymbol(Address, "FUNCat"));
+  return true;
 }
 
 } // namespace bolt

@@ -68,8 +68,12 @@ public:
     CompareAndBranch,
     /// A branch to the address in a register.
     IndirectBranch,
+    /// A call to the address in a register.
+    IndirectCall,
     /// A return to the address in a register.
     Return,
+    /// A call to the address in a register that checks the address first.
+    AuthIndirectCall,
     /// A return to the address in the link register that checks the address
     /// first, with the stack pointer. The word names no register.
     AuthReturn,
@@ -107,6 +111,13 @@ public:
       default:
         return std::nullopt;
       }
+    }
+
+    /// Return true for a call to an address in the word or to the address in a
+    /// register.
+    bool isCall() const {
+      return Kind == InstKind::Call || Kind == InstKind::IndirectCall ||
+             Kind == InstKind::AuthIndirectCall;
     }
 
     /// Return true for a trap that ends the execution.
