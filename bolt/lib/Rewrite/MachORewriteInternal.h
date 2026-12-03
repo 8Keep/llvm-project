@@ -14,6 +14,7 @@
 #ifndef BOLT_LIB_REWRITE_MACHOREWRITEINTERNAL_H
 #define BOLT_LIB_REWRITE_MACHOREWRITEINTERNAL_H
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/Error.h"
@@ -49,6 +50,19 @@ private:
 
 // Defined in MachORewriteInstance.cpp.
 Error createRejection(const Twine &Message);
+
+/// An option, or a value of an option, that the rewriter does not support. \p
+/// Requested says whether the command line requests it.
+struct UnsupportedOption {
+  StringRef Name;
+  StringRef Reason;
+  bool Requested;
+};
+
+/// Return the rejection for the first of \p Rules that the command line
+/// requests: "-<name> <reason>", or the reason alone for a rule without a name.
+Error rejectUnsupportedOptions(ArrayRef<UnsupportedOption> Rules);
+
 } // namespace bolt
 } // namespace llvm
 

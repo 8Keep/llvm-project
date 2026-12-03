@@ -47,6 +47,7 @@ class MachORewriteInstance : public RewriteInstanceBase {
   Error runSteps();
   Error discoverStorage();
   Error readSpecialSections();
+  Error adjustCommandLineOptions();
   Error discoverFileObjects();
   Error checkRuntimeMetadata() const;
 

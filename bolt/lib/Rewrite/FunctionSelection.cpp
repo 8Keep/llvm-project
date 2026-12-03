@@ -38,7 +38,7 @@ static cl::list<std::string> ForceFunctionNames(
     cl::desc("limit optimizations to functions from the list"),
     cl::value_desc("func1,func2,func3,..."), cl::Hidden, cl::cat(BoltCategory));
 
-static cl::opt<std::string>
+cl::opt<std::string>
     FunctionNamesFile("funcs-file",
                       cl::desc("file with list of functions to optimize"),
                       cl::Hidden, cl::cat(BoltCategory));
@@ -48,7 +48,7 @@ static cl::list<std::string> ForceFunctionNamesNR(
     cl::desc("limit optimizations to functions from the list (non-regex)"),
     cl::value_desc("func1,func2,func3,..."), cl::Hidden, cl::cat(BoltCategory));
 
-static cl::opt<std::string> FunctionNamesFileNR(
+cl::opt<std::string> FunctionNamesFileNR(
     "funcs-file-no-regex",
     cl::desc("file with list of functions to optimize (non-regex)"), cl::Hidden,
     cl::cat(BoltCategory));
@@ -78,7 +78,7 @@ static cl::list<std::string> SkipFunctionNames(
     "skip-funcs", cl::CommaSeparated, cl::desc("list of functions to skip"),
     cl::value_desc("func1,func2,func3,..."), cl::Hidden, cl::cat(BoltCategory));
 
-static cl::opt<std::string>
+cl::opt<std::string>
     SkipFunctionNamesFile("skip-funcs-file",
                           cl::desc("file with list of functions to skip"),
                           cl::Hidden, cl::cat(BoltCategory));
