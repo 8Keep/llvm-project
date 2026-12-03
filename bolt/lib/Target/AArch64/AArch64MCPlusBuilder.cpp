@@ -3254,10 +3254,10 @@ public:
     Inst.addOperand(MCOperand::createReg(Reg));
   }
 
-  InstructionListType createInstrumentedIndirectCall(MCInst &&CallInst,
-                                                     MCSymbol *HandlerFuncAddr,
-                                                     size_t CallSiteID,
-                                                     MCContext *Ctx) override {
+  InstructionListType
+  createInstrumentedIndirectCall(MCInst &&CallInst, MCSymbol *HandlerFuncAddr,
+                                 size_t CallSiteID, MCContext *Ctx,
+                                 bool RewriterHooks) override {
     // Code sequence used to enter indirect call instrumentation helper:
     // snippet requires 2 registers: target address and call site id
     //   stp CallIDReg, x30, [sp, #-16]!
@@ -3268,14 +3268,27 @@ public:
     //   ldr TAReg, [sp], #16 ; restore target address
     //   ldp CallIDReg, x30, [sp], #16
     //   blr TAReg
+    //
+    // Under Apple's ABI the first push and the last pop move the stack pointer
+    // by 144 bytes, which keeps the red zone of the function intact.
 
     const MCRegister TAReg = CallInst.getOperand(0).getReg();
     const MCRegister CallIDReg =
         TAReg != AArch64::X0 ? AArch64::X0 : AArch64::X1;
+    const int FrameSlots = getInstrFirstPushSlots();
 
     InstructionListType Insts;
+
+    // Leave an explicit transfer to address zero intact with rewriter hooks:
+    // materializing the handler address in XZR would discard it. Preserve the
+    // existing call-site sequence for the startup-trampoline runtime.
+    if (RewriterHooks && TAReg == AArch64::XZR) {
+      Insts.emplace_back(CallInst);
+      return Insts;
+    }
+
     Insts.emplace_back();
-    createPushRegisters(Insts.back(), CallIDReg, AArch64::LR);
+    createPushRegisters(Insts.back(), CallIDReg, AArch64::LR, FrameSlots);
 
     InstructionListType LoadImm = createLoadImmediate(CallIDReg, CallSiteID);
     Insts.insert(Insts.end(), LoadImm.begin(), LoadImm.end());
@@ -3295,17 +3308,54 @@ public:
     loadReg(Insts.back(), TAReg, getStackPointer());
 
     Insts.emplace_back();
-    createPopRegisters(Insts.back(), CallIDReg, AArch64::LR);
+    createPopRegisters(Insts.back(), CallIDReg, AArch64::LR, FrameSlots);
 
     Insts.emplace_back(CallInst);
 
     return Insts;
   }
 
+  /// A rewriter-installed entry hook can publish InstrTrampoline after
+  /// initializers have started threads. Pair its release store with an
+  /// acquire load, and test for a null handler without changing the flags.
+  ///   adrp    x0, InstrTrampoline
+  ///   add     x0, x0, #lo12:InstrTrampoline
+  ///   ldar    x0, [x0]
+  ///   cbz     x0, IndCallHandler
+  ///   str     x30, [sp, #-16]!
+  ///   blr     x0
+  ///   ldr     x30, [sp], #16
+  ///   b       IndCallHandler
   InstructionListType
-  createInstrumentedIndCallHandlerEntryBB(const MCSymbol *InstrTrampoline,
-                                          const MCSymbol *IndCallHandler,
-                                          MCContext *Ctx) override {
+  createPublishedIndCallHandlerEntryBB(const MCSymbol *InstrTrampoline,
+                                       const MCSymbol *IndCallHandler,
+                                       MCContext *Ctx) {
+    const MCPhysReg Reg = getIntArgRegister(0);
+    InstructionListType Insts = materializeAddress(InstrTrampoline, Ctx, Reg);
+    Insts.emplace_back(MCInstBuilder(AArch64::LDARX).addReg(Reg).addReg(Reg));
+    Insts.emplace_back(
+        MCInstBuilder(AArch64::CBZX)
+            .addReg(Reg)
+            .addExpr(MCSymbolRefExpr::create(IndCallHandler, *Ctx)));
+
+    Insts.emplace_back();
+    storeReg(Insts.back(), AArch64::LR, getStackPointer());
+
+    Insts.emplace_back();
+    createIndirectCallInst(Insts.back(), /*IsTailCall*/ false, Reg);
+
+    Insts.emplace_back();
+    loadReg(Insts.back(), AArch64::LR, getStackPointer());
+
+    Insts.emplace_back();
+    createTailCall(Insts.back(), IndCallHandler, Ctx);
+
+    return Insts;
+  }
+
+  InstructionListType createInstrumentedIndCallHandlerEntryBB(
+      const MCSymbol *InstrTrampoline, const MCSymbol *IndCallHandler,
+      MCContext *Ctx, bool RewriterHooks) override {
     // Code sequence used to check whether InstrTrampoline was initialized
     // and call it if so, returns via IndCallHandler
     //   adrp    x0, InstrTrampoline
@@ -3316,6 +3366,10 @@ public:
     //   blr     x0
     //   ldr     x30, [sp], #16
     //   b       IndCallHandler
+    if (RewriterHooks)
+      return createPublishedIndCallHandlerEntryBB(InstrTrampoline,
+                                                  IndCallHandler, Ctx);
+
     InstructionListType Insts;
 
     // load handler address

@@ -2482,9 +2482,11 @@ public:
   /// Remove meta-data from the instruction, but don't destroy it.
   void stripAnnotations(MCInst &Inst, bool KeepTC = false) const;
 
+  /// Emit an indirect call through the runtime's instrumentation handler.
   virtual InstructionListType
   createInstrumentedIndirectCall(MCInst &&CallInst, MCSymbol *HandlerFuncAddr,
-                                 size_t CallSiteID, MCContext *Ctx) {
+                                 size_t CallSiteID, MCContext *Ctx,
+                                 bool RewriterHooks) {
     llvm_unreachable("not implemented");
     return InstructionListType();
   }
@@ -2500,10 +2502,12 @@ public:
     return InstructionListType();
   }
 
+  /// A rewriter-installed hook can publish InstrTrampoline after instrumented
+  /// code is already running. The handler load must observe that publication.
   virtual InstructionListType
   createInstrumentedIndCallHandlerEntryBB(const MCSymbol *InstrTrampoline,
                                           const MCSymbol *IndCallHandler,
-                                          MCContext *Ctx) {
+                                          MCContext *Ctx, bool RewriterHooks) {
     llvm_unreachable("not implemented");
     return InstructionListType();
   }

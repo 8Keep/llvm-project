@@ -12,16 +12,17 @@
 
 // STUB: BOLT-INFO: Inserted 1 stubs in the hot area
 
-// CHECK:      b.eq 0x[[#%x,RET1:]] <
+// CHECK:      ldar x0, [x0]
+// CHECK-NEXT: cbz x0, 0x[[#%x,RET1:]] <
 // CHECK-NEXT: str x30, [sp, #-0x10]!
 // CHECK-NEXT: blr x0
 // CHECK-NEXT: ldr x30, [sp], #0x10
 // CHECK-NEXT: b 0x[[#RET1]] <
 // CHECK-NEXT: [[#%x,RET2:]]: ret
 // CHECK-NEXT: adrp x0,
-// CHECK-NEXT: ldr x0, [x0,
-// CHECK-NEXT: cmp x0, #0x0
-// CHECK-NEXT: b.eq 0x[[#RET2]] <
+// CHECK-NEXT: add x0, x0,
+// CHECK-NEXT: ldar x0, [x0]
+// CHECK-NEXT: cbz x0, 0x[[#RET2]] <
 // CHECK-NEXT: str x30, [sp, #-0x10]!
 // CHECK-NEXT: blr x0
 // CHECK-NEXT: ldr x30, [sp], #0x10

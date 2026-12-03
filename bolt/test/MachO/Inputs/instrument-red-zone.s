@@ -1,4 +1,4 @@
-## x0/x1/d0 are the arguments of the callee. Keep input
+## x0/x1/d0 reach the callee through the indirect-call handler. Keep input
 ## registers, SP, flags and red-zone slots live across a loop backedge.
 ## A cycle cannot be inferred from the instrumenter's spanning tree; a
 ## counter must run between the stores and loads, not just at function entry.

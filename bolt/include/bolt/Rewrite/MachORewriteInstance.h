@@ -325,8 +325,8 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// room.
   static Error rejectSectionlessCode(const RoomAdvice &Advice);
 
-  /// Find the functions that the instrumentation pass gave counters:
-  /// InstrumentedFunctions.
+  /// Set InstrumentedFunctions to the functions to which the instrumentation
+  /// pass added counters or calls whose targets it records.
   void findInstrumentedFunctions();
 
   /// The number of functions for which the instrumentation pass prepared

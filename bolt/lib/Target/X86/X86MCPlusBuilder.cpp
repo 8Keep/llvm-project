@@ -3156,10 +3156,12 @@ public:
     Inst.addOperand(MCOperand::createReg(X86::NoRegister)); // AddrSegmentReg
   }
 
-  InstructionListType createInstrumentedIndirectCall(MCInst &&CallInst,
-                                                     MCSymbol *HandlerFuncAddr,
-                                                     size_t CallSiteID,
-                                                     MCContext *Ctx) override {
+  InstructionListType
+  createInstrumentedIndirectCall(MCInst &&CallInst, MCSymbol *HandlerFuncAddr,
+                                 size_t CallSiteID, MCContext *Ctx,
+                                 bool RewriterHooks) override {
+    assert(!RewriterHooks && "rewriter-installed instrumentation hooks are not "
+                             "supported on this target");
     // Check if the target address expression used in the original indirect call
     // uses the stack pointer, which we are going to clobber.
     static BitVector SPAliases(getAliases(X86::RSP));
@@ -3244,10 +3246,11 @@ public:
     return Insts;
   }
 
-  InstructionListType
-  createInstrumentedIndCallHandlerEntryBB(const MCSymbol *InstrTrampoline,
-                                          const MCSymbol *IndCallHandler,
-                                          MCContext *Ctx) override {
+  InstructionListType createInstrumentedIndCallHandlerEntryBB(
+      const MCSymbol *InstrTrampoline, const MCSymbol *IndCallHandler,
+      MCContext *Ctx, bool RewriterHooks) override {
+    assert(!RewriterHooks && "rewriter-installed instrumentation hooks are not "
+                             "supported on this target");
     const MCPhysReg TempReg = getIntArgRegister(0);
     // Code sequence used to check whether InstrTampoline was initialized
     // and call it if so, returns via IndCallHandler.

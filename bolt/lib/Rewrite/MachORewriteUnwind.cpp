@@ -353,7 +353,8 @@ void MachORewriteInstance::findInstrumentedFunctions() {
   if (!Summary)
     return;
   // The pass prepares a description for every function. The new code of a
-  // function counts something if it has a counter.
+  // function is instrumented if it has a counter, or a call through a register
+  // whose targets the pass records.
   constexpr uint32_t NoCounter = 0xffffffff;
   for (const FunctionDescription &Description : Summary->FunctionDescriptions) {
     const BinaryFunction &Function = *Description.Function;
@@ -366,7 +367,7 @@ void MachORewriteInstance::findInstrumentedFunctions() {
         llvm::any_of(Description.Calls, [&](const CallDescription &Call) {
           return Call.Counter != NoCounter;
         });
-    if (Counts)
+    if (Counts || Summary->IndCallFunctions.count(&Function))
       InstrumentedFunctions.insert(&Function);
   }
 }

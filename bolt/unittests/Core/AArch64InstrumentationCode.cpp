@@ -290,6 +290,69 @@ protected:
     EXPECT_EQ(Add->getOperand(2).getReg(), Address);
   }
 
+  /// Check the code that replaces an indirect call, together with the function
+  /// that it calls before the call.
+  void checkIndirectCall(bool RewriterHooks) {
+    BinaryContext &BC = Image.getBC();
+    MCContext *Ctx = BC.Ctx.get();
+
+    // The function that the inserted code calls. It calls a function of the
+    // runtime library, which preserves the registers, if the library has set
+    // its address.
+    const InstructionListType Entry =
+        BC.MIB->createInstrumentedIndCallHandlerEntryBB(
+            Ctx->getOrCreateSymbol("trampoline"),
+            Ctx->getOrCreateSymbol("exit"), Ctx, RewriterHooks);
+    const InstructionListType Exit =
+        BC.MIB->createInstrumentedIndCallHandlerExitBB();
+    // Concurrent publication needs an acquire and a flag-preserving null
+    // test. These belong to the entry hook, independently of the red zone.
+    EXPECT_EQ(count(opcodesOf(Entry), AArch64::LDARX), RewriterHooks ? 1 : 0);
+    EXPECT_EQ(count(opcodesOf(Entry), AArch64::CBZX), RewriterHooks ? 1 : 0);
+    EXPECT_EQ(opcodesOf(Exit), std::vector<unsigned>({AArch64::RET}));
+
+    // The first register is also the register that the inserted code would
+    // use for the number of the call site otherwise.
+    for (MCPhysReg Target : {AArch64::X0, AArch64::X8, AArch64::X16}) {
+      SCOPED_TRACE(BC.MRI->getName(Target));
+      const MCInst Call = MCInstBuilder(AArch64::BLR).addReg(Target);
+      InstructionListType Insts = BC.MIB->createInstrumentedIndirectCall(
+          MCInst(Call), Ctx->getOrCreateSymbol("handler"),
+          /*CallSiteID=*/0x12345, Ctx, RewriterHooks);
+      ASSERT_GE(Insts.size(), 3u);
+
+      // The call itself comes last, with the registers and the stack as they
+      // were.
+      EXPECT_EQ(Insts.back().getOpcode(), AArch64::BLR);
+      EXPECT_EQ(Insts.back().getOperand(0).getReg(), Target);
+      Insts.pop_back();
+      expectFrame(Insts, Insts.back(), firstPushSize());
+
+      unsigned NumCalls = 0;
+      StackModel Model(BC, redZoneSize());
+      Model.run(Insts, [&]() {
+        ++NumCalls;
+        // The handler finds the target of the call on the stack.
+        EXPECT_EQ(Model.top(), StackModel::Value(Target));
+        Model.run(Entry, []() {});
+        Model.run(Exit, []() { ADD_FAILURE() << "unexpected call"; });
+      });
+      EXPECT_EQ(NumCalls, 1u);
+      Model.expectRestored();
+      if (RewriterHooks)
+        EXPECT_FALSE(Model.ChangedFlags);
+    }
+
+    const InstructionListType ZeroCall = BC.MIB->createInstrumentedIndirectCall(
+        MCInst(MCInstBuilder(AArch64::BLR).addReg(AArch64::XZR)),
+        Ctx->getOrCreateSymbol("handler"), /*CallSiteID=*/1, Ctx,
+        RewriterHooks);
+    EXPECT_EQ(ZeroCall.size() == 1, RewriterHooks);
+    ASSERT_FALSE(ZeroCall.empty());
+    EXPECT_EQ(ZeroCall.back().getOpcode(), AArch64::BLR);
+    EXPECT_EQ(ZeroCall.back().getOperand(0).getReg(), AArch64::XZR);
+  }
+
   AArch64TestImage Image;
   AArch64PCS PCS;
   bool NoLSE;
@@ -321,6 +384,18 @@ TEST_P(AArch64InstrumentationCode, CounterIncrement) {
     EXPECT_EQ(BC.getInjectedBinaryFunctions().front()->getOneName(),
               "__bolt_instr_counter_incr");
   checkCounterIncrement();
+}
+
+TEST_P(AArch64InstrumentationCode, IndirectCall) {
+  BinaryContext &BC = Image.getBC();
+
+  // Exercise both publication contracts with the same calling convention.
+  // Neither one depends on whether the optional counter helper exists yet.
+  for (bool RewriterHooks : {false, true})
+    checkIndirectCall(RewriterHooks);
+  BC.MIB->createInstrCounterIncrFunc(BC);
+  for (bool RewriterHooks : {false, true})
+    checkIndirectCall(RewriterHooks);
 }
 
 // A rewriter that does not name a procedure call standard gets AAPCS64.

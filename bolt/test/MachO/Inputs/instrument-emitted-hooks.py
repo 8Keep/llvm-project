@@ -183,6 +183,13 @@ def main(objdump, path, output, mode):
     headers = imports.dump(objdump, output, "--private-headers")
     counters = check_counters(new, rt, headers, file_backed=mode == "file")
     code = disassemble(objdump, output)
+    # The rewriter doesn't publish symbols for the injected handler. Resolve
+    # branches to its return instruction by what is there, not by its offset.
+    names.update(
+        (pc, "return_to_caller")
+        for pc, asm in code.items()
+        if asm == "ret" and pc not in names
+    )
 
     def show(label, at, stop=None):
         print(label + ":")
@@ -197,7 +204,27 @@ def main(objdump, path, output, mode):
     last = max(pc for pc, _ in instructions(code, startup, names, counters))
     print("unwind entries of startup:")
     unwind_entries(objdump, output, base, startup, last + 4)
-    show("entry", target, next_symbol(new, target))
+    # The input contains just one indirect call through x8. Find the added
+    # call, then follow its actual target, not a handler elsewhere in text.
+    end = next_symbol(new, target)
+    body = [
+        (pc, asm)
+        for pc, asm in instructions(code, target, names, counters)
+        if pc < end
+    ]
+    handlers = [
+        int(asm.split()[-1], 16)
+        for (_, asm), (_, after) in zip(body, body[1:])
+        if re.fullmatch(r"address x8, 0x[0-9a-f]+", asm) and after == "blr x8"
+    ]
+    require(
+        len(handlers) == 1 and new.section_for_address(handlers[0]) == ("__BOLT", "__text"),
+        "missing indirect-call instrumentation in entry",
+    )
+    handler = handlers[0]
+    names[handler] = "indirect_handler"
+    show("entry", target, end)
+    show("indirect handler", handler, handler + 32)
     (leaf,) = [va for va in new.addresses("_red_leaf") if new.section_for_address(va)[0] == "__BOLT"]
     show("red-zone leaf", leaf, next_symbol(new, leaf))
 
