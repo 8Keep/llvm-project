@@ -15,7 +15,9 @@
 
 #include "bolt/Core/Linker.h"
 #include "bolt/Rewrite/ExecutableFileMemoryManager.h"
+#include "llvm/ExecutionEngine/JITLink/JITLink.h"
 #include "llvm/ExecutionEngine/JITLink/JITLinkDylib.h"
+#include "llvm/Support/Error.h"
 
 #include <memory>
 #include <vector>
@@ -35,6 +37,9 @@ private:
   jitlink::JITLinkDylib Dylib{"main"};
   std::vector<ExecutableFileMemoryManager::FinalizedAlloc> Allocs;
   StringMap<SymbolInfo> Symtab;
+
+  Error linkGraph(std::unique_ptr<jitlink::LinkGraph> G,
+                  SectionsMapper MapSections);
 
 public:
   JITLinkLinker(BinaryContext &BC,
