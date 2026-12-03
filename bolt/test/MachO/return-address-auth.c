@@ -25,8 +25,10 @@
 // COMPACT: _main is skipped: unsupported instruction
 // COMPACT: <_main>:
 // COMPACT-NEXT: paciasp
-// DWARF: exit 1, no output
-// DWARF: BOLT-ERROR: Mach-O rewriting requires an image without __TEXT,__eh_frame
+// DWARF: exit 0, wrote output
+// DWARF: _main is skipped: DWARF unwind information that has no compact encoding
+// DWARF: <_main>:
+// DWARF-NEXT: paciasp
 
 int puts(const char *);
 

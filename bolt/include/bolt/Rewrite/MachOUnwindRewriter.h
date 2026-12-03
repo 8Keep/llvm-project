@@ -6,8 +6,10 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Reads the compact unwind table of an arm64 Mach-O image and builds the
-// table for the rewritten code.
+// This file contains the declaration of the MachOUnwindRewriter class, which
+// handles the unwind information of an arm64 Mach-O image: the unwind table and
+// the DWARF CFI of the input, the description that the new code of a function
+// gets, the checks of exception tables, and the unwind table of the output.
 //
 //===----------------------------------------------------------------------===//
 
@@ -22,10 +24,18 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Error.h"
 #include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace llvm {
+class DWARFDebugFrame;
+namespace dwarf {
+class FDE;
+} // namespace dwarf
+
 namespace bolt {
 
 class BinaryContext;
@@ -44,7 +54,11 @@ public:
   MachOUnwindRewriter();
   ~MachOUnwindRewriter();
 
-  /// Read the compact unwind table of the input, if present.
+  /// Read the unwind table and the DWARF CFI of the image of \p BC, whose
+  /// Mach-O header is at \p ImageBase, and set in \p BC the requirements of the
+  /// personality routines of the image on the exception tables that BOLT
+  /// writes. Fail if the unwind table or the DWARF CFI cannot be read, or if
+  /// the table does not cover code that has DWARF CFI.
   Error read(BinaryContext &BC, uint64_t ImageBase);
 
   /// Return true if the input has an unwind table.
@@ -52,6 +66,10 @@ public:
 
   /// The unwind table of the input.
   const MachOUnwindInfo &getInputTable() const { return UnwindInfo; }
+
+  /// The start and the end of the code that the FDEs of the input describe,
+  /// see readFDEs().
+  const std::map<uint64_t, uint64_t> &getFDERanges() const { return FDERanges; }
 
   /// Set the unwind description of \p Function, which can be emitted.
   void setFunctionEntry(const BinaryFunction &Function,
@@ -69,6 +87,14 @@ public:
   getFunctionEntries() const {
     return FunctionUnwindInfo;
   }
+
+  /// Return a compact description of how to unwind from the calls of
+  /// \p Function, which the input describes with DWARF CFI, if there is one.
+  /// \p InputEncoding is the encoding that the unwind table of the input has
+  /// for the function: it names the FDE that the unwinder reads.
+  std::optional<CompactUnwindEntry>
+  convertDwarfUnwindInfo(const BinaryFunction &Function,
+                         uint32_t InputEncoding) const;
 
   /// Return true if the bytes at \p Address are an exception table in the
   /// format of the C++ runtime for a function of \p FunctionSize bytes. Set
@@ -97,6 +123,9 @@ public:
       function_ref<bool(const BinaryFunction &)> IsEmitted,
       uint64_t NewSegmentAddress) const;
 
+  /// The maximum number of personality routines in an unwind table.
+  static constexpr size_t MaxPersonalities = 3;
+
   /// Return the addresses of the pointers to the personality routines of
   /// the functions that have an exception table.
   DenseSet<uint64_t> getPersonalitiesWithTables() const;
@@ -107,6 +136,12 @@ public:
   /// pointers to.
   DenseSet<uint64_t>
   findUnknownPersonalities(const DenseMap<uint64_t, StringRef> &Names) const;
+
+  /// Return the pointers to the personality routines that the unwind table
+  /// of the output names: those of the table of the input, and as many
+  /// of the others as the table has room for, those of the most functions
+  /// first.
+  SmallVector<uint64_t, MaxPersonalities> selectPersonalities() const;
 
   /// The functions that are emitted and need an entry of the unwind table
   /// for their new code, and the size of the table for some of them.
@@ -142,6 +177,17 @@ public:
   /// functions that were emitted, whose exception tables \p Linker placed.
   Expected<std::string> buildLinkedUnwindInfo(const BOLTLinker &Linker) const;
 
+  /// Collect what the FDEs of \p EHFrame describe: in \p Ranges the start
+  /// and the end of the code, with ranges that overlap joined, because the
+  /// unwinder uses one of their FDEs; in \p FDEs the FDE for each start,
+  /// null where several FDEs have one start. Return false if the unwinder
+  /// does not read a CIE of the section, which it does for the versions 1
+  /// and 3, or if the address of the code of an FDE has an encoding that is
+  /// not read: through a pointer, or relative to something else than the FDE.
+  static bool readFDEs(const DWARFDebugFrame &EHFrame,
+                       std::map<uint64_t, uint64_t> &Ranges,
+                       DenseMap<uint64_t, const dwarf::FDE *> &FDEs);
+
 private:
   BinaryContext *BC{nullptr};
 
@@ -150,6 +196,11 @@ private:
 
   /// The unwind table of the input.
   MachOUnwindInfo UnwindInfo;
+
+  /// DWARF CFI of the input, see readFDEs().
+  std::unique_ptr<DWARFDebugFrame> EHFrame;
+  DenseMap<uint64_t, const dwarf::FDE *> FDEs;
+  std::map<uint64_t, uint64_t> FDERanges;
 
   /// Unwind description of the functions that can be emitted.
   DenseMap<const BinaryFunction *, CompactUnwindEntry> FunctionUnwindInfo;

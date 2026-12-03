@@ -5,19 +5,8 @@
 // RUN: not %macho_bolt %t.exe --print-sections --use-old-text -o /dev/null 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=OPTION
 // OPTION: BOLT-ERROR: -use-old-text is not supported for Mach-O files
-// RUN: %macho_bolt %t.exe --print-sections --print-cfg --print-only=_increment \
-// RUN:   -v=2 -o /dev/null | FileCheck %s --check-prefix=INSPECT \
-// RUN:   --implicit-check-not='functions were emitted'
-// INSPECT: __TEXT,__eh_frame,
-// INSPECT: _main is skipped: DWARF unwind information that has no compact encoding
-// INSPECT: Binary Function "_increment" after building cfg
-// INSPECT: 1 functions ({{.*}}% of the code) are skipped: DWARF unwind information that has no compact encoding
-// INSPECT: skipping writing final binary to disk
-// RUN: rm -f %t.out
-// RUN: not %macho_bolt %t.exe --print-sections -o %t.out 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=REJECT
-// REJECT: Mach-O rewriting requires an image without __TEXT,__eh_frame
-// RUN: not ls %t.out
+// RUN: llvm-objdump --macho --section-headers %t.exe | FileCheck %s --check-prefix=INPUT
+// INPUT: __eh_frame
 
 int puts(const char *);
 

@@ -33,6 +33,7 @@ enum : uint32_t {
   UnwindARM64ModeFrameless = 0x02000000,
   UnwindARM64ModeDwarf = 0x03000000,
   UnwindARM64ModeFrame = 0x04000000,
+  UnwindARM64DwarfSectionOffset = 0x00FFFFFF,
 };
 
 /// The bytes that the -headerpad value for a large header has for load

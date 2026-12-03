@@ -49,6 +49,7 @@ enum class SkipReason : uint8_t {
 
   // The unwind information or the exception table of the function cannot be
   // written for code at another address.
+  DwarfUnwindInfoWithoutTableEntry,
   DwarfUnwindInfoNotCompact,
   UnwindInfoOfOtherFunction,
   UnsupportedUnwindInfo,
@@ -56,6 +57,7 @@ enum class SkipReason : uint8_t {
   NoRoomInUnwindTable,
   UnsupportedExceptionTable,
   UnknownPersonality,
+  TooManyPersonalities,
 
   // The function has an instruction that does not do the same at another
   // address.

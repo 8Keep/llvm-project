@@ -243,6 +243,18 @@ MachORewriteInstance::findMoveObstacle(BinaryFunction &Function,
   // to unwind the copy.
   const CompactUnwindEntry *Entry = Unwind.getInputTable().getEntryFor(Address);
   const bool HasUnwindInfo = Entry && Entry->Encoding != 0;
+  // For code that the unwind table does not cover the unwinder looks for DWARF
+  // unwind information, which new code would not have.
+  if (!Entry) {
+    const std::map<uint64_t, uint64_t> &FDERanges = Unwind.getFDERanges();
+    auto FDE = FDERanges.lower_bound(Address);
+    bool HasFDE =
+        FDE != FDERanges.end() && FDE->first < Address + Function.getMaxSize();
+    if (!HasFDE && FDE != FDERanges.begin())
+      HasFDE = std::prev(FDE)->second > Address;
+    if (HasFDE)
+      return SkipReason::DwarfUnwindInfoWithoutTableEntry;
+  }
   if (!HasUnwindInfo)
     return SkipReason::NoUnwindInfo;
   // Entries with the same contents are merged, except if they have an exception
@@ -254,8 +266,17 @@ MachORewriteInstance::findMoveObstacle(BinaryFunction &Function,
   if (Mode != UnwindARM64ModeFrame && Mode != UnwindARM64ModeFrameless &&
       Mode != UnwindARM64ModeDwarf)
     return SkipReason::UnsupportedUnwindInfo;
-  if (Mode == UnwindARM64ModeDwarf)
-    return SkipReason::DwarfUnwindInfoNotCompact;
+  // The unwinder looks for DWARF CFI in a section of the input, which has
+  // no room for the CFI of new code. Compilers also use CFI for frames
+  // that have a compact encoding, if the function has a personality
+  // routine other than those of C++ and Objective-C.
+  std::optional<CompactUnwindEntry> ConvertedEntry;
+  if (Mode == UnwindARM64ModeDwarf) {
+    ConvertedEntry = Unwind.convertDwarfUnwindInfo(Function, Entry->Encoding);
+    if (!ConvertedEntry)
+      return SkipReason::DwarfUnwindInfoNotCompact;
+    Entry = &*ConvertedEntry;
+  }
   const auto NextEntry = llvm::upper_bound(
       Entries, Address, [](uint64_t Address, const CompactUnwindEntry &Entry) {
         return Address < Entry.Address;
@@ -318,7 +339,10 @@ Error MachORewriteInstance::selectFunctionsToProcess() {
                      : 0));
   }
 
-  return checkPersonalities();
+  if (Error E = checkPersonalities())
+    return E;
+  limitPersonalities();
+  return Error::success();
 }
 
 } // namespace bolt

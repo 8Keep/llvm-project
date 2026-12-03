@@ -1315,12 +1315,6 @@ Error MachORewriteInstance::runSteps() {
   if (Error E = readSpecialSections())
     return E;
 
-  const auto EH = BC->getSectionByName("__TEXT,__eh_frame");
-  const bool InspectOnly = EH.begin() != EH.end();
-  if (InspectOnly &&
-      !(opts::PrintSections && opts::OutputFilename == "/dev/null"))
-    return createRejection(
-        "Mach-O rewriting requires an image without __TEXT,__eh_frame");
   if (Error E = adjustCommandLineOptions())
     return E;
 
@@ -1354,15 +1348,6 @@ Error MachORewriteInstance::runSteps() {
 
   if (Error E = postProcessFunctions())
     return E;
-
-  if (InspectOnly) {
-    uint64_t TotalSize = 0;
-    for (const auto &BFI : BC->getBinaryFunctions())
-      TotalSize += BFI.second.getSize();
-    Skipped.print(BC->outs(), TotalSize);
-    BC->outs() << "BOLT-INFO: skipping writing final binary to disk\n";
-    return Error::success();
-  }
 
   if (Error E = runOptimizationPasses())
     return E;
