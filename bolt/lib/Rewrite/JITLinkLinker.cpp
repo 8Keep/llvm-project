@@ -76,22 +76,22 @@ void reassignSectionAddress(jitlink::LinkGraph &LG,
 
 struct JITLinkLinker::Context : jitlink::JITLinkContext {
   JITLinkLinker &Linker;
+  jitlink::JITLinkMemoryManager &Memory;
   JITLinkLinker::CheckedSectionsMapper MapSections;
   /// The destination of the failure of the link, and the flag that says whether
   /// the link is over: both are read when jitlink::link() returns.
   Error &Failure;
   bool &Done;
 
-  Context(JITLinkLinker &Linker, JITLinkLinker::CheckedSectionsMapper Mapper,
-          Error &Failure, bool &Done)
-      : JITLinkContext(&Linker.Dylib), Linker(Linker),
-        MapSections(std::move(Mapper)), Failure(Failure), Done(Done) {}
+  Context(JITLinkLinker &Linker, jitlink::JITLinkMemoryManager &Memory,
+          JITLinkLinker::CheckedSectionsMapper MapSections, Error &Failure,
+          bool &Done)
+      : JITLinkContext(&Linker.Dylib), Linker(Linker), Memory(Memory),
+        MapSections(std::move(MapSections)), Failure(Failure), Done(Done) {}
 
   ~Context() { Done = true; }
 
-  jitlink::JITLinkMemoryManager &getMemoryManager() override {
-    return *Linker.MM;
-  }
+  jitlink::JITLinkMemoryManager &getMemoryManager() override { return Memory; }
 
   bool shouldAddDefaultTargetPasses(const Triple &TT) const override {
     // The default passes manipulate DWARF sections in a way incompatible with
@@ -236,9 +236,9 @@ Error JITLinkLinker::linkGraph(std::unique_ptr<jitlink::LinkGraph> G,
   assert(!LinkFailed && "a linker cannot be used after a failed link");
   Error Failure = Error::success();
   bool Done = false;
-  jitlink::link(
-      std::move(G),
-      std::make_unique<Context>(*this, std::move(MapSections), Failure, Done));
+  jitlink::link(std::move(G),
+                std::make_unique<Context>(*this, *MM, std::move(MapSections),
+                                          Failure, Done));
   assert(Done && "the link continues after jitlink::link() has returned");
   return Failure;
 }
