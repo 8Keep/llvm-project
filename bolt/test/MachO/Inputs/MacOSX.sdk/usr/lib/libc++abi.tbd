@@ -1,0 +1,13 @@
+--- !tapi-tbd
+tbd-version:      4
+targets:          [ x86_64-macos, arm64-macos ]
+install-name:     '/usr/lib/libc++abi.dylib'
+current-version:  1
+exports:
+  - targets:      [ x86_64-macos, arm64-macos ]
+    symbols:      [ __ZSt9terminatev, __ZTId, __ZTIi,
+                    ___cxa_allocate_exception,
+                    ___cxa_begin_catch, ___cxa_end_catch,
+                    ___cxa_free_exception, ___cxa_rethrow, ___cxa_throw,
+                    ___gxx_personality_v0 ]
+...

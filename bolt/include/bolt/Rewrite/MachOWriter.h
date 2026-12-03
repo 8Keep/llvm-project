@@ -179,6 +179,14 @@ public:
   /// its code differs from the input.
   virtual void setKeepUUID(bool Keep) = 0;
 
+  /// Put the first added segment at the offset in the file that is its
+  /// offset in the image, if that takes at most one page more of the file
+  /// and the image has the room for it. The output then has bytes that are
+  /// in no segment. This is for a caller that adds exception tables: Apple's
+  /// unwinddump reads the offset that a table has in the image as an offset
+  /// in the file.
+  virtual void setMatchImageOffset(bool Match) = 0;
+
   /// Set the fallback signing identifier to the filename component of Name.
   /// Without this call, use the install name or the input filename.
   virtual void setOutputName(StringRef Name) = 0;

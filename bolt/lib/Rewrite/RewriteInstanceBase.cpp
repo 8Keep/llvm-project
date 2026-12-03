@@ -95,6 +95,16 @@ void RewriteInstanceBase::postProcessEntryPoints() {
   BC->adjustCodePadding();
 }
 
+void RewriteInstanceBase::readExceptionTable(BinaryFunction &Function) {
+  ErrorOr<BinarySection &> LSDASection =
+      BC->getSectionForAddress(Function.getLSDAAddress());
+  check_error(LSDASection.getError(), "failed to get LSDA section");
+  ArrayRef<uint8_t> LSDAData = ArrayRef<uint8_t>(
+      LSDASection->getData(), LSDASection->getContents().size());
+  BC->logBOLTErrorsAndQuitOnFatal(
+      Function.parseLSDA(LSDAData, LSDASection->getAddress()));
+}
+
 void RewriteInstanceBase::saveObject(StringRef ObjectBuffer) {
   SmallString<128> OutObjectPath;
   sys::fs::getPotentiallyUniqueTempFileName("output", "o", OutObjectPath);

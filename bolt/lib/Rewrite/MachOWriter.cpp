@@ -40,6 +40,16 @@ Error error(const Twine &Message) {
   return createStringError(errc::invalid_argument, "Mach-O writer: " + Message);
 }
 
+// Only file-placement limits can be relieved by omitting the optional page
+// (including the extra signature hashes for it).
+class FileLayoutLimit final : public ErrorInfo<FileLayoutLimit, StringError> {
+public:
+  static char ID;
+  explicit FileLayoutLimit(const Twine &Message)
+      : ErrorInfo("Mach-O writer: " + Message, errc::result_out_of_range) {}
+};
+char FileLayoutLimit::ID;
+
 std::string commandName(uint32_t Cmd) {
   switch (Cmd) {
 #define HANDLE_LOAD_COMMAND(Name, Num, Type)                                   \
@@ -301,6 +311,7 @@ class Writer final : public MachOWriter {
   // The table of setUnwindInfo().
   std::optional<std::string> UnwindBytes;
   bool KeepUUID = false;
+  bool MatchImageOffset = false;
   // The file name that setOutputName() was given.
   std::string OutputName;
   // The notes of the last write() for the user; see getNotes().
@@ -376,7 +387,9 @@ class Writer final : public MachOWriter {
                                     std::vector<Command> &Cmds,
                                     std::vector<Piece> &Tail, StringRef ID,
                                     ArrayRef<uint8_t> OrdinalMap) const;
-  Error build(std::string &Output, std::vector<std::string> &Messages) const;
+  Error build(std::string &Output, std::vector<std::string> &Messages,
+              uint64_t FilePadding) const;
+  uint64_t getUnwindDumpFilePadding() const;
 
 public:
   explicit Writer(const MachOObjectFile &Obj) : Obj(Obj), File(Obj.getData()) {}
@@ -399,6 +412,7 @@ public:
     NewStarts.push_back(VA);
   }
   void setKeepUUID(bool Keep) override { KeepUUID = Keep; }
+  void setMatchImageOffset(bool Match) override { MatchImageOffset = Match; }
   void setOutputName(StringRef S) override {
     OutputName = sys::path::filename(S).str();
   }
@@ -1072,6 +1086,7 @@ uint64_t Writer::compactCommands(uint64_t End, SplitInfoPolicy Policy,
 
 Error Writer::makeSegments(std::vector<Command> &Out, uint64_t &VA,
                            uint64_t &FO) const {
+  const uint64_t FilePadding = FO - linkedit().FileOff;
   size_t NumSections = Sections.size();
   for (const Segment &S : NewSegments) {
     if (S.Name.empty() || S.Name.size() > 16 ||
@@ -1109,7 +1124,8 @@ Error Writer::makeSegments(std::vector<Command> &Out, uint64_t &VA,
     if (!fits(VA, H.vmsize, UINT64_MAX))
       return error("new segment VM address overflow");
     if (!fits(FO, H.filesize, UINT32_MAX))
-      return error("new segment 32-bit file offset overflow");
+      return make_error<FileLayoutLimit>(
+          "new segment 32-bit file offset overflow");
     Command C{LC_SEGMENT_64, std::string(H.cmdsize, 0)};
     put(C.Bytes, 0, H);
     uint64_t SectionEnd = VA;
@@ -1142,8 +1158,12 @@ Error Writer::makeSegments(std::vector<Command> &Out, uint64_t &VA,
           return error("new section exceeds segment contents: " + Sec.Name);
         SH.offset = FO + (SH.addr - VA);
         const uint64_t Mask = (uint64_t(1) << Sec.Align) - 1;
-        if (SH.offset & Mask)
+        if (SH.offset & Mask) {
+          if (FilePadding && !((SH.offset - FilePadding) & Mask))
+            return make_error<FileLayoutLimit>(
+                "misaligned new section file offset");
           return error("misaligned new section file offset");
+        }
       } else if (SH.size && SH.addr - VA < S.Contents.size())
         return error("zerofill section overlaps new segment contents");
       SectionEnd = SH.addr + SH.size;
@@ -1549,14 +1569,16 @@ Expected<uint32_t> Writer::appendLinkEdit(std::string &Output,
       Size = alignTo<8>(Size);
     if (Signature) {
       if (Offset > UINT32_MAX)
-        return error("32-bit code signature offset overflow");
+        return make_error<FileLayoutLimit>(
+            "32-bit code signature offset overflow");
       auto SizeOrErr = signatureSize(Offset, ID);
       if (!SizeOrErr)
         return SizeOrErr.takeError();
       Size = *SizeOrErr;
     }
     if (!fits(Offset, Size, UINT32_MAX))
-      return error("32-bit __LINKEDIT offset or size overflow");
+      return make_error<FileLayoutLimit>(
+          "32-bit __LINKEDIT offset or size overflow");
     C.set32(P.Field, Offset);
     C.set32(P.Field + 4, Size / P.Stride);
     Output.resize(Offset, 0);
@@ -1569,9 +1591,25 @@ Expected<uint32_t> Writer::appendLinkEdit(std::string &Output,
   return SignatureOff;
 }
 
-Error Writer::build(std::string &Output,
-                    std::vector<std::string> &Messages) const {
-  uint64_t NewVA = linkedit().VMAddr, NewFO = linkedit().FileOff;
+uint64_t Writer::getUnwindDumpFilePadding() const {
+  if (!MatchImageOffset || NewSegments.empty())
+    return 0;
+  const Segment &First = NewSegments.front();
+
+  // See setMatchImageOffset(). Not for a larger gap: the file would get the
+  // size of the memory that the image only reserves.
+  if (First.Address < getImageBase())
+    return 0;
+  const uint64_t ImageOffset = First.Address - getImageBase();
+  const uint64_t FileOffset = linkedit().FileOff;
+  if (ImageOffset <= FileOffset || ImageOffset - FileOffset > PageSize)
+    return 0;
+  return ImageOffset - FileOffset;
+}
+
+Error Writer::build(std::string &Output, std::vector<std::string> &Messages,
+                    uint64_t FilePadding) const {
+  uint64_t NewVA = linkedit().VMAddr, NewFO = linkedit().FileOff + FilePadding;
   std::vector<Command> SegCmds;
   if (Error E = makeSegments(SegCmds, NewVA, NewFO))
     return E;
@@ -1675,6 +1713,7 @@ Error Writer::build(std::string &Output,
   SmallVector<uint8_t> OrdinalMap;
   if (Error E = applyEdits(Output, Cmds, *Placed, OrdinalMap))
     return E;
+  Output.append(FilePadding, '\0');
   for (const Segment &S : NewSegments) {
     Output.append(S.Contents);
     Output.resize(alignToPowerOf2(Output.size(), PageSize), 0);
@@ -1699,7 +1738,7 @@ Error Writer::build(std::string &Output,
   LH.filesize = Output.size() - NewFO;
   LH.vmsize = alignToPowerOf2(LH.filesize, PageSize);
   if (!fits(NewVA, LH.vmsize, UINT64_MAX))
-    return error("__LINKEDIT VM address overflow");
+    return make_error<FileLayoutLimit>("__LINKEDIT VM address overflow");
   put(Cmds[LinkCommand].Bytes, 0, LH);
   mach_header_64 OutHeader = Header;
   OutHeader.ncmds = SegCmds.size() +
@@ -1754,8 +1793,19 @@ Error Writer::write(raw_pwrite_stream &OS) {
   Notes.clear();
   std::vector<std::string> Messages;
   std::string Output;
-  if (Error E = build(Output, Messages))
-    return E;
+  const uint64_t Padding = getUnwindDumpFilePadding();
+  if (Error E = build(Output, Messages, Padding)) {
+    if (!Padding || !E.isA<FileLayoutLimit>())
+      return E;
+    // Retry a representable compact layout if the extra page (including its
+    // signature hashes) does not fit or would misalign a section. Nothing
+    // is published until the complete, checked build succeeds.
+    consumeError(std::move(E));
+    Output.clear();
+    Messages.clear();
+    if (Error Compact = build(Output, Messages, 0))
+      return Compact;
+  }
   if (OS.tell())
     return error("output stream is not positioned at the beginning");
   OS.write(Output.data(), Output.size());

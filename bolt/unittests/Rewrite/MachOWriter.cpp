@@ -50,7 +50,10 @@ struct Request {
   std::vector<NewSymbol> Symbols;
   std::vector<uint64_t> FunctionStarts;
   bool KeepUUID = false;
+  bool MatchImageOffset = false;
   std::string OutputName;
+  // Expected unmapped padding before the new segments.
+  uint64_t ExpectedFilePadding = 0;
 };
 
 /// The changes that the writer made to the load commands of the input, among
@@ -159,6 +162,8 @@ static Expected<std::unique_ptr<MachOWriter>> createWriter(const TestImage &In,
     Writer.addFunctionStart(Address);
   if (R.KeepUUID)
     Writer.setKeepUUID(true);
+  if (R.MatchImageOffset)
+    Writer.setMatchImageOffset(true);
   if (!R.OutputName.empty())
     Writer.setOutputName(R.OutputName);
   return WriterOrErr;
@@ -433,7 +438,9 @@ static void checkLayout(const TestImage &In, const Request &R,
   ASSERT_EQ(Out.segments().size(), In.segments().size() + R.Segments.size());
   const size_t NumOld = In.segments().size() - 1;
   uint64_t Address = OldLinkEdit.Cmd.vmaddr;
-  uint64_t Offset = OldLinkEdit.Cmd.fileoff;
+  uint64_t Offset = OldLinkEdit.Cmd.fileoff + R.ExpectedFilePadding;
+  ASSERT_LE(Offset, Out.size());
+  EXPECT_TRUE(isZero(Out.data().slice(OldLinkEdit.Cmd.fileoff, Offset)));
   unsigned Ordinal = In.numSections() + 1;
   for (size_t I = 0, E = R.Segments.size(); I != E; ++I) {
     const MachOWriter::Segment &Want = R.Segments[I];
@@ -1079,6 +1086,156 @@ TEST(MachOWriter, AddSegments) {
     ASSERT_TRUE(Out);
     EXPECT_THAT(Out->Made.Removed, IsEmpty());
   }
+}
+
+/// Add a VM-only gap ahead of __LINKEDIT without creating a large test file.
+static std::unique_ptr<TestImage> inputWithVMGap(uint64_t Gap) {
+  ImageSpec Spec;
+  Spec.HeaderPad = 0x1000;
+  Spec.Signed = false; // The inputs below vary the VM layout; the writer signs
+                       // the output.
+  auto Input = build(Spec);
+  if (!Input)
+    return nullptr;
+  std::string Bytes = Input->data().str();
+  for (StringRef Name : {"__DATA", "__LINKEDIT"}) {
+    const Segment &S = *Input->findSegment(Name);
+    uint64_t Off = Input->commands()[S.CommandIndex].Offset;
+    if (Name == "__DATA")
+      write64le(&Bytes[Off + offsetof(MachO::segment_command_64, vmsize)],
+                S.Cmd.vmsize + Gap);
+    else
+      write64le(&Bytes[Off + offsetof(MachO::segment_command_64, vmaddr)],
+                S.Cmd.vmaddr + Gap);
+  }
+  auto Changed = TestImage::create(Bytes);
+  if (!Changed) {
+    ADD_FAILURE() << toString(Changed.takeError());
+    return nullptr;
+  }
+  return std::move(*Changed);
+}
+
+static MachOWriter::Segment codeWithExceptionTable(uint64_t VA) {
+  auto RX = codeSegment(VA, 256, 2);
+  RX.Sections.back().Name = "__gcc_except_tab";
+  RX.Sections.back().Flags = MachO::S_REGULAR;
+  return RX;
+}
+
+TEST(MachOWriter, BoundedExceptionTableFilePadding) {
+  for (uint64_t Gap : {uint64_t(0), Page, 2 * Page, uint64_t(200) << 20}) {
+    SCOPED_TRACE(Gap);
+    auto In = inputWithVMGap(Gap);
+    ASSERT_TRUE(In);
+    uint64_t VA = In->segments().back().Cmd.vmaddr;
+    Request R;
+    R.MatchImageOffset = true;
+    R.Segments.push_back(codeWithExceptionTable(VA));
+    R.Segments.push_back({"__BOLT_DATA",
+                          VA + Page,
+                          "runtime",
+                          Page,
+                          ReadWrite,
+                          {{"__data", VA + Page, 7, 2, 0}}});
+    R.FunctionStarts = {VA};
+    R.Symbols = {{"_copied", VA}, {"_rw", VA + Page}};
+    R.ExpectedFilePadding = Gap == Page ? Page : 0;
+    auto Out = writeAndVerify(*In, R);
+    ASSERT_TRUE(Out);
+    EXPECT_LT(Out->Image->size(), 10 * Page);
+    const auto *LSDA = Out->Image->findSection("__BOLT", "__gcc_except_tab");
+    ASSERT_TRUE(LSDA);
+    EXPECT_EQ(LSDA->offset == LSDA->addr - In->imageBase(), Gap <= Page);
+
+    if (Gap != Page)
+      continue;
+    // Without the request the file gets no padding, whatever the sections
+    // of the segment are.
+    Request Plain;
+    Plain.Segments.push_back(codeWithExceptionTable(VA));
+    ASSERT_TRUE(writeAndVerify(*In, Plain));
+    // With it, it does not matter what they are.
+    for (unsigned Count : {1u, 0u}) {
+      Request Asked;
+      Asked.MatchImageOffset = true;
+      Asked.Segments.push_back(codeSegment(VA, 256, Count));
+      Asked.ExpectedFilePadding = Page;
+      ASSERT_TRUE(writeAndVerify(*In, Asked));
+    }
+  }
+}
+
+TEST(MachOWriter, ExceptionTablePaddingRespectsSectionAlignment) {
+  auto In = inputWithVMGap(Page);
+  ASSERT_TRUE(In);
+  const uint64_t VA = In->segments().back().Cmd.vmaddr;
+  Request R;
+  R.MatchImageOffset = true;
+  R.Segments.push_back(codeWithExceptionTable(VA));
+  R.Segments.back().VMSize = 2 * Page;
+  // __data is 32 KiB aligned in memory and in the compact file. An extra
+  // 16 KiB before __BOLT would misalign its file offset.
+  const uint64_t DataVA = VA + 2 * Page;
+  R.Segments.push_back({"__BOLT_DATA",
+                        DataVA,
+                        std::string(Page + 4, 'd'),
+                        2 * Page,
+                        ReadWrite,
+                        {{"__data", DataVA + Page, 4, 15, MachO::S_REGULAR}}});
+  auto Out = writeAndVerify(*In, R);
+  ASSERT_TRUE(Out);
+  const auto *Data = Out->Image->findSection("__BOLT_DATA", "__data");
+  ASSERT_TRUE(Data);
+  EXPECT_EQ(Data->offset % (2 * Page), 0u);
+}
+
+TEST(MachOWriter, ExceptionTablePaddingCannotOverflowLinkEdit) {
+  auto In = inputWithVMGap(Page);
+  ASSERT_TRUE(In);
+  const uint64_t VA = In->segments().back().Cmd.vmaddr;
+  Request R;
+  R.Segments.push_back(codeWithExceptionTable(VA));
+  // At first without the request for the offset of the image. Measure the
+  // complete compact LINKEDIT, including any new commands and the exact
+  // signature.
+  MachOWriter::Segment Data;
+  Data.Name = "__BOLT_DATA";
+  Data.Address = VA + Page;
+  Data.VMSize = Page;
+  Data.Prot = ReadWrite;
+  R.Segments.push_back(Data);
+  R.Symbols = {{"_probe", VA}};
+  auto Probe = writeAndVerify(*In, R);
+  ASSERT_TRUE(Probe);
+  uint64_t LEBytes = Probe->Image->segments().back().Cmd.filesize;
+  ASSERT_LT(LEBytes, Page);
+  R.Symbols[0].Name.append(Page - LEBytes, 'x');
+  auto ProbeWithLongName = write(*In, R);
+  ASSERT_THAT_EXPECTED(ProbeWithLongName, Succeeded());
+  LEBytes = ProbeWithLongName->Image->segments().back().Cmd.filesize;
+  ASSERT_GE(LEBytes, Page);
+  // Account for the code hashes that the larger string table itself added.
+  R.Symbols[0].Name.resize(R.Symbols[0].Name.size() - (LEBytes - Page + 32));
+  auto Compact = writeAndVerify(*In, R);
+  ASSERT_TRUE(Compact);
+  LEBytes = Compact->Image->segments().back().Cmd.filesize;
+  ASSERT_LE(LEBytes, Page);
+  ASSERT_GT(LEBytes + 128, Page);
+
+  // Leave just one VM page for __LINKEDIT. Four extra 4K code-slot hashes
+  // would require a second page and overflow the end of the address space.
+  // This only needs a large *virtual* data tail, not a 4 GiB test file.
+  const uint64_t LastPageEnd = alignDown(UINT64_MAX, Page);
+  R.Segments.back().VMSize = LastPageEnd - Page - Data.Address;
+  R.MatchImageOffset = true;
+  auto Fallback = writeAndVerify(*In, R);
+  ASSERT_TRUE(Fallback);
+  EXPECT_EQ(Fallback->Image->segments().back().Cmd.filesize, LEBytes);
+  EXPECT_EQ(Fallback->Image->segments().back().addressEnd(), LastPageEnd);
+  const auto *Tail = Fallback->Image->findSection("__BOLT", "__gcc_except_tab");
+  ASSERT_TRUE(Tail);
+  EXPECT_EQ(Tail->offset + Page, Tail->addr - In->imageBase());
 }
 
 // What a caller must not request.

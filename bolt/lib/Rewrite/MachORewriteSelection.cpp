@@ -256,8 +256,6 @@ MachORewriteInstance::findMoveObstacle(BinaryFunction &Function,
     return SkipReason::UnsupportedUnwindInfo;
   if (Mode == UnwindARM64ModeDwarf)
     return SkipReason::DwarfUnwindInfoNotCompact;
-  if (Entry->LSDA || Entry->Personality)
-    return SkipReason::UnsupportedExceptionTable;
   const auto NextEntry = llvm::upper_bound(
       Entries, Address, [](uint64_t Address, const CompactUnwindEntry &Entry) {
         return Address < Entry.Address;
@@ -310,6 +308,8 @@ Error MachORewriteInstance::selectFunctionsToProcess() {
     }
 
     Unwind.setFunctionEntry(Function, FunctionEntry);
+    if (FunctionEntry.LSDA)
+      Function.setLSDAAddress(FunctionEntry.LSDA);
     // Functions that are unwound differently are not identical.
     Function.setUnwindInfoKey(
         (uint64_t(FunctionEntry.Encoding) << 32) |
@@ -318,7 +318,7 @@ Error MachORewriteInstance::selectFunctionsToProcess() {
                      : 0));
   }
 
-  return Error::success();
+  return checkPersonalities();
 }
 
 } // namespace bolt

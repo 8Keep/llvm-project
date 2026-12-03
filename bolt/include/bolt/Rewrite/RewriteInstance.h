@@ -165,7 +165,6 @@ private:
   /// BinaryFunction object, preparing all information necessary for binary
   /// optimization.
   void disassembleFunctions();
-  void readExceptionTable(BinaryFunction &Function);
 
   void buildFunctionsCFG();
 

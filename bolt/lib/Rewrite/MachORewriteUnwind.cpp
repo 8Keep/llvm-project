@@ -27,6 +27,31 @@ Error MachORewriteInstance::readUnwindInfo() {
   return Error::success();
 }
 
+Error MachORewriteInstance::checkPersonalities() {
+  const auto &FunctionUnwindInfo = Unwind.getFunctionEntries();
+  const DenseSet<uint64_t> Pointers = Unwind.getPersonalitiesWithTables();
+  if (Pointers.empty())
+    return Error::success();
+
+  // The symbols of other images that the image binds the pointers to.
+  Expected<DenseMap<uint64_t, StringRef>> Names =
+      DyldInfo.getBoundNames(Pointers);
+  if (!Names)
+    return createRejection(
+        "cannot read the pointers in the data of the image: " +
+        toString(Names.takeError()));
+
+  // BOLT writes exception tables in the format of the C++ runtime.
+  const DenseSet<uint64_t> Unknown = Unwind.findUnknownPersonalities(*Names);
+  for (auto &BFI : BC->getBinaryFunctions()) {
+    auto It = FunctionUnwindInfo.find(&BFI.second);
+    if (It != FunctionUnwindInfo.end() && It->second.LSDA &&
+        It->second.Personality && Unknown.count(It->second.Personality))
+      skipFunction(BFI.second, SkipReason::UnknownPersonality);
+  }
+  return Error::success();
+}
+
 Error MachORewriteInstance::limitUnwindInfo() {
   // An input without an unwind section still needs a legal segment layout.
   // It has no table capacity to budget, and its ordinary copies need none.

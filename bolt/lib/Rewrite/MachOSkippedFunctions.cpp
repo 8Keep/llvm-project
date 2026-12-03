@@ -45,6 +45,8 @@ StringRef getSkipReasonText(SkipReason Reason) {
     return "no room in the unwind table";
   case SkipReason::UnsupportedExceptionTable:
     return "unsupported exception table";
+  case SkipReason::UnknownPersonality:
+    return "exception table for an unknown personality routine";
   case SkipReason::NoInstructions:
     return "no instructions";
   case SkipReason::UnsupportedInstruction:
