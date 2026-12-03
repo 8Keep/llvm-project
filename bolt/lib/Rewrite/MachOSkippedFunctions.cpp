@@ -63,6 +63,8 @@ StringRef getSkipReasonText(SkipReason Reason) {
     return "no instructions";
   case SkipReason::UnsupportedInstruction:
     return "unsupported instruction";
+  case SkipReason::PAuthWithInstructionAddress:
+    return "a pac-ret+pc instruction or a pacm hint";
   case SkipReason::DebuggerTrap:
     return "debugger trap (brk #0xf000)";
   case SkipReason::InternalCall:

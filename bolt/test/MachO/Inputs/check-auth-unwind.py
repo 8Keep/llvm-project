@@ -6,7 +6,9 @@ import sys
 from pathlib import Path
 
 
-source, image, destination, bolt = sys.argv[1:]
+source, image, destination, bolt = sys.argv[1:5]
+# Definitions for FileCheck: the instructions of the signing key of the image.
+definitions = sys.argv[5:]
 sections = subprocess.check_output(
     ["llvm-objdump", "--macho", "--private-headers", image], text=True
 )
@@ -25,4 +27,5 @@ status = f"exit {run.returncode}, {'wrote output' if out.is_file() else 'no outp
 observed = status.encode() + run.stdout
 if out.is_file():
     observed += subprocess.check_output(["llvm-objdump", "-d", "--mattr=+pauth", destination])
-subprocess.run(["FileCheck", source, "--check-prefix=" + prefix], input=observed, check=True)
+subprocess.run(["FileCheck", source, "--check-prefix=" + prefix] + definitions,
+               input=observed, check=True)

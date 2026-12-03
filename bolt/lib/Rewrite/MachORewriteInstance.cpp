@@ -798,22 +798,6 @@ Error MachORewriteInstance::disassembleFunctions() {
       skipFunction(Function, SkipReason::CannotDisassemble);
       continue;
     }
-
-    bool UnsupportedAuth = false;
-    for (uint64_t Offset = 0; Offset < Function.getSize(); Offset += 4) {
-      const MCInst *Inst = Function.getInstructionAtOffset(Offset);
-      if (!Inst)
-        continue;
-      if (BC->MIB->usesPCForPAuth(*Inst) || BC->MIB->isPAuthOnLR(*Inst) ||
-          BC->MIB->isPAuthAndRet(*Inst)) {
-        UnsupportedAuth = true;
-        break;
-      }
-    }
-    if (UnsupportedAuth) {
-      skipFunction(Function, SkipReason::UnsupportedInstruction);
-      continue;
-    }
     if (llvm::any_of(ExceptionTableOffsets, [&](uint64_t Offset) {
           return !Function.getInstructionAtOffset(Offset);
         })) {
@@ -891,6 +875,21 @@ Error MachORewriteInstance::postProcessFunctions() {
     if (!Function.isSimple() || !Function.hasCFG() ||
         Function.hasUnknownControlFlow() || Function.hasJumpTables()) {
       skipFunction(Function, SkipReason::UnsupportedControlFlow);
+      continue;
+    }
+
+    // A function with an instruction that signs or checks the return
+    // address with the address of an instruction is skipped. The
+    // instruction that checks has the address of the one that signed: as a
+    // PC-relative distance, which is right wherever the image is loaded
+    // but which BOLT does not update when it lays the code out again, or
+    // in a register that would get the address in the input.
+    if (llvm::any_of(Function, [&](const BinaryBasicBlock &BB) {
+          return llvm::any_of(BB, [&](const MCInst &Inst) {
+            return BC->MIB->usesPCForPAuth(Inst);
+          });
+        })) {
+      skipFunction(Function, SkipReason::PAuthWithInstructionAddress);
       continue;
     }
   }
