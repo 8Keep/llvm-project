@@ -89,6 +89,8 @@ StringRef getSkipReasonText(SkipReason Reason) {
     return "unsupported control flow";
   case SkipReason::NoEndOfFunction:
     return "no instruction that ends the function";
+  case SkipReason::JumpTableNotAnalyzed:
+    return "jump table that could not be analyzed";
   case SkipReason::BranchToScratchRegReader:
     return "branch to code that can read x16, which a long-jump stub changes";
   case SkipReason::CallerReadsScratchReg:

@@ -10,6 +10,8 @@
 # DEFINE: %{elf} = not llvm-bolt %t.elf -o %t.out
 # RUN: %{elf} --macho-keep-uuid 2>&1 \
 # RUN:   | FileCheck %s -DOPTION=macho-keep-uuid
+# RUN: %{elf} --macho-strict-jump-tables=0 2>&1 \
+# RUN:   | FileCheck %s -DOPTION=macho-strict-jump-tables
 # RUN: %{elf} --macho-no-unwind-functions=called 2>&1 \
 # RUN:   | FileCheck %s -DOPTION=macho-no-unwind-functions
 # RUN: %{elf} -instrument --instrumentation-dump-function=f 2>&1 \

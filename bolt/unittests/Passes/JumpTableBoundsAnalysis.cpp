@@ -14,13 +14,19 @@
 #include "MCTargetDesc/AArch64MCTargetDesc.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "gtest/gtest.h"
+#include <functional>
 
 using namespace llvm;
 using namespace llvm::bolt;
 
+namespace opts {
+extern cl::opt<JumpTableSupportLevel> JumpTables;
+} // namespace opts
+
 namespace {
 
 using SectionKind = AArch64TestImage::SectionKind;
+using Obstacle = JumpTableBoundsAnalysis::Obstacle;
 
 /// An image with code, constants and data. The tests fill it with functions
 /// that branch through jump tables, the way a compiler writes them:
@@ -111,6 +117,7 @@ protected:
   void createFunctions() {
     ASSERT_TRUE(Image.create(OS));
     BinaryContext &BC = Image.getBC();
+    BC.setCodeMovementMode(CodeMovementMode::EntryRedirect);
     std::vector<CodeEvidence::Range> Ranges;
     llvm::sort(Functions, [](const FunctionInfo &A, const FunctionInfo &B) {
       return A.Address < B.Address;
@@ -130,22 +137,68 @@ protected:
   }
 
   /// Complete the image and run the analysis on functions that are not
-  /// disassembled: none of them is going to be emitted.
+  /// disassembled: none of them has a control flow graph that could confirm
+  /// what the first part of the analysis finds.
   void analyze() {
     createFunctions();
-    Analysis = std::make_unique<JumpTableBoundsAnalysis>(Image.getBC());
-    Analysis->analyze();
+    Analysis = std::make_unique<JumpTableBoundsAnalysis>(Image.getBC(), Policy);
+    findTables();
+    Analysis->verifyTables(getFunctionsEnteredInside());
+  }
+
+  /// The functions of EnteredInside.
+  DenseSet<const BinaryFunction *> getFunctionsEnteredInside() {
+    DenseSet<const BinaryFunction *> Functions;
+    for (const uint64_t Address : EnteredInside)
+      Functions.insert(Image.getBC().getBinaryFunctionAtAddress(Address));
+    return Functions;
   }
 
   /// Complete the image and run the analysis the way a rewriter does: the
-  /// functions that are not skipped are disassembled.
+  /// functions that are not skipped are disassembled and get control
+  /// flow graphs, on which the analysis checks their tables.
   void examine() {
     createFunctions();
     BinaryContext &BC = Image.getBC();
     for (BinaryFunction *Function : Examined)
       consumeError(Function->disassemble());
-    Analysis = std::make_unique<JumpTableBoundsAnalysis>(BC);
-    Analysis->analyze();
+    BC.processInterproceduralReferences();
+    BC.populateJumpTables();
+    Analysis = std::make_unique<JumpTableBoundsAnalysis>(BC, Policy);
+    findTables();
+    llvm::erase_if(Examined, [](const BinaryFunction *Function) {
+      return Function->isIgnored() ||
+             Function->getState() != BinaryFunction::State::Disassembled;
+    });
+    for (BinaryFunction *Function : Examined) {
+      Function->validateInternalBranches();
+      Function->postProcessEntryPoints();
+      Function->postProcessJumpTables();
+    }
+    BC.clearJumpTableTempData();
+    for (BinaryFunction *Function : Examined)
+      ASSERT_FALSE(errorToBool(Function->buildCFG(/*AllocatorId=*/0)));
+    for (BinaryFunction *Function : Examined)
+      Function->postProcessCFG();
+    if (ChangeGraphs)
+      ChangeGraphs();
+    // The analysis reports where the branches go once it has checked the
+    // tables.
+    Analysis->verifyTables(getFunctionsEnteredInside());
+  }
+
+  /// Run the first part of the analysis, and do with the functions that it
+  /// rejects what its caller has to do.
+  void findTables() {
+    RejectedFunctions = Analysis->analyze();
+    if (Analysis->hasJumpTables() && opts::JumpTables == JTS_BASIC)
+      opts::JumpTables = JTS_MOVE;
+    for (const JumpTableBoundsAnalysis::Rejected &Rejected :
+         RejectedFunctions) {
+      EXPECT_FALSE(Rejected.Function->isIgnored());
+      Image.getBC().outs() << Rejected.Explanation;
+      Rejected.Function->setIgnored();
+    }
   }
 
   /// Return true if the branch at \p Address is found to use a jump table.
@@ -180,7 +233,16 @@ protected:
   std::vector<FunctionInfo> Functions;
   /// The functions that are not skipped.
   std::vector<BinaryFunction *> Examined;
+  /// The addresses of the functions whose code something enters at an address
+  /// that the test does not show to the analysis.
+  std::vector<uint64_t> EnteredInside;
+  JumpTableBoundsAnalysis::Policy Policy;
   std::unique_ptr<JumpTableBoundsAnalysis> Analysis;
+  /// The functions that the first part of the analysis rejects.
+  std::vector<JumpTableBoundsAnalysis::Rejected> RejectedFunctions;
+  /// Called when the functions have control flow graphs, before the analysis
+  /// checks them.
+  std::function<void()> ChangeGraphs;
   std::string Output;
   raw_string_ostream OS{Output};
 };
@@ -199,6 +261,22 @@ TEST_F(JumpTableBoundsAnalysisTest, LimitOfTheIndex) {
   // A branch that does not take its destination from a table.
   EXPECT_FALSE(usesTable(Other));
   EXPECT_FALSE(usesTable(S.Address));
+  // The table is known: the function does not have to be skipped.
+  EXPECT_TRUE(RejectedFunctions.empty());
+}
+
+TEST_F(JumpTableBoundsAnalysisTest, FunctionWithoutAGraph) {
+  // The same function, not disassembled: it has no control flow graph, and
+  // what its instructions suggest is not confirmed. The branch is known to
+  // use a table, and where it goes is not known.
+  const uint64_t Table = Constants->emitBytes({0, 1, 2, 3, 0, 1});
+  const Switch S = addSwitch(Table, 4, /*Limit=*/4);
+  analyze();
+
+  EXPECT_TRUE(usesTable(S.Branch));
+  EXPECT_TRUE(targets(S.Branch).empty());
+  EXPECT_TRUE(Analysis->isTableBase(S.BaseSetter));
+  EXPECT_TRUE(RejectedFunctions.empty());
 }
 
 TEST_F(JumpTableBoundsAnalysisTest, SkippedFunction) {
@@ -210,6 +288,7 @@ TEST_F(JumpTableBoundsAnalysisTest, SkippedFunction) {
 
   EXPECT_TRUE(usesTable(S.Branch));
   EXPECT_TRUE(targets(S.Branch).empty());
+  EXPECT_TRUE(RejectedFunctions.empty());
 }
 
 TEST_F(JumpTableBoundsAnalysisTest, LimitBelowTheNumberOfCases) {
@@ -237,6 +316,17 @@ TEST_F(JumpTableBoundsAnalysisTest, ValueThatIsNoEntry) {
   EXPECT_EQ(targets(S.Branch), S.Cases);
 }
 
+TEST_F(JumpTableBoundsAnalysisTest, OnlyTablesWithALimitOnRequest) {
+  // A caller can request the tables whose index the code limits. Where a
+  // table without a limit goes is not known then.
+  const uint64_t Table = Constants->emitBytes({0, 1, 2, 0xff});
+  const Switch S = addSwitch(Table, 3, /*Limit=*/0);
+  Policy.RequireIndexBound = true;
+  examine();
+  EXPECT_TRUE(usesTable(S.Branch));
+  EXPECT_TRUE(targets(S.Branch).empty());
+}
+
 TEST_F(JumpTableBoundsAnalysisTest, EntryInAnotherFunction) {
   // The third byte is the distance of an instruction of the function that
   // follows. The file shows that it is another function: the table has
@@ -247,6 +337,17 @@ TEST_F(JumpTableBoundsAnalysisTest, EntryInAnotherFunction) {
   ASSERT_EQ(S.Cases[0] + 4 * 4, Next + 4);
   examine();
   EXPECT_EQ(targets(S.Branch), S.Cases);
+}
+
+TEST_F(JumpTableBoundsAnalysisTest, EntryInCodeThatIsNotDescribed) {
+  // The file does not show that the function which follows is one: its
+  // instructions can belong to the function with the table, and the size of
+  // the table is not known.
+  const uint64_t Table = Constants->emitBytes({0, 1, 4, 0});
+  const Switch S = addSwitch(Table, 2, /*Limit=*/0);
+  addFunction({a64::nop(), a64::nop(), a64::ret()}, /*IsDescribed=*/false);
+  examine();
+  EXPECT_TRUE(targets(S.Branch).empty());
 }
 
 TEST_F(JumpTableBoundsAnalysisTest, FunctionThatIsNotDescribed) {
@@ -268,6 +369,7 @@ TEST_F(JumpTableBoundsAnalysisTest, TableAfterAnotherTable) {
   const Switch A = addSwitch(First, 3, /*Limit=*/0);
   const Switch B = addSwitch(Second, 2, /*Limit=*/0);
   examine();
+  EXPECT_TRUE(RejectedFunctions.empty());
   EXPECT_TRUE(targets(A.Branch).empty());
   EXPECT_EQ(targets(B.Branch),
             std::vector<uint64_t>({B.Cases[1], B.Cases[0], B.Cases[1]}));
@@ -320,6 +422,7 @@ TEST_F(JumpTableBoundsAnalysisTest, TableAfterTheCode) {
   examine();
 
   EXPECT_EQ(targets(S.Branch), S.Cases);
+  EXPECT_TRUE(RejectedFunctions.empty());
 }
 
 TEST_F(JumpTableBoundsAnalysisTest, TableInsideTheFunction) {
@@ -360,6 +463,7 @@ TEST_F(JumpTableBoundsAnalysisTest, TableWithTwoUsers) {
   examine();
   EXPECT_TRUE(targets(A.Branch).empty());
   EXPECT_TRUE(targets(B.Branch).empty());
+  EXPECT_EQ(RejectedFunctions.size(), 2u);
 }
 
 TEST_F(JumpTableBoundsAnalysisTest, TableWithASkippedUser) {
@@ -371,6 +475,9 @@ TEST_F(JumpTableBoundsAnalysisTest, TableWithASkippedUser) {
   examine();
   EXPECT_TRUE(targets(A.Branch).empty());
   EXPECT_TRUE(targets(B.Branch).empty());
+  ASSERT_EQ(RejectedFunctions.size(), 1u);
+  EXPECT_EQ(RejectedFunctions[0].Function->getAddress(), A.Address);
+  EXPECT_EQ(RejectedFunctions[0].Reason, Obstacle::UnknownTable);
 }
 
 TEST_F(JumpTableBoundsAnalysisTest, TableAddressSetBeforeALoop) {
@@ -407,6 +514,805 @@ TEST_F(JumpTableBoundsAnalysisTest, TableThatIsCode) {
   analyze();
 
   EXPECT_TRUE(targets(S.Branch).empty());
+  EXPECT_TRUE(RejectedFunctions.empty());
+}
+
+/// The second half of the analysis: the functions are disassembled and get
+/// control flow graphs, the way a rewriter does it, and the analysis checks
+/// its tables on the graphs and makes the functions use tables of their own.
+class JumpTableRewriteTest : public JumpTableBoundsAnalysisTest {
+protected:
+  /// An instruction of a case: a word, or a call to the function at Callee.
+  struct CaseInst {
+    uint32_t Word;
+    std::optional<uint64_t> Callee;
+  };
+  static CaseInst call(uint64_t Callee) { return {0, Callee}; }
+  using CaseBody = std::vector<CaseInst>;
+  static CaseBody body(std::initializer_list<uint32_t> Words) {
+    CaseBody Body;
+    for (uint32_t Word : Words)
+      Body.push_back({Word, std::nullopt});
+    return Body;
+  }
+
+  /// Add a function like that of addSwitch() with the instructions
+  /// \p Bodies for its cases, and its table after the constants that the
+  /// image has so far. The instructions \p Gap are between the ones that
+  /// compute the destination and the branch.
+  Switch addSwitchOf(const std::vector<CaseBody> &Bodies, unsigned Limit,
+                     std::initializer_list<uint32_t> Gap = {}) {
+    const uint64_t Table = Constants->here();
+    Switch S;
+    S.Address = Text->here();
+    const unsigned NumHeadInsts = (Limit ? 2 : 0) + 6 + Gap.size();
+    const uint64_t Base = S.Address + 4 * NumHeadInsts;
+    uint64_t Default = Base;
+    for (const CaseBody &Body : Bodies)
+      Default += 4 * Body.size();
+    if (Limit) {
+      Text->emit(a64::cmpImm(1, Limit - 1));
+      Text->emit(a64::bcond(Text->here(), Default, a64::CondHI));
+    }
+    Text->emit(a64::adrp(8, Text->here(), Table));
+    Text->emit(a64::addImm(8, 8, Table & 0xfff));
+    S.BaseSetter = Text->emit(a64::adr(9, Text->here(), Base));
+    Text->emit(a64::ldrbIndexed(10, 8, 1));
+    Text->emit(a64::addShifted(9, 9, 10, 2));
+    Text->emit(Gap);
+    S.Branch = Text->emit(a64::br(9));
+    for (const CaseBody &Body : Bodies) {
+      S.Cases.push_back(Text->here());
+      Constants->emitBytes({static_cast<uint8_t>((Text->here() - Base) / 4)});
+      for (const CaseInst &Inst : Body)
+        Text->emit(Inst.Callee ? a64::bl(Text->here(), *Inst.Callee)
+                               : Inst.Word);
+    }
+    Text->emit(a64::ret());
+    S.EndAddress = Text->here();
+    Functions.push_back({S.Address, S.EndAddress, /*IsCode=*/true});
+    // A byte that is not an entry.
+    Constants->emitBytes({0xff});
+    return S;
+  }
+
+  /// Run the analysis like examine() and let it change the functions that
+  /// have a control flow graph. \p Options are options of the command line.
+  void rewrite(std::vector<const char *> Options = {}) {
+    Options.insert(Options.begin(), "test");
+    cl::ResetAllOptionOccurrences();
+    ASSERT_TRUE(cl::parseCommandLineOptions(
+        opts::LibraryOptionsCtx, ArrayRef<const char *>(Options), "", &errs()));
+    examine();
+    if (HasFatalFailure())
+      return;
+    for (const BinaryFunction *Function : Examined)
+      ASSERT_TRUE(Function->isSimple() && Function->hasCFG());
+    for (BinaryFunction *Function : Examined)
+      Reasons[Function->getAddress()] = Analysis->rewriteDispatches(*Function);
+  }
+
+  BinaryFunction &function(uint64_t Address) {
+    return *Image.getBC().getBinaryFunctionAtAddress(Address);
+  }
+
+  /// The block of the function at \p Function that has the instruction which
+  /// the input has at \p Address.
+  BinaryBasicBlock &block(uint64_t Function, uint64_t Address) {
+    return *function(Function).getBasicBlockContainingOffset(Address -
+                                                             Function);
+  }
+
+  /// The names of the instructions of \p BB.
+  std::string instructions(const BinaryBasicBlock &BB) {
+    std::string Names;
+    for (const MCInst &Inst : BB) {
+      if (Image.getBC().MIB->isPseudo(Inst))
+        continue;
+      if (!Names.empty())
+        Names += ' ';
+      Names += Image.getBC().MII->getName(Inst.getOpcode()).str();
+    }
+    return Names;
+  }
+
+  /// The instructions of the block that has the branch of \p S.
+  std::string dispatch(const Switch &S) {
+    return instructions(block(S.Address, S.Branch));
+  }
+
+  /// Return true if every path from the branch of \p S to one of its
+  /// destinations sets the register of the branch to the address that the
+  /// destination has in the input.
+  bool setsInputAddresses(const Switch &S) {
+    BinaryContext &BC = Image.getBC();
+    const BinaryBasicBlock &BB = block(S.Address, S.Branch);
+    std::vector<uint64_t> Addresses;
+    for (const BinaryBasicBlock *Succ : BB.successors()) {
+      if (instructions(*Succ) != "ADRP ADDXri" || Succ->succ_size() != 1)
+        return false;
+      const MCInst &Adrp = *Succ->begin();
+      const MCInst &Add = *std::next(Succ->begin());
+      const MCSymbol *Symbol = BC.MIB->getTargetSymbol(Adrp);
+      if (!Symbol || Symbol->getName() != "__BOLT_abs_zero" ||
+          BC.MIB->getTargetSymbol(Add) != Symbol ||
+          Adrp.getOperand(0).getReg() != AArch64::X9 ||
+          Add.getOperand(0).getReg() != AArch64::X9 ||
+          Add.getOperand(1).getReg() != AArch64::X9)
+        return false;
+      const uint64_t Address = BC.MIB->getTargetAddend(Adrp);
+      const BinaryBasicBlock *Destination = *Succ->succ_begin();
+      if (uint64_t(BC.MIB->getTargetAddend(Add)) != Address ||
+          Destination->getOffset() != Address - S.Address ||
+          Succ->getOffset() != Destination->getOffset())
+        return false;
+      Addresses.push_back(Address);
+    }
+    llvm::sort(Addresses);
+    std::vector<uint64_t> Cases = S.Cases;
+    llvm::sort(Cases);
+    return Addresses == Cases;
+  }
+
+  /// Return true if the table that is emitted for the branch of \p S has an
+  /// entry of 4 bytes for each case, in the order of the cases, and the
+  /// branch goes to these entries.
+  bool hasOwnTable(const Switch &S) {
+    BinaryFunction &Function = function(S.Address);
+    const BinaryBasicBlock &BB = block(S.Address, S.Branch);
+    const MCInst *Branch = BB.getLastNonPseudoInstr();
+    const bolt::JumpTable *JT =
+        Branch ? Function.getJumpTable(*Branch) : nullptr;
+    // The table has a label of its own: a symbol of the input at the address
+    // of the table keeps its address.
+    if (!JT || JT->OutputEntrySize != 4 || JT->EntrySize != 1 ||
+        JT->Entries.size() != S.Cases.size() ||
+        !JT->getFirstLabel()->isTemporary() ||
+        JT->getFirstLabel() == JT->getSymbol())
+      return false;
+    for (size_t I = 0; I < S.Cases.size(); ++I) {
+      bool IsSuccessor = false;
+      for (const BinaryBasicBlock *Succ : BB.successors())
+        IsSuccessor |= Succ->getLabel() == JT->Entries[I] &&
+                       Succ->getOffset() == S.Cases[I] - S.Address;
+      if (!IsSuccessor)
+        return false;
+    }
+    return true;
+  }
+
+  std::string statistics() {
+    std::string Text;
+    raw_string_ostream TextOS(Text);
+    Analysis->printStatistics(TextOS);
+    return Text;
+  }
+
+  /// The instructions that compute the destination of a jump table branch
+  /// and the branch, with the index in register \p IndexReg.
+  uint64_t emitDispatch(uint64_t Base, unsigned IndexReg = 1) {
+    Text->emit({a64::adr(9, Text->here(), Base),
+                a64::ldrbIndexed(10, 8, IndexReg),
+                a64::addShifted(9, 9, 10, 2)});
+    return Text->emit(a64::br(9));
+  }
+
+  /// The instructions that set the register of the table to \p Table.
+  void emitTableAddress(uint64_t Table) {
+    Text->emit(a64::adrp(8, Text->here(), Table));
+    Text->emit(a64::addImm(8, 8, Table & 0xfff));
+  }
+
+  /// Return true if \p Output has the message that the table of the branch
+  /// at \p Branch in the function at \p Function cannot be used for the
+  /// reason \p Problem.
+  bool reported(uint64_t Function, uint64_t Branch, StringRef Problem) {
+    return Output.find("BOLT-INFO: cannot use the jump table of the branch "
+                       "at 0x" +
+                       utohexstr(Branch, /*LowerCase=*/true) + " in function_" +
+                       utohexstr(Function) + ": " + Problem.str() + "\n") !=
+           std::string::npos;
+  }
+
+  using Reason = std::optional<Obstacle>;
+  std::map<uint64_t, Reason> Reasons;
+};
+
+/// The instructions of the block of the branch in the input, and with the
+/// instructions that take the destination from the table of the function.
+const char InputDispatch[] = "ADRP ADDXri ADR LDRBBroX ADDXrs BR";
+const char NewDispatch[] =
+    "ADRP ADDXri ADRP ADDXri LDRSWroX ADDXrs LDRBBroX BR";
+
+TEST_F(JumpTableRewriteTest, NewInstructions) {
+  const Switch S = addSwitchOf(
+      {body({a64::ret()}), body({a64::nop(), a64::ret()}), body({a64::ret()})},
+      /*Limit=*/3);
+  rewrite();
+
+  EXPECT_TRUE(RejectedFunctions.empty());
+  EXPECT_EQ(Reasons[S.Address], std::nullopt);
+  EXPECT_EQ(targets(S.Branch), S.Cases);
+  EXPECT_EQ(dispatch(S), NewDispatch);
+  EXPECT_TRUE(hasOwnTable(S));
+  EXPECT_EQ(block(S.Address, S.Branch).succ_size(), 3u);
+
+  // The address of the new table in the register of the branch, the entry
+  // in the register that the input loads its entry to, and their sum.
+  const BinaryBasicBlock &BB = block(S.Address, S.Branch);
+  const MCInst &Adrp = *(BB.begin() + 2);
+  const MCInst &Load = *(BB.begin() + 4);
+  const MCInst &Add = *(BB.begin() + 5);
+  const MCInst &Branch = *(BB.begin() + 7);
+  BinaryContext &BC = Image.getBC();
+  EXPECT_EQ(BC.MIB->getTargetSymbol(Adrp),
+            function(S.Address).getJumpTable(Branch)->getFirstLabel());
+  EXPECT_EQ(Adrp.getOperand(0).getReg(), AArch64::X9);
+  EXPECT_EQ(Load.getOperand(0).getReg(), AArch64::X10);
+  EXPECT_EQ(Load.getOperand(1).getReg(), AArch64::X9);
+  EXPECT_EQ(Load.getOperand(2).getReg(), AArch64::X1);
+  EXPECT_EQ(Add.getOperand(0).getReg(), AArch64::X9);
+  EXPECT_EQ(Add.getOperand(1).getReg(), AArch64::X9);
+  EXPECT_EQ(Add.getOperand(2).getReg(), AArch64::X10);
+
+  EXPECT_EQ(statistics(),
+            "BOLT-INFO: 1 jump tables in 1 functions were analyzed, the limit "
+            "of the index gives the number of entries of 1 of them\n");
+  // The tables are emitted with the code: the caller selects that.
+  EXPECT_TRUE(Analysis->hasJumpTables());
+}
+
+TEST_F(JumpTableRewriteTest, FunctionWithoutATable) {
+  const uint64_t Plain = addFunction({a64::nop(), a64::ret()});
+  rewrite();
+  EXPECT_EQ(Reasons[Plain], std::nullopt);
+  EXPECT_EQ(instructions(block(Plain, Plain)), "NOP RET");
+  EXPECT_EQ(statistics(), "");
+  EXPECT_FALSE(Analysis->hasJumpTables());
+}
+
+TEST_F(JumpTableRewriteTest, TwoTablesInOneFunction) {
+  // The second case of the first branch is code with a branch of its own.
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({0, 1});
+  const uint64_t Address = Text->here();
+  const uint64_t Base1 = Address + 4 * 8;
+  const uint64_t Base2 = Base1 + 4 * 9;
+  const uint64_t Default = Base2 + 4 * 2;
+  Text->emit(
+      {a64::cmpImm(1, 1), a64::bcond(Address + 4, Default, a64::CondHI)});
+  emitTableAddress(First);
+  const uint64_t Branch1 = emitDispatch(Base1);
+  ASSERT_EQ(Text->here(), Base1);
+  Text->emit(a64::ret());
+  Text->emit({a64::cmpImm(2, 1), a64::bcond(Base1 + 8, Default, a64::CondHI)});
+  emitTableAddress(Second);
+  const uint64_t Branch2 = emitDispatch(Base2, /*IndexReg=*/2);
+  ASSERT_EQ(Text->here(), Base2);
+  Text->emit({a64::ret(), a64::ret()});
+  ASSERT_EQ(Text->here(), Default);
+  Text->emit(a64::ret());
+  Functions.push_back({Address, Text->here(), /*IsCode=*/true});
+  rewrite();
+
+  EXPECT_EQ(Reasons[Address], std::nullopt);
+  EXPECT_EQ(targets(Branch1), std::vector<uint64_t>({Base1, Base1 + 4}));
+  EXPECT_EQ(targets(Branch2), std::vector<uint64_t>({Base2, Base2 + 4}));
+  EXPECT_EQ(instructions(block(Address, Branch1)), NewDispatch);
+  EXPECT_EQ(instructions(block(Address, Branch2)), NewDispatch);
+  EXPECT_NE(function(Address).getJumpTable(
+                *block(Address, Branch1).getLastNonPseudoInstr()),
+            function(Address).getJumpTable(
+                *block(Address, Branch2).getLastNonPseudoInstr()));
+  EXPECT_EQ(statistics(),
+            "BOLT-INFO: 2 jump tables in 1 functions were analyzed, the limit "
+            "of the index gives the number of entries of 2 of them\n");
+}
+
+TEST_F(JumpTableRewriteTest, ValuesOfTheInput) {
+  const Switch S =
+      addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/2);
+  // An instruction before the branch gives the register of the entry
+  // another value: no code can read the entry.
+  const Switch Overwritten =
+      addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/2,
+                  /*Gap=*/{a64::movImm(10, 0)});
+  rewrite();
+
+  EXPECT_EQ(dispatch(S), "ADRP ADDXri ADRP ADDXri LDRSWroX ADDXrs LDRBBroX BR");
+  EXPECT_TRUE(setsInputAddresses(S));
+  EXPECT_EQ(dispatch(Overwritten),
+            "ADRP ADDXri ADRP ADDXri LDRSWroX ADDXrs MOVZXi BR");
+  EXPECT_TRUE(setsInputAddresses(Overwritten));
+}
+
+TEST_F(JumpTableRewriteTest, TableWithoutALimit) {
+  // The table ends where what follows is not an entry.
+  const Switch S =
+      addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/0);
+  rewrite();
+  EXPECT_EQ(Reasons[S.Address], std::nullopt);
+  EXPECT_EQ(dispatch(S), NewDispatch);
+  EXPECT_TRUE(hasOwnTable(S));
+  EXPECT_EQ(statistics(),
+            "BOLT-INFO: 1 jump tables in 1 functions were analyzed, the limit "
+            "of the index gives the number of entries of 0 of them\n");
+}
+
+TEST_F(JumpTableRewriteTest, OnlyTablesWithALimitOnRequest) {
+  const Switch Limited =
+      addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/2);
+  const Switch NotLimited =
+      addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/0);
+  Policy.RequireIndexBound = true;
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(Reasons[Limited.Address], std::nullopt);
+  EXPECT_EQ(dispatch(Limited), NewDispatch);
+  EXPECT_EQ(Reasons[NotLimited.Address], Obstacle::UnknownTable);
+  EXPECT_EQ(dispatch(NotLimited), InputDispatch);
+  EXPECT_TRUE(targets(NotLimited.Branch).empty());
+  EXPECT_TRUE(reported(NotLimited.Address, NotLimited.Branch,
+                       "the size of the table is not known"))
+      << Output;
+  EXPECT_NE(statistics().find("BOLT-INFO: 1 jump tables in 1 functions"),
+            std::string::npos);
+}
+
+TEST_F(JumpTableRewriteTest, TableThatCannotBeRead) {
+  // A function that is going to be emitted is skipped if one of its
+  // tables cannot be read.
+  const Switch S = addSwitch(Data->Address, 4, /*Limit=*/4);
+  const Switch Other =
+      addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/2);
+  rewrite({"-v=1"});
+
+  ASSERT_EQ(RejectedFunctions.size(), 1u);
+  EXPECT_EQ(RejectedFunctions[0].Function->getAddress(), S.Address);
+  EXPECT_EQ(RejectedFunctions[0].Reason, Obstacle::UnknownTable);
+  EXPECT_TRUE(targets(S.Branch).empty());
+  EXPECT_EQ(RejectedFunctions[0].Explanation,
+            "BOLT-INFO: cannot analyze the jump table of the branch at 0x" +
+                utohexstr(S.Branch, /*LowerCase=*/true) + " in function_" +
+                utohexstr(S.Address) +
+                ": the table is not in a section of constants\n");
+  EXPECT_EQ(Reasons[Other.Address], std::nullopt);
+  EXPECT_EQ(dispatch(Other), NewDispatch);
+}
+
+TEST_F(JumpTableRewriteTest, GraphThatDoesNotMatchTheTable) {
+  // The block of the branch has a successor for each destination of the
+  // table and no other.
+  const Switch S = addSwitchOf(
+      {body({a64::ret()}), body({a64::nop(), a64::ret()})}, /*Limit=*/2);
+  ChangeGraphs = [&]() {
+    block(S.Address, S.Branch).addSuccessor(&block(S.Address, S.Cases[0]));
+  };
+  rewrite({"-v=1"});
+
+  EXPECT_TRUE(RejectedFunctions.empty());
+  EXPECT_EQ(Reasons[S.Address], Obstacle::UnknownTable);
+  EXPECT_NE(Output.find("BOLT-INFO: cannot use the jump table of the branch "
+                        "at 0x" +
+                        utohexstr(S.Branch, /*LowerCase=*/true) +
+                        " in function_" + utohexstr(S.Address) +
+                        ": the blocks that the branch goes to do not match "
+                        "the table\n"),
+            std::string::npos)
+      << Output;
+  EXPECT_EQ(dispatch(S), InputDispatch);
+}
+
+TEST_F(JumpTableRewriteTest, TableAddressSetBeforeALoop) {
+  // More than one path leads to the branch, and the address of the table is
+  // what the closest instruction before the branch sets. The control
+  // flow graph confirms it: the register has the address on all paths.
+  const uint64_t Table = Constants->emitBytes({0, 1});
+  const uint64_t Address = Text->here();
+  const uint64_t Loop = Address + 8;
+  const uint64_t Base = Loop + 4 * 6;
+  const uint64_t Default = Base + 8;
+  Text->emit({a64::adrp(8, Address, Table), a64::addImm(8, 8, Table & 0xfff)});
+  Text->emit({a64::cmpImm(1, 1), a64::bcond(Loop + 4, Default, a64::CondHI),
+              a64::adr(9, Loop + 8, Base), a64::ldrbIndexed(10, 8, 1),
+              a64::addShifted(9, 9, 10, 2)});
+  const uint64_t Branch = Text->emit(a64::br(9));
+  Text->emit({a64::ret(), a64::b(Base + 4, Loop), a64::ret()});
+  Functions.push_back({Address, Text->here(), /*IsCode=*/true});
+  rewrite();
+
+  EXPECT_EQ(Reasons[Address], std::nullopt);
+  EXPECT_EQ(targets(Branch), std::vector<uint64_t>({Base, Base + 4}));
+  EXPECT_EQ(instructions(block(Address, Branch)),
+            "ADRP ADDXri LDRSWroX ADDXrs LDRBBroX BR");
+}
+
+TEST_F(JumpTableRewriteTest, TableAddressThatDependsOnTheWay) {
+  // Two paths lead to the branch, and they set the register of the table to
+  // different addresses.
+  const uint64_t First = Constants->emitBytes({0, 1, 0xff, 0xff});
+  const uint64_t Second = Constants->emitBytes({0, 1});
+  const uint64_t Address = Text->here();
+  const uint64_t Join = Address + 4 * 6;
+  const uint64_t Base = Join + 4 * 4;
+  Text->emit(
+      {a64::cbz(0, Address, Address + 16), a64::adrp(8, Address + 4, First),
+       a64::addImm(8, 8, First & 0xfff), a64::b(Address + 12, Join),
+       a64::adrp(8, Address + 16, Second), a64::addImm(8, 8, Second & 0xfff)});
+  Text->emit({a64::adr(9, Join, Base), a64::ldrbIndexed(10, 8, 1),
+              a64::addShifted(9, 9, 10, 2)});
+  const uint64_t Branch = Text->emit(a64::br(9));
+  Text->emit({a64::ret(), a64::ret()});
+  Functions.push_back({Address, Text->here(), /*IsCode=*/true});
+  rewrite({"-v=1"});
+
+  // The instructions of the function suggest the second table. The control
+  // flow graph shows that this is not what the register has on all paths.
+  EXPECT_TRUE(RejectedFunctions.empty());
+  EXPECT_EQ(Reasons[Address], Obstacle::UnknownTable);
+  EXPECT_TRUE(usesTable(Branch));
+  EXPECT_TRUE(targets(Branch).empty());
+  EXPECT_EQ(instructions(block(Address, Branch)), "ADR LDRBBroX ADDXrs BR");
+  EXPECT_TRUE(reported(Address, Branch,
+                       "the address of the table is not known on all paths"))
+      << Output;
+  EXPECT_EQ(statistics(), "");
+}
+
+TEST_F(JumpTableRewriteTest, TableAddressesOfTwoTables) {
+  // The function has two tables and uses one register for their addresses.
+  // One path to the second branch leads through the first one, with the
+  // address of the first table in the register.
+  const uint64_t First = Constants->emitBytes({0, 1, 0xff});
+  const uint64_t Second = Constants->emitBytes({0, 1, 0xff});
+  const uint64_t Address = Text->here();
+  const uint64_t Base1 = Address + 4 * 7;
+  const uint64_t OtherWay = Base1 + 4 * 2;
+  const uint64_t Join = OtherWay + 4 * 2;
+  const uint64_t Base2 = Join + 4 * 4;
+  Text->emit(a64::cbz(0, Address, OtherWay));
+  emitTableAddress(First);
+  emitDispatch(Base1);
+  ASSERT_EQ(Text->here(), Base1);
+  Text->emit({a64::b(Base1, Join), a64::b(Base1 + 4, Join)});
+  ASSERT_EQ(Text->here(), OtherWay);
+  emitTableAddress(Second);
+  ASSERT_EQ(Text->here(), Join);
+  const uint64_t Branch2 = emitDispatch(Base2, /*IndexReg=*/2);
+  ASSERT_EQ(Text->here(), Base2);
+  Text->emit({a64::ret(), a64::ret()});
+  Functions.push_back({Address, Text->here(), /*IsCode=*/true});
+  rewrite({"-v=1"});
+
+  EXPECT_TRUE(RejectedFunctions.empty());
+  EXPECT_EQ(Reasons[Address], Obstacle::UnknownTable);
+  EXPECT_TRUE(reported(Address, Branch2,
+                       "the address of the table is not known on all paths"))
+      << Output;
+  EXPECT_EQ(statistics(), "");
+}
+
+TEST_F(JumpTableRewriteTest, TableAddressOfAnotherTable) {
+  // The closest instructions before the first branch set the register
+  // to the address of the first table, but no way leads from them to the
+  // branch. On every path to it the register has the address of the second
+  // table, which the second branch uses.
+  const uint64_t First = Constants->emitBytes({0, 1, 0xff});
+  const uint64_t Second = Constants->emitBytes({0, 1, 0xff});
+  const uint64_t Address = Text->here();
+  const uint64_t Join = Address + 4 * 4;
+  const uint64_t Base1 = Join + 4 * 4;
+  const uint64_t Start = Base1 + 4 * 2;
+  const uint64_t Base2 = Start + 4 * 8;
+  Text->emit(a64::b(Address, Start));
+  emitTableAddress(First);
+  Text->emit(a64::ret());
+  ASSERT_EQ(Text->here(), Join);
+  const uint64_t Branch1 = emitDispatch(Base1, /*IndexReg=*/2);
+  ASSERT_EQ(Text->here(), Base1);
+  Text->emit({a64::ret(), a64::ret()});
+  ASSERT_EQ(Text->here(), Start);
+  emitTableAddress(Second);
+  Text->emit({a64::cbz(0, Start + 8, Join), a64::cbz(3, Start + 12, Join)});
+  emitDispatch(Base2);
+  ASSERT_EQ(Text->here(), Base2);
+  Text->emit({a64::ret(), a64::ret()});
+  Functions.push_back({Address, Text->here(), /*IsCode=*/true});
+  rewrite({"-v=1"});
+
+  EXPECT_TRUE(RejectedFunctions.empty());
+  EXPECT_EQ(Reasons[Address], Obstacle::UnknownTable);
+  EXPECT_TRUE(reported(Address, Branch1,
+                       "the address of the table is not known on all paths"))
+      << Output;
+}
+
+TEST_F(JumpTableRewriteTest, TableAddressFromTheCaller) {
+  // The instructions that set the register of the table are not on a path
+  // from the start of the function to the branch: the function can be
+  // entered with any value in the register.
+  const uint64_t Table = Constants->emitBytes({0, 1, 0xff});
+  const uint64_t Address = Text->here();
+  const uint64_t Skip = Address + 4 * 4;
+  const uint64_t Join = Skip + 4;
+  const uint64_t Base = Join + 4 * 4;
+  Text->emit(a64::b(Address, Skip));
+  emitTableAddress(Table);
+  Text->emit(a64::b(Address + 12, Join));
+  ASSERT_EQ(Text->here(), Skip);
+  Text->emit(a64::nop());
+  ASSERT_EQ(Text->here(), Join);
+  const uint64_t Branch = emitDispatch(Base);
+  ASSERT_EQ(Text->here(), Base);
+  Text->emit({a64::ret(), a64::ret()});
+  Functions.push_back({Address, Text->here(), /*IsCode=*/true});
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(Reasons[Address], Obstacle::UnknownTable);
+  EXPECT_TRUE(reported(Address, Branch,
+                       "the address of the table is not known on all paths"))
+      << Output;
+}
+
+TEST_F(JumpTableRewriteTest, TableAfterAnotherTable) {
+  // The first table has no limit and ends where the second one starts. The
+  // control flow graph of the function with the second table confirms the
+  // address of that table, and with it the size of the first one.
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({1, 0, 1});
+  const Switch A = addSwitch(First, 3, /*Limit=*/0);
+  const Switch B = addSwitch(Second, 2, /*Limit=*/0);
+  rewrite();
+
+  EXPECT_EQ(Reasons[A.Address], std::nullopt);
+  EXPECT_EQ(Reasons[B.Address], std::nullopt);
+  EXPECT_EQ(dispatch(A), NewDispatch);
+  EXPECT_EQ(dispatch(B), NewDispatch);
+  EXPECT_EQ(block(A.Address, A.Branch).succ_size(), 2u);
+  EXPECT_EQ(block(B.Address, B.Branch).succ_size(), 2u);
+  // Where the branch of such a table goes is not reported to other analyses,
+  // also when the table is used.
+  EXPECT_TRUE(targets(A.Branch).empty());
+  EXPECT_EQ(targets(B.Branch),
+            std::vector<uint64_t>({B.Cases[1], B.Cases[0], B.Cases[1]}));
+}
+
+TEST_F(JumpTableRewriteTest, TableAfterATableThatIsNotConfirmed) {
+  // Three tables that follow each other. The last one is what the
+  // instructions of its function suggest, and the control flow graph of that
+  // function shows that the register can have another address. So the
+  // table before it can continue, and then the one before that.
+  const uint64_t Other = Constants->emitBytes({0, 1, 0xff, 0xff});
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({1, 0});
+  const uint64_t Third = Constants->emitBytes({0, 1});
+  const Switch A = addSwitch(First, 2, /*Limit=*/0);
+  const Switch B = addSwitch(Second, 2, /*Limit=*/0);
+  const uint64_t Address = Text->here();
+  const uint64_t Join = Address + 4 * 6;
+  const uint64_t Base = Join + 4 * 4;
+  Text->emit(
+      {a64::cbz(0, Address, Address + 16), a64::adrp(8, Address + 4, Other),
+       a64::addImm(8, 8, Other & 0xfff), a64::b(Address + 12, Join),
+       a64::adrp(8, Address + 16, Third), a64::addImm(8, 8, Third & 0xfff)});
+  Text->emit({a64::adr(9, Join, Base), a64::ldrbIndexed(10, 8, 1),
+              a64::addShifted(9, 9, 10, 2)});
+  Text->emit({a64::br(9), a64::ret(), a64::ret()});
+  Functions.push_back({Address, Text->here(), /*IsCode=*/true});
+  rewrite({"-v=1"});
+
+  EXPECT_TRUE(RejectedFunctions.empty());
+  EXPECT_EQ(Reasons[Address], Obstacle::UnknownTable);
+  EXPECT_EQ(Reasons[B.Address], Obstacle::UnknownTable);
+  EXPECT_EQ(Reasons[A.Address], Obstacle::UnknownTable);
+  EXPECT_EQ(dispatch(A), InputDispatch);
+  EXPECT_EQ(dispatch(B), InputDispatch);
+  for (const Switch *S : {&A, &B})
+    EXPECT_TRUE(
+        reported(S->Address, S->Branch, "the size of the table is not known"))
+        << Output;
+  EXPECT_EQ(statistics(), "");
+}
+
+TEST_F(JumpTableRewriteTest, TableAfterATableOfASkippedFunction) {
+  // The function with the second table is skipped: it has no control
+  // flow graph that could confirm the address of its table, whatever its
+  // instructions suggest. The first table can continue.
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({1, 0, 1});
+  const Switch A = addSwitch(First, 3, /*Limit=*/0);
+  const Switch B = addSwitch(Second, 2, /*Limit=*/0);
+  Functions.back().IsIgnored = true;
+  rewrite({"-v=1"});
+
+  EXPECT_TRUE(RejectedFunctions.empty());
+  EXPECT_EQ(Reasons[A.Address], Obstacle::UnknownTable);
+  EXPECT_TRUE(
+      reported(A.Address, A.Branch, "the size of the table is not known"))
+      << Output;
+  EXPECT_EQ(dispatch(A), InputDispatch);
+  EXPECT_TRUE(usesTable(B.Branch));
+  EXPECT_TRUE(targets(B.Branch).empty());
+  EXPECT_EQ(statistics(), "");
+}
+
+/// Tests with a function whose table branch follows a call to a function
+/// that does not return.
+class JumpTableUnreachedTest : public JumpTableRewriteTest {
+protected:
+  /// The path from the first instructions of the function to the instructions
+  /// of the table branch.
+  enum WayTy {
+    /// Out of the call only, in the block of the call.
+    SameBlock,
+    /// Out of the call only, in the block that follows that of the call.
+    NextBlock,
+    /// Out of the call, and by a branch before the call.
+    OtherWay
+  };
+
+  /// Add the function.
+  void addFunctionWithCall(uint64_t Table, WayTy Way) {
+    const uint64_t NoReturn = addFunction({a64::brk(1)});
+    Address = Text->here();
+    const uint64_t Dispatch = Address + 4 * (Way == NextBlock ? 5 : 4);
+    const uint64_t Base = Dispatch + 4 * 4;
+    // The address of the table is in a register that calls preserve.
+    Text->emit(
+        {a64::adrp(20, Address, Table), a64::addImm(20, 20, Table & 0xfff),
+         a64::cbz(0, Address + 8, Way == OtherWay ? Dispatch : Base + 4)});
+    Call = Text->emit(a64::bl(Address + 12, NoReturn));
+    // A branch that ends the block of the call and continues after itself.
+    if (Way == NextBlock)
+      Text->emit(a64::cbz(2, Address + 16, Dispatch));
+    Text->emit({a64::adr(9, Dispatch, Base), a64::ldrbIndexed(10, 20, 1),
+                a64::addShifted(9, 9, 10, 2)});
+    Branch = Text->emit(a64::br(9));
+    Text->emit({a64::ret(), a64::ret()});
+    Functions.push_back({Address, Text->here(), /*IsCode=*/true});
+  }
+
+  uint64_t Address;
+  uint64_t Call;
+  uint64_t Branch;
+};
+
+TEST_F(JumpTableUnreachedTest, BranchAfterACallThatDoesNotReturn) {
+  // The start of the function leads to the table branch only out of a call
+  // that does not return: the code gets to the branch in a way that the
+  // graph does not have, and the address that the instructions before
+  // the call set says nothing about the table of the branch. The table before
+  // that address does not end there.
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({0, 1, 0xff});
+  const Switch A = addSwitch(First, 3, /*Limit=*/0);
+  addFunctionWithCall(Second, SameBlock);
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(Reasons[Address], Obstacle::UnknownTable) << Output;
+  EXPECT_TRUE(reported(Address, Branch,
+                       "the entries of the function do not lead to the branch"))
+      << Output;
+  EXPECT_TRUE(targets(Branch).empty());
+  EXPECT_EQ(Reasons[A.Address], Obstacle::UnknownTable);
+  EXPECT_TRUE(
+      reported(A.Address, A.Branch, "the size of the table is not known"))
+      << Output;
+  EXPECT_EQ(dispatch(A), InputDispatch);
+}
+
+TEST_F(JumpTableUnreachedTest, BranchInTheBlockAfterSuchACall) {
+  // The same if the branch is in another block than the call.
+  const uint64_t Table = Constants->emitBytes({0, 1, 0xff});
+  addFunctionWithCall(Table, NextBlock);
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(Reasons[Address], Obstacle::UnknownTable) << Output;
+  EXPECT_TRUE(reported(Address, Branch,
+                       "the entries of the function do not lead to the branch"))
+      << Output;
+}
+
+TEST_F(JumpTableUnreachedTest, BranchAfterSuchACallAndALandingPad) {
+  // A landing pad leads to the branch as well: the code gets there, with
+  // whatever is in the register of the table.
+  const uint64_t Table = Constants->emitBytes({0, 1, 0xff});
+  addFunctionWithCall(Table, NextBlock);
+  ChangeGraphs = [&]() {
+    // The call can throw to the block of the branch.
+    BinaryContext &BC = Image.getBC();
+    for (MCInst &Inst : block(Address, Call))
+      if (BC.MIB->isCall(Inst))
+        BC.MIB->addEHInfo(
+            Inst, MCPlus::MCLandingPad(block(Address, Branch).getLabel(), 0));
+    function(Address).recomputeLandingPads();
+  };
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(Reasons[Address], Obstacle::UnknownTable) << Output;
+  EXPECT_TRUE(reported(Address, Branch,
+                       "the address of the table is not known on all paths"))
+      << Output;
+}
+
+TEST_F(JumpTableUnreachedTest, BranchAfterSuchACallAndAnotherWay) {
+  // The first instructions of the function lead to the branch without the
+  // call as well.
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({0, 1, 0xff});
+  const Switch A = addSwitch(First, 2, /*Limit=*/0);
+  addFunctionWithCall(Second, OtherWay);
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(Reasons[Address], std::nullopt) << Output;
+  EXPECT_EQ(block(Address, Branch).succ_size(), 2u);
+  EXPECT_EQ(targets(Branch), std::vector<uint64_t>({Branch + 4, Branch + 8}));
+  EXPECT_EQ(Reasons[A.Address], std::nullopt);
+  EXPECT_EQ(dispatch(A), NewDispatch);
+}
+
+TEST_F(JumpTableRewriteTest, TableAfterATableOfAFunctionThatIsEnteredInside) {
+  // The graph of the function with the second table confirms that table for the
+  // paths to its branch that the graph has. Code that was not examined enters
+  // the function at another address: the function is emitted with its table,
+  // since its new code is entered only where the graph has an entry, but it
+  // shows nothing about its code in the input. The first table can continue,
+  // and the destination of the branch of the input is not known.
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({1, 0, 1});
+  const Switch A = addSwitch(First, 3, /*Limit=*/0);
+  const Switch B = addSwitch(Second, 2, /*Limit=*/2);
+  EnteredInside = {B.Address};
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(Reasons[A.Address], Obstacle::UnknownTable);
+  EXPECT_TRUE(
+      reported(A.Address, A.Branch, "the size of the table is not known"))
+      << Output;
+  EXPECT_EQ(dispatch(A), InputDispatch);
+  EXPECT_EQ(Reasons[B.Address], std::nullopt);
+  EXPECT_EQ(dispatch(B), NewDispatch);
+  EXPECT_EQ(block(B.Address, B.Branch).succ_size(), 2u);
+  EXPECT_TRUE(usesTable(B.Branch));
+  EXPECT_TRUE(targets(B.Branch).empty());
+}
+
+TEST_F(JumpTableRewriteTest, TableOfAFunctionThatIsEnteredInside) {
+  // Without a table that ends at its table, such a function changes
+  // nothing for the other functions.
+  const uint64_t First = Constants->emitBytes({0, 1, 0xff});
+  const uint64_t Second = Constants->emitBytes({1, 0, 0xff});
+  const Switch A = addSwitch(First, 2, /*Limit=*/0);
+  const Switch B = addSwitch(Second, 2, /*Limit=*/0);
+  EnteredInside = {B.Address};
+  rewrite();
+
+  EXPECT_EQ(Reasons[A.Address], std::nullopt);
+  EXPECT_EQ(dispatch(A), NewDispatch);
+  EXPECT_EQ(targets(A.Branch), std::vector<uint64_t>({A.Cases[0], A.Cases[1]}));
+  EXPECT_EQ(Reasons[B.Address], std::nullopt);
+  EXPECT_EQ(dispatch(B), NewDispatch);
+  EXPECT_TRUE(targets(B.Branch).empty());
+}
+
+TEST_F(JumpTableRewriteTest, TableAfterATableOfCodeThatIsNotDescribed) {
+  // The graph of the function with the second table confirms that table,
+  // but the file does not show that the function is code: its bytes can be
+  // something else that reads like a function with a jump table.
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({1, 0, 1});
+  const Switch A = addSwitch(First, 3, /*Limit=*/0);
+  const Switch B = addSwitch(Second, 2, /*Limit=*/0);
+  Functions.back().IsCode = false;
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(Reasons[B.Address], std::nullopt);
+  EXPECT_EQ(dispatch(B), NewDispatch);
+  EXPECT_EQ(Reasons[A.Address], Obstacle::UnknownTable);
+  EXPECT_TRUE(
+      reported(A.Address, A.Branch, "the size of the table is not known"))
+      << Output;
+  EXPECT_EQ(dispatch(A), InputDispatch);
 }
 
 } // namespace

@@ -82,6 +82,7 @@ enum class SkipReason : uint8_t {
   CannotDisassemble,
   UnsupportedControlFlow,
   NoEndOfFunction,
+  JumpTableNotAnalyzed,
 
   // A branch between the function and the code that stays in place may need
   // a stub, and the stub changes a register that the code relies on.

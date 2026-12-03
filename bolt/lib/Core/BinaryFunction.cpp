@@ -2152,6 +2152,13 @@ bool BinaryFunction::postProcessIndirectBranches(
       if (!BC.MIB->isIndirectBranch(Instr))
         continue;
 
+      // With entry redirection the rewriter finds the jump tables of the
+      // input with an analysis of its own and checks them once the CFG is
+      // built.
+      if (BC.getCodeMovementMode() == CodeMovementMode::EntryRedirect &&
+          BC.MIB->getJumpTable(Instr))
+        continue;
+
       // If there's an indirect branch in a single-block function -
       // it must be a tail call.
       if (BasicBlocks.size() == 1) {

@@ -30,15 +30,30 @@
 // with it. The table of the input is not changed: the original code of the
 // function, which also stays at its address, keeps using it.
 //
-// The analysis runs before the control flow graphs are built, as the graph
-// of a function has an edge for every entry of its tables. It looks for the
-// instructions above, for the address of the table and for a limit of the
-// index, and it reads the entries: up to the limit or, without one, up to the
-// next address that is taken for the address of a table, the end of the
-// section, or a value that cannot be an entry. Where it cannot follow the
-// flow of control, it assumes the simplest one: what it finds has to be
-// checked on the control flow graph of a function before the function is
-// emitted with a table of its own.
+// The analysis has two parts. The first one runs before the control flow graphs
+// are built, because the graph of a function has an edge for every entry of its
+// tables. It looks for the instructions above, for the address of the table and
+// for a limit of the index, and it reads the entries: up to the limit or,
+// without one, up to the next address that is assumed to be the address of a
+// table, the end of the section, or a value that cannot be an entry. Where it
+// cannot follow the flow of control, it assumes the simplest one.
+//
+// The second part checks what the first one assumed on the control flow graph
+// of the function, which includes the edges of the tables: the entries of the
+// function lead to the branch, where no path continues after a call that does
+// not return, and the address of the table and the limit of the index hold on
+// every path. A table that ends where another table starts relies on the
+// compiler, which does not generate code that refers to the inside of a jump
+// table. Such a table is used only if the graph of the function with the other
+// table confirms the address of that table. Then the instructions are replaced.
+// A function that fails a check is skipped.
+//
+// A function that has no control flow graph because it is not going to be
+// emitted passes no check: what the first part found for it confirms nothing,
+// neither where the table of another function ends nor where its own branch
+// goes. The same holds for the input code of a function with a graph, if other
+// code can enter it at an address that is not an entry of the graph: the check
+// covered only the paths of the graph.
 //
 //===----------------------------------------------------------------------===//
 
@@ -53,6 +68,7 @@
 #include "llvm/ADT/StringRef.h"
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace llvm {
@@ -63,20 +79,85 @@ class BinaryFunction;
 
 class JumpTableBoundsAnalysis {
 public:
-  explicit JumpTableBoundsAnalysis(BinaryContext &BC) : BC(BC) {}
+  /// The policy of the analysis: how conservative it is. A rewriter sets it
+  /// from its options.
+  struct Policy {
+    /// Use a jump table only if the code limits the index of its branch.
+    /// Otherwise a table without such a limit is assumed to start at its
+    /// address and to end where what follows cannot be an entry or where
+    /// another jump table starts, which holds for code that a compiler
+    /// generated.
+    bool RequireIndexBound{false};
+  };
 
-  /// Find the jump tables that the functions of the image use, and read the
-  /// tables of the functions that are going to be emitted. Must be called when
-  /// these functions have been disassembled. The CodeEvidence of the image says
+  JumpTableBoundsAnalysis(BinaryContext &BC, Policy P) : BC(BC), ThePolicy(P) {}
+
+  /// The reason why a function cannot be emitted.
+  enum class Obstacle : uint8_t {
+    /// The function uses a jump table that could not be analyzed.
+    UnknownTable,
+  };
+
+  /// A function that cannot be emitted.
+  struct Rejected {
+    BinaryFunction *Function;
+    Obstacle Reason;
+    /// Lines for the user about the branches of the function whose tables
+    /// could not be analyzed. Empty unless the analysis is verbose.
+    std::string Explanation;
+  };
+
+  /// Find the jump tables that the functions of the image use and register them
+  /// with the functions that are going to be emitted. Must be called when these
+  /// functions have been disassembled. The CodeEvidence of the image says
   /// whether a function that is not going to be emitted is known to consist of
   /// instructions, and whether two addresses of code are known to belong to
-  /// different functions.
-  void analyze();
+  /// different functions. Return the functions that were going to be emitted
+  /// and cannot be: the ones that use a jump table which cannot be analyzed,
+  /// and the ones that are the data of a jump table. Nothing is registered with
+  /// them. The caller has to mark them as ignored before it uses the analysis
+  /// again.
+  std::vector<Rejected> analyze();
+
+  /// Find the functions whose jump tables are known: the control flow graph
+  /// confirms what analyze() assumed, and so does the graph of the function
+  /// with the table that another table ends at. Must be called once, when the
+  /// functions that are going to be emitted have control flow graphs, before
+  /// rewriteDispatches() and getBranchTargets() are called.
+  ///
+  /// \p EnteredInside are the functions whose code in the input can be entered
+  /// at an address that their control flow graph does not have as an entry, for
+  /// example by a branch in code that was not disassembled. What the graph of
+  /// such a function confirms holds for the code that is emitted for it, which
+  /// is entered only where the graph has an entry. It does not hold for its
+  /// code in the input: no table of another function ends at a table of such a
+  /// function, and the destinations of its branch in the input are not known.
+  void verifyTables(const DenseSet<const BinaryFunction *> &EnteredInside);
+
+  /// Make \p Function, which has a control flow graph, use the jump tables that
+  /// are emitted with it: replace the instructions that compute the
+  /// destinations. The new instructions leave other values in the two registers
+  /// that the original ones use, so both get the values that the original
+  /// instructions gave them. Return the reason why the function cannot be
+  /// emitted, if there is one: verifyTables() did not confirm its tables, or
+  /// its control flow graph does not match them.
+  std::optional<Obstacle> rewriteDispatches(BinaryFunction &Function);
+
+  /// Return true if analyze() registered a jump table with a function. Such
+  /// a table is emitted with the code of its function: the table of the
+  /// input cannot be updated in place.
+  bool hasJumpTables() const { return !Sites.empty(); }
+
+  /// Print what was found.
+  void printStatistics(raw_ostream &OS) const;
 
   /// Return false if the branch at \p Address is not known to use a jump table.
   /// Otherwise set \p Targets to its possible destinations, or to an empty list
-  /// if they are not known: the table could not be read, or it ends where
-  /// another table starts.
+  /// if they are not known: the table could not be read, it ends where another
+  /// table starts, the function has no control flow graph that confirmed what
+  /// was assumed about the table, or the code of the function can be entered at
+  /// an address that is not an entry of that graph. Must be called after the
+  /// tables are verified.
   bool getBranchTargets(uint64_t Address, ArrayRef<uint64_t> &Targets) const;
 
   /// Return true if the instruction at \p Address sets the address that the
@@ -116,10 +197,57 @@ private:
     uint64_t Compared;
   };
 
+  /// A jump table branch in the control flow graph of a function.
+  struct Dispatch {
+    BinaryBasicBlock *BB;
+    /// The positions in the block of the three instructions that compute the
+    /// destination.
+    unsigned Positions[3];
+    const Site *S;
+    /// The table that is emitted with the function.
+    const MCSymbol *Table;
+    /// An instruction between these three and the branch gives the scratch
+    /// register a new value.
+    bool IsScratchRegWritten;
+  };
+
+  /// The result of checking the jump tables of a function on its control flow
+  /// graph.
+  struct FunctionCheck {
+    /// The reason why the function cannot use its jump tables, and the branch
+    /// that this is about.
+    const char *Problem{nullptr};
+    uint64_t ProblemAddress{0};
+    /// The graph confirms what analyze() assumed.
+    bool IsProven{false};
+    /// The code of the function in the input can be entered at an address that
+    /// is not an entry of the graph.
+    bool IsEnteredInside{false};
+    std::vector<Dispatch> Dispatches;
+  };
+
+  /// Return true if the control flow graph of \p Function confirms what
+  /// analyze() assumed about its jump tables, also for its code in the
+  /// input.
+  bool confirmsInputCode(const BinaryFunction *Function) const;
+
+  /// The known state of the value of a register at a point in a function: the
+  /// point is not reached, the register has the same known address on every
+  /// path to it, or the register can have any value.
+  struct AddressState {
+    enum KindTy : uint8_t { Unreached, Known, Unknown };
+    KindTy Kind{Unreached};
+    uint64_t Address{0};
+  };
+  using AddressStateMap = DenseMap<const BinaryBasicBlock *, AddressState>;
+  /// The states at the start of the blocks of a function, by register.
+  using AddressStateCache = DenseMap<MCPhysReg, AddressStateMap>;
+
   struct DecodedFunction;
   struct IndexState;
   class InstructionPath;
   class LinearPath;
+  class CFGPath;
 
   /// Return true if an operand of \p Inst that it writes, or that it reads,
   /// is \p Reg or a part of it.
@@ -172,7 +300,40 @@ private:
   bool readEntries(const BinaryFunction &Function, Site &S, IndexBound Bound,
                    const char *&Problem) const;
 
+  /// Check on the control flow graph of \p Function what analyze() assumed
+  /// about its jump tables.
+  void checkFunction(BinaryFunction &Function, FunctionCheck &Check);
+
+  /// Find the three instructions that compute the destination of the jump
+  /// table branch \p S at the end of \p BB. \p Insts gets the instructions
+  /// of the block, \p FirstIndex the position of the first of the three.
+  bool locateDispatch(BinaryBasicBlock &BB, const Site &S,
+                      std::vector<BinaryBasicBlock::iterator> &Insts,
+                      unsigned &FirstIndex) const;
+
+  /// Return true if the control flow graph of \p Function shows that the
+  /// table register of \p S has the address of the table at the instruction
+  /// \p First of block \p BB.
+  bool isTableAddressProven(const BinaryFunction &Function, const Site &S,
+                            const BinaryBasicBlock &BB,
+                            BinaryBasicBlock::const_iterator First,
+                            AddressStateCache &Cache) const;
+
+  /// Return what is known about \p Reg at the instruction \p Until of
+  /// \p BB, or at the end of the block, if \p State is known at its start.
+  AddressState getAddressStateAfter(const BinaryBasicBlock &BB,
+                                    AddressState State, MCPhysReg Reg,
+                                    const MCInst *Until) const;
+
+  /// Return true if the table register of \p S has the address of the table
+  /// whenever the instruction \p Inst of block \p BB is executed.
+  bool isTableAddressKnownAt(const BinaryFunction &Function, const Site &S,
+                             const BinaryBasicBlock &BB, const MCInst &Inst,
+                             AddressStateCache &Cache) const;
+
   BinaryContext &BC;
+
+  const Policy ThePolicy;
 
   /// A jump table branch as analyze() finds it in the instructions of a
   /// function.
@@ -182,7 +343,9 @@ private:
     bool IsEmitted;
     Site S;
     IndexBound Bound{0, 0};
-    /// Why the table cannot be used, if it cannot.
+    /// Addresses of the instructions that set the table register to the
+    /// address of the table.
+    std::vector<uint64_t> TableAddressSetters;
     const char *Problem{nullptr};
   };
 
@@ -193,9 +356,29 @@ private:
   /// getBranchTargets().
   void recordBranch(const FoundSite &Found);
 
+  /// Register the tables of \p FunctionSites, the branches of \p Function,
+  /// whose tables are read, with the function, which is disassembled. Return
+  /// false if one of them cannot be used, with lines for the user in
+  /// \p Explanation if the analysis is verbose.
+  bool registerTables(BinaryFunction &Function,
+                      MutableArrayRef<FoundSite> FunctionSites,
+                      std::string &Explanation);
+
+  /// Jump table branches of the functions that tables are registered with:
+  /// the ones that are going to be emitted.
+  DenseMap<BinaryFunction *, std::vector<Site>> Sites;
+
   /// The number of branches for which analyze() found or assumed the table at
   /// an address, before their control flow graphs are checked.
   DenseMap<uint64_t, unsigned> NumTableUsers;
+
+  /// The results of checking the tables on the control flow graphs of these
+  /// functions.
+  DenseMap<BinaryFunction *, FunctionCheck> Checks;
+  bool AreTablesVerified{false};
+
+  /// Functions that the unwind table shows to be code.
+  DenseSet<const BinaryFunction *> CodeFunctions;
 
   /// The addresses of the instructions that set the address which the
   /// entries of a jump table are relative to.
@@ -204,6 +387,7 @@ private:
   /// The jump table branches that analyze() found, by the address of the
   /// branch, including those of functions that are skipped.
   struct BranchInfo {
+    BinaryFunction *Function;
     /// The possible destinations of the branch according to the table.
     std::vector<uint64_t> Targets;
     /// The table does not end where another table starts.
@@ -211,12 +395,21 @@ private:
   };
   DenseMap<uint64_t, BranchInfo> Branches;
 
+  /// The function that uses the table at an address of TableAddresses.
+  DenseMap<uint64_t, BinaryFunction *> TableUsers;
+
   /// The addresses that analyze() assumes to be the addresses of jump tables,
   /// sorted.
   std::vector<uint64_t> TableAddresses;
 
   /// Registers that a function preserves for its caller.
   BitVector CalleeSavedRegs;
+
+  struct {
+    uint64_t NumTables{0};
+    uint64_t NumFunctions{0};
+    uint64_t NumSizedByBound{0};
+  } Stats;
 };
 
 } // namespace bolt

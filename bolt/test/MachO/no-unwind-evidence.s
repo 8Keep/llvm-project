@@ -33,7 +33,7 @@
 # CHECK-DAG: BOLT-INFO: _marked_constant{{.*}} is skipped: data in code
 # CHECK-DAG: BOLT-INFO: _marked_patterns{{.*}} is skipped: no unwind information and no call to it
 # CHECK-DAG: BOLT-INFO: _never_entered{{.*}} is skipped: no unwind information and no call to it
-# CHECK:     BOLT-INFO: 8 out of 19 functions ({{.*}}% of the code) were optimized
+# CHECK:     BOLT-INFO: 9 out of 19 functions ({{.*}}% of the code) were optimized
 
 ## The entry point and what it calls, directly or not.
 # CODE:      <_from_unwind>:
@@ -59,7 +59,7 @@
 # RUN:   | FileCheck %s --check-prefix=NONE
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.none.bolt %}
 
-# NONE: BOLT-INFO: 3 out of 19 functions ({{.*}}% of the code) were optimized
+# NONE: BOLT-INFO: 4 out of 19 functions ({{.*}}% of the code) were optimized
 # NONE: BOLT-INFO:   15 functions ({{.*}}% of the code) are skipped: no unwind information
 
 ## Every symbol of a code section is a function, by the word of the user. It
@@ -69,7 +69,7 @@
 # RUN: llvm-objdump -d --no-show-raw-insn %t.all.bolt \
 # RUN:   | FileCheck %s --check-prefix=ALL-CODE
 
-# ALL:     BOLT-INFO: 17 out of 19 functions ({{.*}}% of the code) were optimized
+# ALL:     BOLT-INFO: 18 out of 19 functions ({{.*}}% of the code) were optimized
 # ALL-NOT: no call to it
 
 # ALL-CODE: <_patterns>:

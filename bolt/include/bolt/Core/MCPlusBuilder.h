@@ -1952,6 +1952,17 @@ public:
     return false;
   }
 
+  /// Create the instructions that set DestReg of \p Dispatch to the destination
+  /// in the entry number IndexReg of the jump table \p Table. An entry of the
+  /// table is 4 bytes long and holds the offset of the destination from the
+  /// table. No register other than DestReg and ScratchReg is modified.
+  virtual InstructionListType
+  createJumpTableDispatch(const JumpTableDispatch &Dispatch,
+                          const MCSymbol *Table, MCContext *Ctx) const {
+    llvm_unreachable("not implemented");
+    return InstructionListType();
+  }
+
   /// If \p Inst is a branch to the address in a register that has no other
   /// effect, return the register.
   virtual MCPhysReg getIndirectBranchReg(const MCInst &Inst) const {
