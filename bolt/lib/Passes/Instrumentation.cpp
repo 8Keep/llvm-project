@@ -719,34 +719,28 @@ void Instrumentation::createAuxiliaryFunctions(BinaryContext &BC) {
   createSimpleFunction("__bolt_instr_num_funcs_getter",
                        BC.MIB->createInstrNumFuncsGetter(BC.Ctx.get()));
 
-  if (BC.isELF()) {
-    if (BC.StartFunctionAddress) {
-      BinaryFunction *Start =
-          BC.getBinaryFunctionAtAddress(*BC.StartFunctionAddress);
-      assert(Start && "Entry point function not found");
-      const MCSymbol *StartSym = Start->getSymbol();
-      createSimpleFunction(
-          "__bolt_start_trampoline",
-          BC.MIB->createSymbolTrampoline(StartSym, BC.Ctx.get()));
-    }
-    if (BC.FiniFunctionAddress) {
-      BinaryFunction *Fini =
-          BC.getBinaryFunctionAtAddress(*BC.FiniFunctionAddress);
-      assert(Fini && "Finalization function not found");
-      const MCSymbol *FiniSym = Fini->getSymbol();
-      createSimpleFunction(
-          "__bolt_fini_trampoline",
-          BC.MIB->createSymbolTrampoline(FiniSym, BC.Ctx.get()));
-    } else {
-      // Create dummy return function for trampoline to avoid issues
-      // with unknown symbol in runtime library. E.g. for static PIE
-      // executable
-      createSimpleFunction("__bolt_fini_trampoline",
-                           BC.MIB->createReturnInstructionList(BC.Ctx.get()));
-    }
-    if (BC.isAArch64())
-      BC.MIB->createInstrCounterIncrFunc(BC);
+  if (BC.StartFunctionAddress) {
+    BinaryFunction *Start =
+        BC.getBinaryFunctionAtAddress(*BC.StartFunctionAddress);
+    assert(Start && "Entry point function not found");
+    createSimpleFunction(
+        "__bolt_start_trampoline",
+        BC.MIB->createSymbolTrampoline(Start->getSymbol(), BC.Ctx.get()));
   }
+  if (BC.FiniFunctionAddress) {
+    BinaryFunction *Fini =
+        BC.getBinaryFunctionAtAddress(*BC.FiniFunctionAddress);
+    assert(Fini && "Finalization function not found");
+    createSimpleFunction(
+        "__bolt_fini_trampoline",
+        BC.MIB->createSymbolTrampoline(Fini->getSymbol(), BC.Ctx.get()));
+  } else {
+    // The runtime refers to this symbol even without a finalizer in the input.
+    createSimpleFunction("__bolt_fini_trampoline",
+                         BC.MIB->createReturnInstructionList(BC.Ctx.get()));
+  }
+  if (BC.isAArch64())
+    BC.MIB->createInstrCounterIncrFunc(BC);
 }
 
 void Instrumentation::setupRuntimeLibrary(BinaryContext &BC) {
@@ -781,10 +775,7 @@ void Instrumentation::setupRuntimeLibrary(BinaryContext &BC) {
   BC.outs() << "BOLT-INSTRUMENTER: Profile will be saved to file "
             << opts::InstrumentationFilename << "\n";
 
-  InstrumentationRuntimeLibrary *RtLibrary =
-      static_cast<InstrumentationRuntimeLibrary *>(BC.getRuntimeLibrary());
-  assert(RtLibrary && "instrumentation runtime library object must be set");
-  RtLibrary->setSummary(std::move(Summary));
+  InstrumentationRuntimeLibrary::get(BC).setSummary(std::move(Summary));
 }
 } // namespace bolt
 } // namespace llvm
