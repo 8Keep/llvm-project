@@ -13,12 +13,14 @@
 //===----------------------------------------------------------------------===//
 
 #include "bolt/Profile/DataAggregator.h"
+#include "bolt/Rewrite/MachORewriteInstance.h"
 #include "bolt/Rewrite/MachOX86RewriteInstance.h"
 #include "bolt/Rewrite/RewriteInstance.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/Binary.h"
+#include "llvm/Object/MachOUniversal.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Errc.h"
 #include "llvm/Support/Error.h"
@@ -90,14 +92,26 @@ InputFilename2(
 
 static StringRef ToolName;
 
-[[noreturn]] static void fail(const Twine &Message) {
-  errs() << Message << '\n';
+/// Driver errors use stderr; Mach-O input diagnostics also go to the log file.
+[[noreturn]] static void fail(const Twine &Message, StringRef Source = ToolName,
+                              raw_ostream *Log = nullptr) {
+  errs() << Source << ": " << Message << '\n';
+  if (Log) {
+    *Log << Source << ": " << Message << '\n';
+    Log->flush();
+  }
   exit(1);
 }
 
-[[noreturn]] static void report_error(StringRef File, Error E) {
+[[noreturn]] static void failFile(StringRef File, const Twine &Message,
+                                  raw_ostream *Log = nullptr) {
+  fail("'" + File + "': " + Message, ToolName, Log);
+}
+
+[[noreturn]] static void report_error(StringRef File, Error E,
+                                      raw_ostream *Log = nullptr) {
   assert(E);
-  fail(ToolName + ": '" + File + "': " + toString(std::move(E)) + ".");
+  failFile(File, toString(std::move(E)) + ".", Log);
 }
 
 [[noreturn]] static void report_error(StringRef File, std::error_code EC) {
@@ -117,9 +131,9 @@ void perf2boltMode(int argc, char **argv) {
       "perf2bolt - BOLT data aggregator\n"
       "\nEXAMPLE: perf2bolt -p=perf.data executable -o data.fdata\n");
   if (!opts::InputDataFilename.empty())
-    fail(ToolName + ": unknown -data option.");
+    fail("unknown -data option.");
   if (opts::OutputFilename.empty())
-    fail(ToolName + ": expected -o=<output file> option.");
+    fail("expected -o=<output file> option.");
   opts::AggregateOnly = true;
   opts::ShowDensity = true;
 }
@@ -134,13 +148,13 @@ void boltDiffMode(int argc, char **argv) {
       "llvm-boltdiff - BOLT binary diff tool\n"
       "\nEXAMPLE: llvm-boltdiff -data=a.fdata -data2=b.fdata exec1 exec2\n");
   if (opts::InputDataFilename2.empty())
-    fail(ToolName + ": expected -data2=<filename> option.");
+    fail("expected -data2=<filename> option.");
   if (opts::InputDataFilename.empty())
-    fail(ToolName + ": expected -data=<filename> option.");
+    fail("expected -data=<filename> option.");
   if (opts::InputFilename2.empty())
-    fail(ToolName + ": expected second binary name.");
+    fail("expected second binary name.");
   if (opts::InputFilename.empty())
-    fail(ToolName + ": expected binary.");
+    fail("expected binary.");
   opts::DiffOnly = true;
 }
 
@@ -154,21 +168,42 @@ void boltMode(int argc, char **argv) {
                               "BOLT - Binary Optimization and Layout Tool\n");
 
   if (opts::OutputFilename.empty())
-    fail(ToolName + ": expected -o=<output file> option.");
+    fail("expected -o=<output file> option.");
 }
 
 static std::unique_ptr<RewriteInstanceBase>
 createRewriter(Binary &Bin, int Argc, char **Argv, StringRef ToolPath,
-               raw_ostream &Out, raw_ostream &Err) {
+               raw_ostream &Out, raw_ostream &Err, raw_ostream *Log) {
+  // Only Mach-O input diagnostics go to the requested log file as well.
   auto take = [&](auto Result) -> std::unique_ptr<RewriteInstanceBase> {
     if (!Result)
-      report_error(opts::InputFilename, Result.takeError());
+      report_error(opts::InputFilename, Result.takeError(), Log);
     return std::move(*Result);
   };
   if (auto *ELF = dyn_cast<ELFObjectFileBase>(&Bin))
     return take(RewriteInstance::create(ELF, Argc, Argv, ToolPath, Out, Err));
-  if (auto *MachO = dyn_cast<MachOObjectFile>(&Bin))
-    return take(MachOX86RewriteInstance::create(MachO, ToolPath, Out, Err));
+  if (auto *MachO = dyn_cast<MachOObjectFile>(&Bin)) {
+    if (opts::AggregateOnly)
+      failFile(opts::InputFilename,
+               "profiles of Mach-O files cannot be aggregated", Log);
+    if (!opts::InputFilename2.empty())
+      failFile(opts::InputFilename2, "unexpected second input file", Log);
+    if (!opts::PerfData.empty())
+      failFile(opts::InputFilename, "-p is not supported for Mach-O files",
+               Log);
+    if (!opts::ReportJSON.empty())
+      failFile(opts::InputFilename,
+               "--report-json is not supported for Mach-O files", Log);
+    // The x86-64 Mach-O rewriter has its own pipeline.
+    if (MachO->getArch() == Triple::x86_64)
+      return take(MachOX86RewriteInstance::create(MachO, ToolPath, Out, Err));
+    return take(MachORewriteInstance::create(MachO, ToolPath, Out, Err));
+  }
+  if (isa<MachOUniversalBinary>(&Bin))
+    failFile(opts::InputFilename,
+             "universal files are not supported. Extract "
+             "the arm64 part with lipo -thin arm64, if the file has one",
+             Log);
   report_error(opts::InputFilename, object_error::invalid_file_type);
 }
 
@@ -220,8 +255,8 @@ int main(int argc, char **argv) {
     LogFileStream = std::make_unique<raw_fd_ostream>(
         opts::LogFile, LogEC, sys::fs::OpenFlags::OF_None);
     if (LogEC)
-      fail("BOLT-ERROR: cannot open requested log file for writing: " +
-           LogEC.message());
+      fail("cannot open requested log file for writing: " + LogEC.message(),
+           "BOLT-ERROR");
     BOLTJournalOut = LogFileStream.get();
     BOLTJournalErr = LogFileStream.get();
   }
@@ -233,24 +268,27 @@ int main(int argc, char **argv) {
     if (Error E = BinaryOrErr.takeError())
       report_error(opts::InputFilename, std::move(E));
     Binary &Bin = *BinaryOrErr->getBinary();
+    raw_ostream *Log = isa<MachOObjectFile, MachOUniversalBinary>(&Bin)
+                           ? LogFileStream.get()
+                           : nullptr;
     std::unique_ptr<RewriteInstanceBase> RI = createRewriter(
-        Bin, argc, argv, ToolPath, *BOLTJournalOut, *BOLTJournalErr);
-    if ((opts::AggregateOnly || !opts::PerfData.empty()) &&
-        isa<ELFObjectFileBase>(&Bin)) {
+        Bin, argc, argv, ToolPath, *BOLTJournalOut, *BOLTJournalErr, Log);
+    if (opts::AggregateOnly || !opts::PerfData.empty()) {
+      // The factory rejects aggregation and perf data for non-ELF inputs.
       if (opts::AggregateOnly && !RI->getBinaryContext().isAArch64() &&
           opts::ArmSPE)
-        fail(ToolName + ": -spe is available only on AArch64.");
+        fail("-spe is available only on AArch64.");
       if (opts::PerfData.empty() && opts::AggregateOnly)
-        fail(ToolName + ": missing required -perfdata option.");
+        fail("missing required -perfdata option.");
       for (StringRef File : opts::PerfData)
         if (Error E = RI->setProfile(File))
           report_error(File, std::move(E));
     }
     if (!opts::InputDataFilename.empty())
       if (Error E = RI->setProfile(opts::InputDataFilename))
-        report_error(opts::InputDataFilename, std::move(E));
+        report_error(opts::InputDataFilename, std::move(E), Log);
     if (Error E = RI->run())
-      report_error(opts::InputFilename, std::move(E));
+      report_error(opts::InputFilename, std::move(E), Log);
 
     if (!opts::ReportJSON.empty() && isa<ELFObjectFileBase>(&Bin))
       if (Error E = static_cast<RewriteInstance &>(*RI).writeReportJSON(

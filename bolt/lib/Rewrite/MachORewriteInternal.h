@@ -1,0 +1,55 @@
+//===- MachORewriteInternal.h - Shared by the MachO rewriter ----*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Declarations that the source files of MachORewriteInstance share and that are
+// not members of the class: constants and helper functions.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef BOLT_LIB_REWRITE_MACHOREWRITEINTERNAL_H
+#define BOLT_LIB_REWRITE_MACHOREWRITEINTERNAL_H
+
+#include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/Twine.h"
+#include "llvm/Support/Error.h"
+#include <cstdint>
+#include <string>
+#include <system_error>
+
+namespace llvm {
+namespace bolt {
+
+/// The address space that the segments of an image can take. The new code
+/// refers to the code and the data of the image with fields of 32 bits: the
+/// exception tables to the type information relative to themselves, the
+/// unwind table to the code relative to the image.
+constexpr uint64_t MaxImageSize = 0x70000000;
+
+/// The rejection of the input or of the options by a step of
+/// MachORewriteInstance::run(). run() prints "BOLT-ERROR: " and the message to
+/// BOLT's output, which can be the file that --log-file names, and terminates
+/// llvm-bolt. run() also terminates llvm-bolt for a fatal error of BOLT, and
+/// returns every other error to its caller.
+class RejectionError : public ErrorInfo<RejectionError> {
+public:
+  static char ID;
+
+  explicit RejectionError(const Twine &Message) : Message(Message.str()) {}
+  void log(raw_ostream &OS) const override;
+  std::error_code convertToErrorCode() const override;
+
+private:
+  std::string Message;
+};
+
+// Defined in MachORewriteInstance.cpp.
+Error createRejection(const Twine &Message);
+} // namespace bolt
+} // namespace llvm
+
+#endif

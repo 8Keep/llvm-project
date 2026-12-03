@@ -55,17 +55,34 @@
 # REVERSED-NEXT:   movl $1003, %eax
 # REVERSED-NEXT:   retq
 
-
+## What the driver rejects for a Mach-O file, it rejects for this one, and
+## BOLT's output goes to the file that --log-file names.
+# RUN: not llvm-bolt %t.exe %t.exe -o %t.null 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=SECOND
+# RUN: not llvm-bolt %t.exe -p %t.missing -o %t.null 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=PERF
+# RUN: not llvm-bolt %t.exe -o %t.null --report-json=%t.json 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=REPORT
 # RUN: llvm-bolt %t.exe -o %t.logged --log-file=%t.log 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=QUIET --allow-empty
 # RUN: FileCheck %s --check-prefix=BOLT < %t.log
+# RUN: not llvm-bolt %t.exe -p %t.missing -o %t.null --log-file=%t.perf.log
+# RUN: FileCheck %s --check-prefix=PERF < %t.perf.log
+# RUN: not llvm-bolt %t.exe -o %t.null -instrument --log-file=%t.instr.log
+# RUN: FileCheck %s --check-prefix=INSTRUMENT-LOG < %t.instr.log
+## The file also has what llvm-bolt printed before it exited where it found an
+## error: here, an output file in a directory that does not exist.
 # RUN: rm -rf %t.dir
 # RUN: not llvm-bolt %t.exe -o %t.dir/out --log-file=%t.exit.log 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=CREATE
 # RUN: FileCheck %s --check-prefix=BOLT < %t.exit.log
 
+# SECOND: unexpected second input file
+# PERF: -p is not supported for Mach-O files
+# REPORT: --report-json is not supported for Mach-O files
 # QUIET-NOT: BOLT-INFO
 # QUIET-NOT: BOLT-WARNING
+# INSTRUMENT-LOG: instrumentation of x86-64 Mach-O files is not supported
 # CREATE: BOLT-ERROR: 'cannot create output object file'
 
 ## The counters of instrumented code have no place in the output.
