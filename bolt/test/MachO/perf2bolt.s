@@ -35,6 +35,9 @@
 # RUN: FileCheck %s --check-prefix=REJECTED < %t.rejected.log
 # RUN: not llvm-bolt %t.exe %t.exe -o %t.null --log-file=%t.second.log
 # RUN: FileCheck %s --check-prefix=SECOND < %t.second.log
+# RUN: not llvm-bolt %t.exe -o %t.null --log-file=%t.hook.log \
+# RUN:   --macho-instrument-posix-exit
+# RUN: FileCheck %s --check-prefix=HOOK < %t.hook.log
 # RUN: not llvm-bolt %t.exe -o %t.null --skip-funcs-file=%t.nolist 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=LIST -DOPTION=skip-funcs-file
 # RUN: not llvm-bolt %t.exe -o %t.null --print-only-file=%t.nolist 2>&1 \
@@ -52,6 +55,7 @@
 # DIRECTORY: BOLT-ERROR: -funcs-file: cannot read {{.*}}.dir: [[MSG]]
 # PIPE: BOLT-INFO: 0 out of 1 functions
 # REJECTED: BOLT-ERROR: -use-old-text is not supported for Mach-O files
+# HOOK: --macho-instrument-posix-exit requires --instrument
 # LOG: BOLT-INFO: 1 out of 1 functions
 # NOTE-NOT: GNU
 

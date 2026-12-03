@@ -75,12 +75,12 @@
 // RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{native-exit} %}
 
 // Stubs that load 32 bits of their pointers are not those of a linker:
-// nothing is redirected.
+// nothing is redirected, and no option is named that needs such a stub.
 // RUN: %python %S/Inputs/classic-stubs.py %t.lazy %t.w16 w16
 // REDEFINE: %{input} = %t.w16
 // RUN: %{bolt} && %{layout}
-// RUN: FileCheck %s --check-prefixes=RETURN-ONLY,WARN < %{input}.log
-// RUN: FileCheck %s --check-prefix=NOSTUB < %{input}.log
+// RUN: FileCheck %s --check-prefixes=RETURN-ONLY,WARN-DUMP < %{input}.log
+// RUN: FileCheck %s --check-prefixes=NOSTUB,NOPOSIX < %{input}.log
 
 // REDEFINE: %{input} = %t.gap
 // REDEFINE: %{hooked} = FileCheck %s --check-prefixes=STUB,ISLAND \
@@ -97,12 +97,18 @@
 // Only POSIX _exit: nothing is redirected, and nothing claims to be.
 // REDEFINE: %{input} = %t.posix
 // RUN: %{bolt} && %{layout}
-// RUN: FileCheck %s --check-prefixes=RETURN-ONLY,WARN < %{input}.log
+// RUN: FileCheck %s --check-prefixes=RETURN-ONLY,WARN-BOTH < %{input}.log
 // RUN: FileCheck %s --check-prefix=NOSTUB < %{input}.log
 // RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{verify} %{input}.instr && \
 // RUN:   rm -f %{input}.fdata && %{check} run 4 %{input}.out %{input}.instr _exit && \
 // RUN:   FileCheck %s --check-prefix=POSIX-OUT < %{input}.out && %{absent} && \
 // RUN:   %{check} run 0 %{input}.out %{input}.instr && %{calls} _leave:_tick=2 %}
+
+// The warning does not name an option that is in use.
+// RUN: %macho_bolt %{input} -instrument --instrumentation-file=%{input}.fdata -o %{input}.opted \
+// RUN:   --macho-instrument-posix-exit 2>&1 | \
+// RUN:   FileCheck %s --check-prefix=OPTED \
+// RUN:   --implicit-check-not='--macho-instrument-posix-exit'
 
 // atexit: the exit routine is registered first and runs last. The handler of
 // the program does not see the profile yet, and its two calls are in it.
@@ -129,9 +135,13 @@
 // SYMBOL: {{^[0-9a-f]+}} l {{.*}} __BOLT,__text __bolt_instr_exit_stub.0{{$}}
 // The warning is on the standard error, which is not buffered.
 // RETURN-ONLY-DAG: BOLT-INFO: Mach-O instrumentation: {{.*}}only runs when main returns
-// No line of such a run mentions a stub.
+// No line of such a run mentions a stub, and the warning of the first one
+// does not name the option for POSIX _exit.
 // NOSTUB-NOT: exit stub
-// WARN-DAG: BOLT-WARNING: Mach-O instrumentation: profiles are written only when main returns: no atexit import or exit() stub is usable, so exit() itself will not write a final profile{{$}}
+// NOPOSIX-NOT: macho-instrument-posix-exit
+// WARN-DUMP-DAG: BOLT-WARNING: Mach-O instrumentation: profiles are written only when main returns: no atexit import or exit() stub is usable, so exit() itself will not write a final profile{{$}}
+// WARN-BOTH-DAG: BOLT-WARNING: Mach-O instrumentation: profiles are written only when main returns: {{.*}} will not write a final profile. --macho-instrument-posix-exit also writes one at _exit(); do not use it if a signal handler or a vfork child before exec calls _exit(){{$}}
+// OPTED: BOLT-WARNING: Mach-O instrumentation: profiles are written only when main returns, or the image calls _exit() through a redirected stub: {{.*}} exit() itself will not write a final profile{{$}}
 // CLASSIC: <__stubs>:
 // CLASSIC-NEXT: nop
 // CLASSIC-NEXT: ldr x16, 0x

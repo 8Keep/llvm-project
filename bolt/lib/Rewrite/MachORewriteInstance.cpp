@@ -188,10 +188,13 @@ MachORewriteInstance::create(object::MachOObjectFile *InputFile,
 StringRef MachORewriteInstance::findOwnOptionOnCommandLine() {
   // Every option that only this rewriter reads. The order decides which
   // of several the caller names.
-  const cl::Option *const Options[] = {
-      &opts::MachOInstrumentPartial,      &opts::MachOAllowSectionless,
-      &opts::MachOIndirectTargetsReadX16, &opts::MachOKeepUUID,
-      &opts::MachONoUnwindFunctions,      &opts::MachOReuseUnwindEntries};
+  const cl::Option *const Options[] = {&opts::MachOInstrumentPosixExit,
+                                       &opts::MachOInstrumentPartial,
+                                       &opts::MachOAllowSectionless,
+                                       &opts::MachOIndirectTargetsReadX16,
+                                       &opts::MachOKeepUUID,
+                                       &opts::MachONoUnwindFunctions,
+                                       &opts::MachOReuseUnwindEntries};
   for (const cl::Option *Option : Options)
     if (Option->getNumOccurrences())
       return Option->ArgStr;

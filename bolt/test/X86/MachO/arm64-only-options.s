@@ -23,9 +23,9 @@
 # RUN: %{macho} -instrument --macho-instrument-partial 2>&1 \
 # RUN:   | FileCheck %s -DOPTION=macho-instrument-partial
 ## For a Mach-O file the line is in the file that --log-file names too.
-# RUN: %{macho} --macho-keep-uuid --log-file=%t.log 2>&1 \
-# RUN:   | FileCheck %s -DOPTION=macho-keep-uuid
-# RUN: FileCheck %s -DOPTION=macho-keep-uuid < %t.log
+# RUN: %{macho} --macho-instrument-posix-exit --log-file=%t.log 2>&1 \
+# RUN:   | FileCheck %s -DOPTION=macho-instrument-posix-exit
+# RUN: FileCheck %s -DOPTION=macho-instrument-posix-exit < %t.log
 
 # RUN: not ls %t.out
 

@@ -42,9 +42,16 @@ bool isSystemLibrary(StringRef InstallName) {
 
 /// The functions through which the exit routine is registered or before which
 /// it is called, and the function of dyld that binds a lazy pointer.
-enum class SymbolKind : uint8_t { None, AtExit, CxaAtExit, Exit, Binder };
+enum class SymbolKind : uint8_t {
+  None,
+  AtExit,
+  CxaAtExit,
+  Exit,
+  PosixExit,
+  Binder
+};
 
-SymbolKind getSymbolKind(StringRef SymbolName) {
+SymbolKind getSymbolKind(StringRef SymbolName, bool IncludePosixExit) {
   if (SymbolName == "_atexit")
     return SymbolKind::AtExit;
   if (SymbolName == "___cxa_atexit")
@@ -53,6 +60,8 @@ SymbolKind getSymbolKind(StringRef SymbolName) {
   // ends the process without running anything.
   if (SymbolName == "_exit")
     return SymbolKind::Exit;
+  if (SymbolName == "__exit" && IncludePosixExit)
+    return SymbolKind::PosixExit;
   if (SymbolName == "dyld_stub_binder")
     return SymbolKind::Binder;
   return SymbolKind::None;
@@ -120,6 +129,8 @@ class ImportFinder {
 
   object::MachOObjectFile &Obj;
   ExitHookPlan &Plan;
+  /// Look for the stubs of _exit() as well.
+  const bool IncludePosixExit;
   StringRef Data;
   MachO::symtab_command Symtab;
   MachO::dysymtab_command Dysymtab;
@@ -130,20 +141,26 @@ class ImportFinder {
   /// Install names by library ordinal - 1.
   std::vector<StringRef> Libraries;
   std::vector<Candidate> Candidates;
-  /// Addresses that dyld binds to exit() of the system library.
+  /// Addresses that dyld binds to exit() and to _exit() of the system
+  /// library.
   std::vector<uint64_t> ExitBinds;
+  std::vector<uint64_t> PosixExitBinds;
   bool FoundRegistration = false;
   bool FoundExitStub = false;
-  /// The notes of the plan about exit().
+  bool FoundPosixExitStub = false;
+  /// The notes of the plan about exit() and about _exit().
   std::vector<std::string> ExitNotes;
+  std::vector<std::string> PosixExitNotes;
 
-  /// Notes about exit() become those of the plan, all others are those of the
-  /// import. What is wrong with the binder is said for the stub that needs
-  /// it.
+  /// Notes about exit() and _exit() become those of the plan, all others are
+  /// those of the import. A problem with the binder is reported for the stub
+  /// that needs it.
   void note(const Twine &Message, SymbolKind Kind = SymbolKind::None) {
     if (Kind == SymbolKind::Binder)
       return;
-    (Kind == SymbolKind::Exit ? ExitNotes : Plan.Import.Notes)
+    (Kind == SymbolKind::Exit        ? ExitNotes
+     : Kind == SymbolKind::PosixExit ? PosixExitNotes
+                                     : Plan.Import.Notes)
         .push_back(Message.str());
   }
 
@@ -196,9 +213,10 @@ class ImportFinder {
   void selectExitStubs(SymbolKind Kind);
 
 public:
-  ImportFinder(object::MachOObjectFile &Obj, ExitHookPlan &Plan)
-      : Obj(Obj), Plan(Plan), Data(Obj.getData()),
-        Symtab(Obj.getSymtabLoadCommand()),
+  ImportFinder(object::MachOObjectFile &Obj, ExitHookPlan &Plan,
+               bool IncludePosixExit)
+      : Obj(Obj), Plan(Plan), IncludePosixExit(IncludePosixExit),
+        Data(Obj.getData()), Symtab(Obj.getSymtabLoadCommand()),
         Dysymtab(Obj.getDysymtabLoadCommand()) {}
 
   void run();
@@ -561,7 +579,7 @@ void ImportFinder::addCandidates(const Section &Sec) {
     if (!Sym)
       continue;
     Candidate C;
-    C.Kind = getSymbolKind(Sym->Name);
+    C.Kind = getSymbolKind(Sym->Name, IncludePosixExit);
     if (C.Kind == SymbolKind::None)
       continue;
     const bool IsStub = Sec.Type == MachO::S_SYMBOL_STUBS;
@@ -571,6 +589,8 @@ void ImportFinder::addCandidates(const Section &Sec) {
         continue;
     } else if (C.Kind == SymbolKind::Exit) {
       FoundExitStub |= IsStub;
+    } else if (C.Kind == SymbolKind::PosixExit) {
+      FoundPosixExitStub |= IsStub;
     } else {
       FoundRegistration = true;
     }
@@ -648,6 +668,8 @@ void ImportFinder::recordFixup(uint64_t Address, FixupKind Kind,
       isSystemOrdinal(Ordinal)) {
     if (SymbolName == "_exit")
       ExitBinds.push_back(Address);
+    else if (SymbolName == "__exit" && IncludePosixExit)
+      PosixExitBinds.push_back(Address);
   }
   for (Candidate &C : Candidates) {
     // Fixups are at least 4 bytes apart.
@@ -840,9 +862,11 @@ void ImportFinder::selectImport() {
   Import.Section = Best->Sec->Name;
 }
 
-/// Find the stubs of exit() that can be redirected to wrappers.
+/// Find the stubs of exit(), or of _exit(), that can be redirected to
+/// wrappers.
 void ImportFinder::selectExitStubs(SymbolKind Kind) {
-  const StringRef Name = "_exit";
+  const bool IsPosix = Kind == SymbolKind::PosixExit;
+  const StringRef Name = IsPosix ? "__exit" : "_exit";
   size_t NumStubs = 0;
   for (const Candidate &C : Candidates) {
     if (C.Kind != Kind || C.Access != ImportAccess::Stub || !isBound(C))
@@ -865,6 +889,7 @@ void ImportFinder::selectExitStubs(SymbolKind Kind) {
     Stub.IsLazy = C.IsBoundLazily;
     Stub.Section = C.Sec->Name;
     Stub.PointerSection = C.PointerSec->Name;
+    Stub.Kind = IsPosix ? ExitStubKind::PosixExit : ExitStubKind::Exit;
     Stub.Symbol = C.Symbol.str();
     Plan.ExitStubs.push_back(std::move(Stub));
     ++NumStubs;
@@ -872,7 +897,7 @@ void ImportFinder::selectExitStubs(SymbolKind Kind) {
 
   // The pointers to the function that are not those of the stubs: the image
   // can call the function through them without a stub.
-  std::vector<uint64_t> Pointers = ExitBinds;
+  std::vector<uint64_t> Pointers = IsPosix ? PosixExitBinds : ExitBinds;
   for (const Candidate &C : Candidates)
     if (C.Kind == Kind && C.Access == ImportAccess::NonLazyPointer)
       Pointers.push_back(C.Address);
@@ -885,7 +910,7 @@ void ImportFinder::selectExitStubs(SymbolKind Kind) {
   });
 
   if (NumStubs == 0) {
-    if (!FoundExitStub)
+    if (!(IsPosix ? FoundPosixExitStub : FoundExitStub))
       note("the image has no stub for " + Name +
                (Pointers.empty() ? ""
                                  : ", only pointers to it: nothing can be "
@@ -906,28 +931,35 @@ void ImportFinder::run() {
     return;
   for (const Section &Sec : Sections)
     addCandidates(Sec);
-  if (!Candidates.empty())
+  // Pointers to _exit() that are not symbol pointers are only known from the
+  // bind information.
+  if (!Candidates.empty() || IncludePosixExit)
     readBindInformation();
 
   // A registered exit routine also runs when the image calls exit() through a
   // stub, so the stubs of exit() are only used without a registration.
+  // _exit() does not run a registered exit routine.
   selectImport();
   if (Plan.Import.isUsable())
     Plan.Mode = ExitHookMode::Registration;
   else
     selectExitStubs(SymbolKind::Exit);
+  if (IncludePosixExit)
+    selectExitStubs(SymbolKind::PosixExit);
   if (!Plan.Import.isUsable()) {
     if (!Plan.ExitStubs.empty())
       Plan.Mode = ExitHookMode::ExitWrappers;
     Plan.Notes = std::move(ExitNotes);
   }
+  llvm::append_range(Plan.Notes, PosixExitNotes);
 }
 
 } // namespace
 
-ExitHookPlan macho_hooks::planExitHook(object::MachOObjectFile &Obj) {
+ExitHookPlan macho_hooks::planExitHook(object::MachOObjectFile &Obj,
+                                       bool IncludePosixExit) {
   ExitHookPlan Plan;
-  ImportFinder(Obj, Plan).run();
+  ImportFinder(Obj, Plan, IncludePosixExit).run();
   return Plan;
 }
 
@@ -970,16 +1002,32 @@ std::string ExitHookPlan::describe() const {
            First->Section;
   };
   const std::string Exit = List(ExitStubKind::Exit);
+  const std::string PosixExit = List(ExitStubKind::PosixExit);
 
   std::string Message = Import.describe();
   if (Mode == ExitHookMode::ExitWrappers) {
     Message = "the exit routine of the runtime runs when main returns, and "
               "when the image calls ";
-    Message += "exit() through " + Exit +
-               ", not when another image or the system calls exit() or the "
-               "image calls it through a pointer";
+    if (PosixExit.empty())
+      Message += "exit() through " + Exit +
+                 ", not when another image or the system calls exit() or the "
+                 "image calls it through a pointer";
+    else if (Exit.empty())
+      Message += "_exit() through " + PosixExit +
+                 ", not when the program calls exit(), another image calls "
+                 "_exit() or the image calls it through a pointer";
+    else
+      Message += "exit() through " + Exit + " and _exit() through " +
+                 PosixExit +
+                 ", not when another image or the system calls them or the "
+                 "image calls them through a pointer";
     for (const std::string &Note : Import.Notes)
       Message += "; " + Note;
+  } else if (Mode == ExitHookMode::Registration && !PosixExit.empty()) {
+    Message += ", and it runs when the image calls _exit() through " +
+               PosixExit +
+               ", not when another image calls _exit() or the image calls it "
+               "through a pointer";
   }
   for (const std::string &Note : Notes)
     Message += "; " + Note;
