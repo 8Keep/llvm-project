@@ -37,11 +37,12 @@ namespace bolt {
 /// parse() reads the header and the call sites. A table that is not
 /// well-formed is still read as far as its bytes can be read: a value that
 /// is cut off by the end of the data reads as zero. The actions are read by
-/// the user of the table, one record at a time with readAction().
+/// the user of the table, one record at a time with readAction(), or all of
+/// them with their checks by checkWellFormed().
 ///
 /// The table does not copy the data that it is read from. readAction(),
-/// getTypeFilter() and getTypeEntry() read it, so it has to outlive the
-/// table.
+/// getTypeFilter(), getTypeEntry() and checkWellFormed() read it, so it has
+/// to outlive the table.
 class LSDATable {
 public:
   struct CallSite {
@@ -75,8 +76,8 @@ public:
   /// table keeps referring to the bytes of \p Data.
   ///
   /// Fail if the base of the landing pads has an encoding that cannot be read.
-  /// getCallSiteTableError() reports an incomplete call site table;
-  /// getTypeEntry() reports an unsupported type encoding.
+  /// The other defects of a table are reported by checkCallSites(),
+  /// checkWellFormed(), getCallSiteTableError() and getTypeEntry().
   static Expected<LSDATable> parse(const DWARFDataExtractor &Data,
                                    uint64_t Offset, uint64_t DataAddress,
                                    uint64_t FunctionAddress);
@@ -137,10 +138,28 @@ public:
   /// std::nullopt if the encoding of the types cannot be read.
   std::optional<uint64_t> getTypeEntry(uint64_t Index) const;
 
+  /// Return success if the header and the call sites can be read: they are
+  /// inside the data, no call site record crosses the end of the call site
+  /// table, and the call sites are in address order and do not overlap.
+  /// Otherwise return the first defect. The actions and the types are not
+  /// checked.
+  Error checkCallSites() const;
+
+  /// Follow the lists of actions of all call sites. Return success if
+  /// checkCallSites() does and the other parts of the table are inside the data
+  /// and consistent: every list of actions is in the action table and has an
+  /// end, and every type index refers to an entry between the action table and
+  /// the end of the table of types. Otherwise return the first defect. On
+  /// success set \p MaxTypeIndex, if it is given, to the largest type index
+  /// that an action or a list of type indices has.
+  Error checkWellFormed(uint64_t *MaxTypeIndex = nullptr) const;
+
 private:
   LSDATable(const DWARFDataExtractor &Data, uint64_t DataAddress)
       : Data(Data), DataAddress(DataAddress) {}
 
+  void noteDefect(const Twine &Message);
+  void noteCallSiteDefect(const Twine &Message);
   void readCallSites(uint64_t Offset);
 
   DWARFDataExtractor Data;
@@ -158,6 +177,8 @@ private:
   uint64_t TypeTableStart{0};
   std::vector<CallSite> CallSites;
   std::string CallSiteTableError;
+  std::string CallSiteDefect;
+  std::string Defect;
 };
 
 } // namespace bolt

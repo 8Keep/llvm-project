@@ -33,6 +33,20 @@ Expected<LSDATable> parse(const std::vector<uint8_t> &Bytes,
 Expected<LSDATable> parse(std::vector<uint8_t> &&Bytes,
                           uint64_t Offset = TableOffset) = delete;
 
+std::string defectOf(const std::vector<uint8_t> &Bytes) {
+  Expected<LSDATable> Table = parse(Bytes);
+  if (!Table)
+    return "parse: " + toString(Table.takeError());
+  return toString(Table->checkWellFormed());
+}
+
+std::string callSiteDefectOf(const std::vector<uint8_t> &Bytes) {
+  Expected<LSDATable> Table = parse(Bytes);
+  if (!Table)
+    return "parse: " + toString(Table.takeError());
+  return toString(Table->checkCallSites());
+}
+
 /// A table with three call sites, two lists of actions, two types that are
 /// relative to their entries, and one list of type indices.
 std::vector<uint8_t> getTable() {
@@ -63,6 +77,11 @@ TEST(LSDATable, WellFormed) {
   Expected<LSDATable> TableOrErr = parse(Bytes);
   ASSERT_TRUE(static_cast<bool>(TableOrErr));
   const LSDATable &Table = *TableOrErr;
+  EXPECT_EQ(toString(Table.checkCallSites()), "");
+  uint64_t MaxTypeIndex = 0;
+  EXPECT_EQ(toString(Table.checkWellFormed(&MaxTypeIndex)), "");
+  EXPECT_EQ(MaxTypeIndex, 2u);
+
   EXPECT_EQ(Table.getLPStartEncoding(), dwarf::DW_EH_PE_omit);
   EXPECT_EQ(Table.getLPStart(), FunctionAddress);
   EXPECT_EQ(Table.getTTypeEncoding(), 0x9b);
@@ -134,6 +153,9 @@ TEST(LSDATable, LandingPadBaseAndFixedSizeCallSites) {
   Expected<LSDATable> TableOrErr = parse(Bytes);
   ASSERT_TRUE(static_cast<bool>(TableOrErr));
   const LSDATable &Table = *TableOrErr;
+  uint64_t MaxTypeIndex = 7;
+  EXPECT_EQ(toString(Table.checkWellFormed(&MaxTypeIndex)), "");
+  EXPECT_EQ(MaxTypeIndex, 0u);
   EXPECT_EQ(Table.getLPStart(), 0x500000u);
   EXPECT_EQ(Table.getTTypeEncoding(), dwarf::DW_EH_PE_omit);
   ArrayRef<LSDATable::CallSite> CallSites = Table.getCallSites();
@@ -149,17 +171,24 @@ TEST(LSDATable, LandingPadBaseAndFixedSizeCallSites) {
 TEST(LSDATable, UnsupportedLandingPadBase) {
   std::vector<uint8_t> Bytes = getTable();
   Bytes[4] = dwarf::DW_EH_PE_aligned;
-  Expected<LSDATable> Table = parse(Bytes);
-  ASSERT_FALSE(static_cast<bool>(Table));
-  EXPECT_EQ(toString(Table.takeError()), "unsupported LPStartEncoding: 80");
+  EXPECT_EQ(defectOf(Bytes), "parse: unsupported LPStartEncoding: 80");
 }
 
 TEST(LSDATable, CutOff) {
   std::vector<uint8_t> Bytes = getTable();
+  EXPECT_EQ(defectOf({0xcc, 0xcc, 0xcc, 0xcc, 0xff, 0xff}),
+            "the data ends in the header");
+  Expected<LSDATable> Table = parse(Bytes, Bytes.size());
+  ASSERT_TRUE(static_cast<bool>(Table));
+  EXPECT_EQ(toString(Table->checkWellFormed()),
+            "the table is outside of its section");
+
   // The data ends in the second call site.
   Bytes.resize(15);
-  Expected<LSDATable> Table = parse(Bytes);
+  Table = parse(Bytes);
   ASSERT_TRUE(static_cast<bool>(Table));
+  EXPECT_EQ(toString(Table->checkWellFormed()),
+            "the table of types is outside of the section");
   EXPECT_EQ(Table->getCallSites().size(), 2u);
   EXPECT_EQ(Table->getCallSiteTableError(),
             "the call site table cannot be read to its end");
@@ -167,11 +196,110 @@ TEST(LSDATable, CutOff) {
 
 TEST(LSDATable, CallSiteDefects) {
   std::vector<uint8_t> Bytes = getTable();
+  Bytes[13] = 0x08; // The second range starts in the first one.
+  EXPECT_EQ(defectOf(Bytes), "the call sites overlap or are out of order");
+  EXPECT_EQ(callSiteDefectOf(Bytes),
+            "the call sites overlap or are out of order");
+
+  Bytes = getTable();
+  Bytes[8] = 12; // The table ends in the last record.
+  EXPECT_EQ(defectOf(Bytes),
+            "a call site crosses the end of the call site table");
+
+  Bytes = getTable();
+  Bytes[8] = 60;
+  EXPECT_EQ(defectOf(Bytes), "the call site table is outside of the section");
+
+  Bytes = getTable();
   Bytes[7] = 0x05;
   Expected<LSDATable> Table = parse(Bytes);
   ASSERT_TRUE(static_cast<bool>(Table));
   EXPECT_TRUE(Table->getCallSites().empty());
   EXPECT_EQ(Table->getCallSiteTableError(), "unsupported CallSiteEncoding: 5");
+  EXPECT_EQ(toString(Table->checkWellFormed()),
+            "unsupported CallSiteEncoding: 5");
+}
+
+TEST(LSDATable, ActionDefects) {
+  std::vector<uint8_t> Bytes = getTable();
+  Bytes[12] = 17; // The first call site refers to the table of types.
+  EXPECT_EQ(defectOf(Bytes),
+            "a call site refers to an action outside of the action table");
+  EXPECT_EQ(callSiteDefectOf(Bytes), "");
+
+  Bytes = getTable();
+  Bytes[25] = 0x7e; // The record at 24 is followed by the one at 23.
+  EXPECT_EQ(defectOf(Bytes), "");
+  Bytes[25] = 0x7f; // The record at 24 is followed by itself.
+  EXPECT_EQ(defectOf(Bytes), "a list of actions has no end");
+
+  // Two call sites can have the same list of actions, or the end of it.
+  Bytes = getTable();
+  Bytes[21] = 1; // The third call site has the list of the first one.
+  EXPECT_EQ(defectOf(Bytes), "");
+  Bytes[21] = 3; // The third call site has the record at 24.
+  EXPECT_EQ(defectOf(Bytes), "");
+
+  // The largest type index is stored only for a table that is well-formed: a
+  // failure leaves the value of the caller as it was.
+  Bytes = getTable();
+  Bytes[25] = 0x7f;
+  Expected<LSDATable> Table = parse(Bytes);
+  ASSERT_TRUE(static_cast<bool>(Table));
+  uint64_t MaxTypeIndex = 7;
+  EXPECT_EQ(toString(Table->checkWellFormed(&MaxTypeIndex)),
+            "a list of actions has no end");
+  EXPECT_EQ(MaxTypeIndex, 7u);
+
+  Bytes = getTable();
+  Bytes[5] = dwarf::DW_EH_PE_omit;
+  Bytes.erase(Bytes.begin() + 6);
+  EXPECT_EQ(defectOf(Bytes), "an action without a table of types");
+}
+
+TEST(LSDATable, TypeDefects) {
+  std::vector<uint8_t> Bytes = getTable();
+  Bytes[24] = 3; // Two entries fit between the actions and the end.
+  EXPECT_EQ(defectOf(Bytes),
+            "a type index refers to an entry outside of the table of types");
+  EXPECT_EQ(callSiteDefectOf(Bytes), "");
+
+  // The defects of the types do not hide those of the call sites.
+  Bytes[5] = dwarf::DW_EH_PE_uleb128;
+  Bytes[8] = 12;
+  EXPECT_EQ(defectOf(Bytes), "unsupported encoding of the types");
+  EXPECT_EQ(callSiteDefectOf(Bytes),
+            "a call site crosses the end of the call site table");
+
+  Bytes = getTable();
+  Bytes[39] = 9;
+  EXPECT_EQ(defectOf(Bytes),
+            "a type index refers to an entry outside of the table of types");
+
+  Bytes = getTable();
+  Bytes[40] = 1; // The list of type indices has no end.
+  EXPECT_EQ(defectOf(Bytes), "a list of type indices has no end");
+
+  Bytes = getTable();
+  Bytes[26] = 0x7b; // The list starts after the data.
+  EXPECT_EQ(defectOf(Bytes),
+            "a list of type indices is outside of the section");
+
+  Bytes = getTable();
+  Bytes[5] = dwarf::DW_EH_PE_uleb128;
+  Expected<LSDATable> Table = parse(Bytes);
+  ASSERT_TRUE(static_cast<bool>(Table));
+  EXPECT_EQ(toString(Table->checkWellFormed()),
+            "unsupported encoding of the types");
+  EXPECT_EQ(Table->getTypeEntry(1), std::nullopt);
+
+  Bytes = getTable();
+  Bytes[5] = dwarf::DW_EH_PE_datarel | dwarf::DW_EH_PE_sdata4;
+  Table = parse(Bytes);
+  ASSERT_TRUE(static_cast<bool>(Table));
+  EXPECT_EQ(toString(Table->checkWellFormed()),
+            "unsupported encoding of the types");
+  EXPECT_EQ(Table->getTypeEntry(1), std::nullopt);
 }
 
 } // namespace
