@@ -42,6 +42,11 @@ extern cl::opt<JumpTableSupportLevel> JumpTables;
 
 } // namespace opts
 
+std::string
+InstrumentationRuntimeLibrary::getRuntimePath(StringRef ToolPath) const {
+  return getLibPath(ToolPath, opts::RuntimeInstrumentationLib);
+}
+
 Error InstrumentationRuntimeLibrary::adjustCommandLineOptions(
     const BinaryContext &BC) const {
   // Instrumented functions are larger than those of the input: they have to
@@ -185,9 +190,14 @@ void InstrumentationRuntimeLibrary::emitBinary(BinaryContext &BC,
 void InstrumentationRuntimeLibrary::link(
     BinaryContext &BC, StringRef ToolPath, BOLTLinker &Linker,
     BOLTLinker::SectionsMapper MapSections) {
-  std::string LibPath = getLibPath(ToolPath, opts::RuntimeInstrumentationLib);
+  std::string LibPath = getRuntimePath(ToolPath);
   loadLibrary(LibPath, Linker, MapSections);
+  resolveEntryHooks(LibPath, Linker);
+  emitTablesAsELFNote(BC);
+}
 
+void InstrumentationRuntimeLibrary::resolveEntryHooks(StringRef LibPath,
+                                                      BOLTLinker &Linker) {
   std::optional<BOLTLinker::SymbolInfo> FiniSymInfo =
       Linker.lookupSymbolInfo("__bolt_instr_fini");
   if (!FiniSymInfo) {
@@ -217,8 +227,6 @@ void InstrumentationRuntimeLibrary::link(
   const uint64_t ClearSymAddress = ClearSymInfo ? ClearSymInfo->Address : 0;
   outs() << "BOLT-INFO: clear procedure is 0x"
          << Twine::utohexstr(ClearSymAddress) << "\n";
-
-  emitTablesAsELFNote(BC);
 }
 
 std::string InstrumentationRuntimeLibrary::buildTables(BinaryContext &BC) {

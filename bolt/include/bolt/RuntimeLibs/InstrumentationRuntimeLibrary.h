@@ -14,6 +14,7 @@
 #ifndef BOLT_RUNTIMELIBS_INSTRUMENTATION_RUNTIME_LIBRARY_H
 #define BOLT_RUNTIMELIBS_INSTRUMENTATION_RUNTIME_LIBRARY_H
 
+#include "bolt/Core/BinaryContext.h"
 #include "bolt/Passes/InstrumentationSummary.h"
 #include "bolt/RuntimeLibs/RuntimeLibrary.h"
 #include <memory>
@@ -23,6 +24,14 @@ namespace bolt {
 
 class InstrumentationRuntimeLibrary : public RuntimeLibrary {
 public:
+  /// The runtime installed by the rewriter when instrumentation is requested.
+  static InstrumentationRuntimeLibrary &get(BinaryContext &BC) {
+    assert(BC.getRuntimeLibrary() &&
+           "instrumentation runtime library must be set");
+    return static_cast<InstrumentationRuntimeLibrary &>(
+        *BC.getRuntimeLibrary());
+  }
+
   void setSummary(std::unique_ptr<InstrumentationSummary> &&S) {
     Summary.swap(S);
   }
@@ -38,7 +47,12 @@ public:
   void link(BinaryContext &BC, StringRef ToolPath, BOLTLinker &Linker,
             BOLTLinker::SectionsMapper MapSections) override;
 
+  /// Return the path of the archive of the runtime.
+  std::string getRuntimePath(StringRef ToolPath) const;
+
 private:
+  void resolveEntryHooks(StringRef LibPath, BOLTLinker &Linker);
+
   std::string buildTables(BinaryContext &BC);
 
   /// Create a non-allocatable ELF section with read-only tables necessary for
