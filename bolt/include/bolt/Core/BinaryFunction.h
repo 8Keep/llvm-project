@@ -136,6 +136,18 @@ inline raw_ostream &operator<<(raw_ostream &OS,
 /// or the main fragment.
 class BinaryFunction {
 public:
+  /// A copy of a read-only constant that is emitted next to the code of the
+  /// function, for instructions that have to reach the constant with a short
+  /// PC-relative offset.
+  struct LiteralCopy {
+    /// Address of the constant in the input.
+    uint64_t Address;
+    /// Size of the constant, which is also its alignment.
+    uint8_t Size;
+    /// Symbol that the instructions of the function refer to.
+    MCSymbol *Symbol;
+  };
+
   enum class State : char {
     Empty = 0,     /// Function body is empty.
     Disassembled,  /// Function have been disassembled.
@@ -601,6 +613,14 @@ private:
   /// entry of the unwind table of a Mach-O image. Functions with different
   /// values are not unwound the same way.
   uint64_t UnwindInfoKey{0};
+
+  /// Copies of constants that are emitted with the function. Few functions
+  /// have any.
+  struct LiteralCopyInfo {
+    std::vector<LiteralCopy> Copies;
+    DenseMap<const MCSymbol *, unsigned> Symbols;
+  };
+  std::unique_ptr<LiteralCopyInfo> LiteralCopies;
 
   /// Each function fragment may have another fragment containing all landing
   /// pads for it. If that's the case, the LP fragment will be stored in the
@@ -2333,6 +2353,35 @@ public:
   /// return its address.
   std::optional<uint64_t> getIslandInRange(uint64_t StartOffset,
                                            uint64_t EndOffset) const;
+
+  /// Return the symbol for a copy of the \p Size bytes at \p Address.
+  MCSymbol *getOrCreateLiteralCopy(uint64_t Address, uint8_t Size);
+
+  /// Return the copy of a constant that \p Symbol refers to, if any.
+  const LiteralCopy *getLiteralCopy(const MCSymbol *Symbol) const {
+    if (!LiteralCopies)
+      return nullptr;
+    auto It = LiteralCopies->Symbols.find(Symbol);
+    return It == LiteralCopies->Symbols.end()
+               ? nullptr
+               : &LiteralCopies->Copies[It->second];
+  }
+
+  bool hasLiteralCopies() const { return LiteralCopies != nullptr; }
+
+  /// Return the copies of constants that the code of \p FF loads, in the
+  /// order in which they are emitted after it.
+  SmallVector<const LiteralCopy *, 4>
+  getLiteralCopies(const FunctionFragment &FF) const;
+
+  /// Return the offset of the end of the copies of constants of \p FF if
+  /// they are emitted at \p Offset of a section.
+  uint64_t layoutLiteralCopies(const FunctionFragment &FF,
+                               uint64_t Offset) const {
+    for (const LiteralCopy *Literal : getLiteralCopies(FF))
+      Offset = alignTo(Offset, Literal->Size) + Literal->Size;
+    return Offset;
+  }
 
   uint64_t getUnwindInfoKey() const { return UnwindInfoKey; }
 

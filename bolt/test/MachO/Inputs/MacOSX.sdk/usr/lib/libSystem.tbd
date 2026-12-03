@@ -10,5 +10,6 @@ exports:
     symbols:      [ _puts ]
   - targets:      [ arm64-macos ]
     symbols:      [ __tlv_bootstrap, _exit, _printf, _puts,
-                    __Unwind_Resume, ___gcc_personality_v0, _abort ]
+                    __Unwind_Resume, ___gcc_personality_v0, _abort,
+                    _mprotect ]
 ...

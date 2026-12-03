@@ -768,8 +768,8 @@ public:
     return materializeAddress(Target, Ctx, Reg, Addend);
   }
 
-  InstructionListType createAdrpLdr(const MCInst &LDRInst,
-                                    MCContext *Ctx) const override {
+  InstructionListType createAdrpLdr(const MCInst &LDRInst, MCContext *Ctx,
+                                    unsigned Alignment) const override {
     assert(isLoadLiteralGPR(LDRInst) &&
            "LDR (literal) or LDRSW (literal) expected");
     assert(LDRInst.getOperand(0).isReg() &&
@@ -803,6 +803,17 @@ public:
     const MCSymbol *Target = getTargetSymbol(LDRInst, 1);
     assert(Target && "missing target symbol in LDR instruction");
     const int64_t Addend = getTargetAddend(LDRInst, 1);
+
+    if (Alignment < (OpCode == AArch64::LDRXui ? 8u : 4u)) {
+      InstructionListType Insts =
+          materializeAddress(Target, Ctx, AddrReg, Addend);
+      MCInst &Load = Insts.emplace_back();
+      Load.setOpcode(OpCode);
+      Load.addOperand(MCOperand::createReg(DataReg));
+      Load.addOperand(MCOperand::createReg(AddrReg));
+      Load.addOperand(MCOperand::createImm(0));
+      return Insts;
+    }
 
     InstructionListType Insts(2);
     Insts[0].setOpcode(AArch64::ADRP);

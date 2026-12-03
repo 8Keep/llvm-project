@@ -1863,8 +1863,15 @@ public:
   ///
   ///     adrp x0, PageBase(label)
   ///     ldr  x0, [x0, PageOffset(label)]
+  ///
+  ///
+  /// The offset of such a load is a multiple of the size of the loaded value.
+  /// If the address of the label is not known to be a multiple of that size, as
+  /// given by \p Alignment, the load is preceded by an instruction that adds
+  /// the offset to the register.
   virtual InstructionListType createAdrpLdr(const MCInst &LDRInst,
-                                            MCContext *Ctx) const {
+                                            MCContext *Ctx,
+                                            unsigned Alignment) const {
     llvm_unreachable("not implemented");
   }
 

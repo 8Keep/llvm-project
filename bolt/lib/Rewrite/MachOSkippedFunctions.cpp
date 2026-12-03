@@ -55,6 +55,12 @@ StringRef getSkipReasonText(SkipReason Reason) {
     return "internal call to a non-entry address in the same function";
   case SkipReason::PCRelativeAddressWithoutDestination:
     return "PC-relative address with the zero register as destination";
+  case SkipReason::PCRelativeLoadWithoutDestination:
+    return "PC-relative load with the zero register as destination";
+  case SkipReason::PCRelativeLoadOfVariable:
+    return "PC-relative load of a variable";
+  case SkipReason::PCRelativeLoadInLargeFunction:
+    return "PC-relative load of a constant in a large function";
   case SkipReason::BranchToPadding:
     return "branch to the padding that follows it";
   case SkipReason::BranchToNoCode:

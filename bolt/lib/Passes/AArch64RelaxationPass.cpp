@@ -76,12 +76,20 @@ void AArch64RelaxationPass::runOnFunction(BinaryFunction &BF) {
             continue;
       }
 
+      // With entry redirection the data that an instruction loads keeps its
+      // address, which does not have to be aligned to the size of the data.
+      unsigned Alignment = 8;
+      if (!IsADR && BC.getCodeMovementMode() == CodeMovementMode::EntryRedirect)
+        if (ErrorOr<uint64_t> Value = BC.getSymbolValue(*Symbol))
+          if ((*Value + BC.MIB->getTargetAddend(Inst, 1)) % 8)
+            Alignment = 4;
+
       InstructionListType AdrpMaterialization;
       {
         auto L = BC.scopeLock();
         AdrpMaterialization =
             IsADR ? BC.MIB->undoAdrpAddRelaxation(Inst, BC.Ctx.get())
-                  : BC.MIB->createAdrpLdr(Inst, BC.Ctx.get());
+                  : BC.MIB->createAdrpLdr(Inst, BC.Ctx.get(), Alignment);
       }
 
       if (It != BB.begin() && BC.MIB->isNoop(*std::prev(It))) {

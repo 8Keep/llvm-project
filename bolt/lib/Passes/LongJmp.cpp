@@ -446,6 +446,14 @@ void LongJmpPass::tentativeLayoutRelocMode(
         Offset = alignTo(Offset, Func.getConstantIslandAlignment());
         Offset += IslandSize;
       }
+      if (Func.hasLiteralCopies()) {
+        const FunctionLayout &Layout = Func.getLayout();
+        if (!Fragment.IsCold)
+          Offset = Func.layoutLiteralCopies(Layout.getMainFragment(), Offset);
+        else
+          for (const FunctionFragment &FF : Layout.getSplitFragments())
+            Offset = Func.layoutLiteralCopies(FF, Offset);
+      }
     }
     Section.Size = Offset;
   }

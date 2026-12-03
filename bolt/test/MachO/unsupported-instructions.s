@@ -10,7 +10,7 @@
 # RUN:   | FileCheck %s --check-prefix=CODE
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
 
-# CHECK-DAG: BOLT-INFO: _load_zero is skipped: unsupported instruction
+# CHECK-DAG: BOLT-INFO: _load_zero is skipped: PC-relative load with the zero register as destination
 # CHECK-DAG: BOLT-INFO: _hinted_branch is skipped: unsupported instruction
 # CHECK-DAG: BOLT-INFO: _compare_branch is skipped: unsupported instruction
 # CHECK-DAG: BOLT-INFO: _debugger_trap is skipped: debugger trap (brk #0xf000)

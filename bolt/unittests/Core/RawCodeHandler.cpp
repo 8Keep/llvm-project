@@ -337,6 +337,7 @@ TEST(AArch64RawCodeHandlerTest, MatchPCRelativeLoad) {
   // The address space is a ring.
   EXPECT_EQ(Handler.matchPCRelativeLoad(a64::ldrLiteral(0, 4, 0), 0)->Address,
             0xfffffffffffffffcULL);
+  EXPECT_EQ(Handler.getPCRelativeLoadRange(), 1u << 20);
 
   // Loads through a register, among them the ones that differ from a
   // PC-relative load in one bit; adr, add, b and nop.

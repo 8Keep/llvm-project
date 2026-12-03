@@ -3362,6 +3362,47 @@ void BinaryFunction::setIgnored() {
   }
 }
 
+SmallVector<const BinaryFunction::LiteralCopy *, 4>
+BinaryFunction::getLiteralCopies(const FunctionFragment &FF) const {
+  SmallVector<const LiteralCopy *, 4> Copies;
+  if (!LiteralCopies)
+    return Copies;
+  for (const BinaryBasicBlock *BB : FF) {
+    for (const MCInst &Inst : *BB) {
+      int OpNum = -1;
+      for (const MCOperand &Operand : MCPlus::primeOperands(Inst)) {
+        ++OpNum;
+        if (!Operand.isExpr())
+          continue;
+        const LiteralCopy *Literal =
+            getLiteralCopy(BC.MIB->getTargetSymbol(Inst, OpNum));
+        if (Literal && !llvm::is_contained(Copies, Literal))
+          Copies.push_back(Literal);
+      }
+    }
+  }
+  return Copies;
+}
+
+MCSymbol *BinaryFunction::getOrCreateLiteralCopy(uint64_t Address,
+                                                 uint8_t Size) {
+  if (!LiteralCopies)
+    LiteralCopies = std::make_unique<LiteralCopyInfo>();
+  std::vector<LiteralCopy> &Copies = LiteralCopies->Copies;
+  for (const LiteralCopy &Literal : Copies)
+    if (Literal.Address == Address && Literal.Size == Size)
+      return Literal.Symbol;
+
+  // The symbol is not a temporary one because it stays undefined when only the
+  // code of the function is emitted to determine its size.
+  MCSymbol *Symbol = BC.Ctx->getOrCreateSymbol("__BOLT_literal_" +
+                                               Twine::utohexstr(getAddress()) +
+                                               "_" + Twine(Copies.size()));
+  LiteralCopies->Symbols[Symbol] = Copies.size();
+  Copies.push_back({Address, Size, Symbol});
+  return Symbol;
+}
+
 void BinaryFunction::duplicateConstantIslands() {
   assert(Islands && "function expected to have constant islands");
 
