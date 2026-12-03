@@ -67,6 +67,7 @@ enum class SkipReason : uint8_t {
   // address.
   NoInstructions,
   UnsupportedInstruction,
+  PAuthWithInstructionAddress,
   DebuggerTrap,
   InternalCall,
   PCRelativeAddressWithoutDestination,
