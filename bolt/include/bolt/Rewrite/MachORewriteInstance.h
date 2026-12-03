@@ -74,6 +74,14 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// is known to be code calls them.
   DenseSet<const BinaryFunction *> UnconfirmedFunctions;
 
+  /// Functions that are skipped because they were not selected: they are not in
+  /// the profile, or the options exclude them.
+  DenseSet<const BinaryFunction *> UnselectedFunctions;
+
+  /// The functions for which examineJumpTableUsers() built a control flow
+  /// graph, until dropExaminedFunctions() discards it.
+  std::vector<BinaryFunction *> ExaminedFunctions;
+
   /// The bytes of the code sections that the code appears to load.
   LoadsFromCode LoadedCode;
 
@@ -137,6 +145,30 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// is recorded as one that a call has to confirm.
   std::optional<SkipReason> findMoveObstacle(BinaryFunction &Function,
                                              CompactUnwindEntry &FunctionEntry);
+
+  /// Build a control flow graph for the skipped functions for which the jump
+  /// table analysis needs one: a jump table of a function that is emitted can
+  /// end where the table of such a function starts, and only the graph of that
+  /// function confirms the start of its table. Must be called when the
+  /// functions that are emitted have their graphs, before the jump tables are
+  /// verified. \p EnteredInside are the functions for which
+  /// findFunctionsEnteredInside() found, or could not rule out, an entry that
+  /// the control flow graph of the function does not have: they are not
+  /// examined.
+  void
+  examineJumpTableUsers(const DenseSet<const BinaryFunction *> &EnteredInside);
+
+  /// Disassemble \p Function, which is skipped, register its jump tables and
+  /// build its control flow graph, the way it is done for a function that is
+  /// emitted. Return false if the function is skipped for another reason than
+  /// the selection, if findMoveObstacle() has a reason to skip it, or if its
+  /// graph cannot be built: what was built for the function is discarded, and
+  /// it stays ignored.
+  bool examineFunction(BinaryFunction &Function);
+
+  /// Discard what examineJumpTableUsers() built for its functions: none of it
+  /// is emitted or examined by a pass.
+  void dropExaminedFunctions();
 
   /// Return the register that holds the number of a system call.
   MCPhysReg getSystemCallNumberReg() const;
