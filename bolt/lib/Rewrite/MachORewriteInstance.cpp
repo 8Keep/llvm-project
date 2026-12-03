@@ -11,9 +11,14 @@
 // disassembly, the optimization passes, emission and linking, the layout of the
 // new segments, and writing the file.
 //
+// The other member functions of the class are in MachORewriteBranches.cpp,
+// MachORewriteInstrumentation.cpp, MachORewriteSelection.cpp and
+// MachORewriteUnwind.cpp.
+//
 //===----------------------------------------------------------------------===//
 
 #include "bolt/Rewrite/MachORewriteInstance.h"
+#include "MachOInstrumentationHooks.h"
 #include "MachORewriteInternal.h"
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryEmitter.h"
@@ -31,6 +36,7 @@
 #include "bolt/Rewrite/JITLinkLinker.h"
 #include "bolt/Rewrite/MachOWriter.h"
 #include "bolt/Rewrite/RewriteInstance.h"
+#include "bolt/RuntimeLibs/RuntimeLibrary.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "bolt/Utils/Utils.h"
 #include "llvm/BinaryFormat/MachO.h"
@@ -51,6 +57,10 @@ namespace opts {
 using namespace llvm;
 extern cl::opt<bolt::FrameOptimizationType> FrameOptimization;
 extern cl::opt<bolt::IndirectCallPromotionType> ICP;
+extern cl::opt<bool> InstrumentationWaitForks;
+extern cl::opt<uint32_t> InstrumentationSleepTime;
+extern cl::opt<bool> InstrumentationNoCountersClear;
+extern cl::opt<std::string> InstrumentationBinpath;
 extern cl::opt<bool> KeepTmp;
 extern cl::opt<bool> Lite;
 extern cl::opt<bolt::FarStubSafety::IndirectTargets>
@@ -64,7 +74,7 @@ extern cl::opt<std::string> SaveProfile;
 // The check that the inliner makes before it does anything.
 extern bool inliningEnabled();
 
-static cl::opt<bool> MachOAllowSectionless(
+cl::opt<bool> MachOAllowSectionless(
     "macho-allow-sectionless",
     cl::desc(
         "let the optimizer emit the new code of an arm64 Mach-O file without "
@@ -130,6 +140,12 @@ Error rejectUnsupportedOptions(ArrayRef<UnsupportedOption> Rules) {
     return createRejection("-" + Rule.Name + " " + Rule.Reason);
   }
   return Error::success();
+}
+
+Error rejectFailedLink(Error E) {
+  if (!E || E.isA<RejectionError>())
+    return E;
+  return createRejection("JITLink failed: " + toString(std::move(E)));
 }
 
 /// Terminate llvm-bolt if \p E is a rejection by a step or a fatal error of
@@ -251,12 +267,16 @@ MachORewriteInstance::MachORewriteInstance(object::MachOObjectFile *InputFile,
     return;
   }
   BC = std::move(BCOrErr.get());
+  if (opts::Instrument)
+    setInstrumentationRuntime();
   BC->initializeRelocationHandler(
       createRelocationHandler(BC->TheTriple->getArch()));
   BC->initializeRawCodeHandler(createRawCodeHandler(BC->TheTriple->getArch()));
-  BC->initializeTarget(std::unique_ptr<MCPlusBuilder>(
-      createMCPlusBuilder(BC->TheTriple->getArch(), BC->MIA.get(),
-                          BC->MII.get(), BC->MRI.get(), BC->STI.get())));
+  // The code of an image for macOS follows Apple's procedure call standard.
+  // The triple of the image does not say so: it names no operating system.
+  BC->initializeTarget(std::unique_ptr<MCPlusBuilder>(createMCPlusBuilder(
+      BC->TheTriple->getArch(), BC->MIA.get(), BC->MII.get(), BC->MRI.get(),
+      BC->STI.get(), AArch64PCS::Darwin)));
 }
 
 MachORewriteInstance::~MachORewriteInstance() {}
@@ -477,6 +497,22 @@ Error MachORewriteInstance::adjustCommandLineOptions() {
   // known about a reference from the code that stays in place is that it uses
   // the original address of its target.
   BC->setCodeMovementMode(CodeMovementMode::EntryRedirect);
+  if (RuntimeLibrary *RT = BC->getRuntimeLibrary()) {
+    if (Error E = RT->adjustCommandLineOptions(*BC))
+      return createRejection(toString(std::move(E)));
+    // This runtime dumps from loaded tables without a periodic watcher.
+    if (Error E = rejectUnsupportedOptions({
+            {opts::InstrumentationSleepTime.ArgStr, Unsupported,
+             opts::InstrumentationSleepTime != 0},
+            {opts::InstrumentationWaitForks.ArgStr, Unsupported,
+             opts::InstrumentationWaitForks},
+            {opts::InstrumentationNoCountersClear.ArgStr, Unsupported,
+             opts::InstrumentationNoCountersClear},
+            {opts::InstrumentationBinpath.ArgStr, Unsupported,
+             !opts::InstrumentationBinpath.empty()},
+        }))
+      return E;
+  }
 
   // The entry of the original code is redirected once output addresses are
   // known.
@@ -913,15 +949,23 @@ Error MachORewriteInstance::postProcessFunctions() {
   return Error::success();
 }
 
+uint64_t MachORewriteInstance::getDataSegmentCommandSize() const {
+  // Instrumentation adds a segment for the counters and the data of the
+  // runtime.
+  return opts::Instrument ? MachOWriter::getSegmentCommandSize(DataSections)
+                          : 0;
+}
+
 Expected<MachOWriter::LayoutPlan>
 MachORewriteInstance::planLayout(unsigned CodeSections, uint64_t Table,
                                  uint64_t Islands) const {
   MachOWriter::LayoutRequest R;
-  R.SegmentCommandBytes = MachOWriter::getSegmentCommandSize(CodeSections);
+  R.SegmentCommandBytes = MachOWriter::getSegmentCommandSize(CodeSections) +
+                          getDataSegmentCommandSize();
   R.UnwindSize = Table;
   R.IslandBytes = Islands;
   R.AddSymbols = CodeSections != 0;
-  R.NewSectionCount = CodeSections;
+  R.NewSectionCount = CodeSections + (opts::Instrument ? DataSections : 0);
   auto P = Writer->planLayout(R);
   if (!P)
     return createRejection("cannot plan Mach-O layout", P.takeError());
@@ -952,7 +996,9 @@ static Error rejectSectionlessCode(const MachOWriter::LayoutPlan &Named) {
 
 /// Only --macho-allow-sectionless lets the optimizer emit code without a
 /// section header.
-static bool allowsSectionlessCode() { return opts::MachOAllowSectionless; }
+static bool allowsSectionlessCode() {
+  return opts::MachOAllowSectionless && !opts::Instrument;
+}
 
 Expected<MachORewriteInstance::CodeSectionPlan>
 MachORewriteInstance::planCodeSections(uint64_t UnwindInfoSize) {
@@ -975,13 +1021,23 @@ MachORewriteInstance::planCodeSections(uint64_t UnwindInfoSize) {
   if (!BareOrErr)
     return BareOrErr.takeError();
   const MachOWriter::LayoutPlan &Bare = *BareOrErr;
-  const auto &Minimum = Bare;
-  const uint64_t MinCommands = MachOWriter::getSegmentCommandSize(0);
-  // A segment without a section takes no section ordinal.
-  if (!Minimum.SectionOrdinalsFit)
-    return createStringError(errc::invalid_argument,
-                             "internal error: no section ordinal for a new "
-                             "segment that has no section");
+  const auto &Minimum = opts::Instrument ? Named : Bare;
+  const uint64_t MinCommands =
+      MachOWriter::getSegmentCommandSize(opts::Instrument ? 1 : 0) +
+      getDataSegmentCommandSize();
+  if (!Minimum.SectionOrdinalsFit) {
+    // A segment without a section takes no section ordinal. The segments
+    // of an instrumented image have sections.
+    if (!opts::Instrument)
+      return createStringError(errc::invalid_argument,
+                               "internal error: no section ordinal for a new "
+                               "segment that has no section");
+    return createRejection(
+        "Mach-O layout",
+        createStringError(errc::not_supported,
+                          "not enough Mach-O section ordinals for the "
+                          "new segments (maximum 255 sections)"));
+  }
   if (!Minimum.Fits) {
     Expected<MachOWriter::LayoutPlan> All =
         planLayout(1, Plan.UnwindInfoSize.value_or(0), Plan.IslandBytes);
@@ -991,7 +1047,10 @@ MachORewriteInstance::planCodeSections(uint64_t UnwindInfoSize) {
         "Mach-O layout",
         createStringError(
             errc::no_space_on_device,
-            Twine("no room for the load command of a new segment: ") +
+            (opts::Instrument
+                 ? Twine("not enough room for the __BOLT and __BOLT_DATA "
+                         "segment commands: ")
+                 : Twine("no room for the load command of a new segment: ")) +
                 Twine(Minimum.LoadCommandSpace) + " bytes are free, " +
                 Twine(MinCommands) + " are required. Link the input with " +
                 headerPadOption(*All)));
@@ -1025,7 +1084,7 @@ Error MachORewriteInstance::requireCodeSection(
 uint64_t MachORewriteInstance::getMaxFrontBytes() const {
   return BC->getRawCodeHandler().getRedirectLayout().LandingSize *
              (BC->getOutputBinaryFunctions().size() + 1) +
-         BC->AlignText;
+         (opts::Instrument ? reservedHookBytes() : 0) + BC->AlignText;
 }
 
 bool MachORewriteInstance::canEmitCode() const {
@@ -1068,6 +1127,9 @@ public:
 };
 
 Error MachORewriteInstance::runOptimizationPasses() {
+  if (opts::Instrument)
+    for (const auto &BFI : BC->getBinaryFunctions())
+      NumFunctionsToInstrument += BC->shouldEmit(BFI.second);
   // An error of a pass that is not fatal is printed, and the run continues.
   return handleErrors(BinaryFunctionPassManager::runAllPasses(
                           *BC, std::make_unique<SelectOutputFunctions>(*this),
@@ -1163,8 +1225,15 @@ Error MachORewriteInstance::mapFileSections(
     LandingAreas.emplace_back(Address, *Slots * LandingSize);
     Address += *Slots * LandingSize;
   }
+  if (opts::Instrument) {
+    Expected<uint64_t> HooksEnd = reserveInstrumentationHooks(Address);
+    if (!HooksEnd)
+      return HooksEnd.takeError();
+    Address = *HooksEnd;
+  }
   NewCodeEndAddress = Address;
 
+  SmallVector<BinarySection *> Writable;
   for (BinarySection &Section : BC->allocatableSections()) {
     if (Section.isLinkOnly() || !Section.hasValidSectionID() ||
         Section.hasSectionRef() || Section.isText())
@@ -1172,12 +1241,27 @@ Error MachORewriteInstance::mapFileSections(
     if (isELFNote(Section))
       continue;
     if (Section.isWritable()) {
+      if (opts::Instrument) {
+        Writable.push_back(&Section);
+        continue;
+      }
       return createRejection("cannot place writable section " +
                              Section.getName() + " into a Mach-O file");
     }
     mapSection(Section);
   }
   NewSegmentEndAddress = Address;
+  if (opts::Instrument) {
+    Address = alignTo(Address, Writer->getPageSize());
+    DataSegmentAddress = Address;
+    llvm::stable_sort(Writable,
+                      [](const BinarySection *A, const BinarySection *B) {
+                        return A->isBSS() < B->isBSS();
+                      });
+    for (BinarySection *S : Writable)
+      mapSection(*S);
+    DataSegmentEndAddress = Address;
+  }
   return Error::success();
 }
 
@@ -1208,12 +1292,12 @@ Error MachORewriteInstance::emitAndLink() {
   auto Mapper = [this](BOLTLinker::SectionMapper MapSection) {
     return mapFileSections(std::move(MapSection));
   };
-  if (Error E =
-          Concrete->linkObject(ObjectMemBuffer->getMemBufferRef(), Mapper)) {
-    if (E.isA<RejectionError>())
-      return E;
-    return createRejection("JITLink failed: " + toString(std::move(E)));
-  }
+  if (Error E = opts::Instrument
+                    ? linkInstrumentationRuntime(
+                          *Concrete, ObjectMemBuffer->getMemBufferRef(), Mapper)
+                    : rejectFailedLink(Concrete->linkObject(
+                          ObjectMemBuffer->getMemBufferRef(), Mapper)))
+    return E;
   Linker = std::move(Concrete);
 
   // Update output addresses based on the new section map and layout.
@@ -1221,25 +1305,28 @@ Error MachORewriteInstance::emitAndLink() {
   return Error::success();
 }
 
-Error MachORewriteInstance::createNewSegments(MachOWriter::Segment &Code) {
+Error MachORewriteInstance::createNewSegments(MachOWriter::Segment &Code,
+                                              MachOWriter::Segment &Data) {
   // The contents of the new segment.
   Code.Name = getBOLTSegmentName().str();
   Code.Address = NewSegmentAddress;
   Code.Prot = MachO::VM_PROT_READ | MachO::VM_PROT_EXECUTE;
   Code.Contents.resize(NewSegmentEndAddress - NewSegmentAddress);
   Code.VMSize = Code.Contents.size();
+  if (opts::Instrument) {
+    Data.Name = "__BOLT_DATA";
+    Data.Address = DataSegmentAddress;
+    Data.Prot = MachO::VM_PROT_READ | MachO::VM_PROT_WRITE;
+    Data.VMSize = DataSegmentEndAddress - DataSegmentAddress;
+  }
   for (BinarySection &Section : BC->allocatableSections()) {
     if (Section.isLinkOnly() || !Section.hasValidSectionID() ||
         Section.hasSectionRef() || !Section.getOutputSize() ||
         isELFNote(Section))
       continue;
-    if (Section.isWritable())
-      return createStringError(
-          errc::invalid_argument,
-          "internal error: writable linked output section " +
-              Section.getName());
-    uint64_t Offset = Section.getOutputAddress() - Code.Address;
-    if (Offset > Code.VMSize || Section.getOutputSize() > Code.VMSize - Offset)
+    auto &Dest = Section.isWritable() ? Data : Code;
+    uint64_t Offset = Section.getOutputAddress() - Dest.Address;
+    if (Offset > Dest.VMSize || Section.getOutputSize() > Dest.VMSize - Offset)
       return createStringError(
           errc::invalid_argument,
           "internal error: unmapped Mach-O output section " +
@@ -1249,7 +1336,16 @@ Error MachORewriteInstance::createNewSegments(MachOWriter::Segment &Code) {
       return createStringError(errc::invalid_argument,
                                "internal error: inconsistent linked size for " +
                                    Section.getName());
-    memcpy(Code.Contents.data() + Offset, Bytes.data(), Bytes.size());
+    if (Section.isWritable()) {
+      // Uninitialized trailing counters and runtime BSS need VM space but no
+      // file bytes. Keep zero gaps before initialized bytes at their linked VA.
+      Bytes = Bytes.rtrim('\0');
+      if (Bytes.empty())
+        continue;
+      if (Dest.Contents.size() < Offset + Bytes.size())
+        Dest.Contents.resize(Offset + Bytes.size());
+    }
+    memcpy(Dest.Contents.data() + Offset, Bytes.data(), Bytes.size());
   }
   return Error::success();
 }
@@ -1263,6 +1359,10 @@ Error MachORewriteInstance::chooseCodeSections(uint64_t NumEmitted,
   const MachOWriter::LayoutPlan &Named = *NamedOrErr;
   CodeSections = NewCodeEndAddress != NewSegmentAddress && Named.Fits;
   const bool HasSymbols = CodeSections != 0;
+  if (opts::Instrument && !Named.SectionOrdinalsFit)
+    return createStringError(
+        errc::not_supported,
+        "not enough Mach-O section ordinals for the instrumentation segments");
   // Linked addresses can exceed the estimates used to select input rows for
   // reuse. A shared row was budgeted away only if every function it covers
   // was expected to be dead. Prefer an allowed layout that keeps the row.
@@ -1291,7 +1391,13 @@ Error MachORewriteInstance::chooseCodeSections(uint64_t NumEmitted,
             "for a table that keeps the entries of all original code and "
             "has room for the new code of fewer functions");
   }
-  // Beyond that case, the estimate of the table has the entries of the
+  if (opts::Instrument && !HasSymbols)
+    return createStringError(
+        errc::no_space_on_device,
+        "Mach-O instrumentation requires section headers for __BOLT and "
+        "__BOLT_DATA and room for the unwind table. Link the input with " +
+            headerPadOption(Named));
+  // Beyond these cases, the estimate of the table has the entries of the
   // table: the same functions in the same order. No input is known for
   // which the table then needs more room than its estimate; none has a
   // test.
@@ -1345,11 +1451,16 @@ Error MachORewriteInstance::finalizeLinkedCode() {
                   "the code of the input\n";
 
   MachOWriter::Segment Code;
-  if (Error E = createNewSegments(Code))
+  MachOWriter::Segment Data;
+  if (Error E = createNewSegments(Code, Data))
     return E;
+  if (opts::Instrument)
+    if (Error E = installInstrumentationHooks(Code, Data))
+      return E;
 
   std::string BaseTable;
-  if (NumEmitted && Unwind.hasInputTable() && !KeepsInputUnwindInfo) {
+  if (NumEmitted && Unwind.hasInputTable() &&
+      (!KeepsInputUnwindInfo || !HookUnwind.empty())) {
     Expected<std::string> Table = buildLinkedUnwindInfo();
     if (!Table)
       return Table.takeError();
@@ -1359,7 +1470,7 @@ Error MachORewriteInstance::finalizeLinkedCode() {
     return E;
 
   uint64_t NumRedirected = 0;
-  if (NumEmitted) {
+  if (NumEmitted || opts::Instrument) {
     if (Error E =
             redirectEntries(Code.Contents, std::move(BaseTable), NumRedirected))
       return E;
@@ -1367,6 +1478,8 @@ Error MachORewriteInstance::finalizeLinkedCode() {
     // The exception tables have a section of their own.
     Writer->setMatchImageOffset(CodeSections == 2);
     NewSegments.push_back(std::move(Code));
+    if (opts::Instrument)
+      NewSegments.push_back(std::move(Data));
   }
 
   BC->outs() << "BOLT-INFO: " << NumEmitted << " functions were emitted, "
@@ -1401,6 +1514,8 @@ void MachORewriteInstance::registerNewCode() {
 }
 
 Error MachORewriteInstance::rewriteFile() {
+  if (opts::Instrument)
+    registerInstrumentationHooks();
   registerNewCode();
   for (MachOWriter::Segment &Segment : NewSegments)
     Writer->addSegment(std::move(Segment));
@@ -1484,10 +1599,19 @@ Error MachORewriteInstance::runSteps() {
 
   if (Error E = discoverStorage())
     return E;
-  if (opts::Instrument)
-    return createRejection("arm64 Mach-O instrumentation is not supported");
+  if (Error E = planInstrumentation())
+    return E;
+
   if (Error E = readSpecialSections())
     return E;
+
+  // The code that instrumentation runs first needs an entry of the unwind
+  // table.
+  if (opts::Instrument && !Unwind.hasInputTable())
+    return createStringError(
+        errc::not_supported,
+        "Mach-O instrumentation needs __TEXT,__unwind_info to describe the "
+        "startup routine");
 
   if (Error E = adjustCommandLineOptions())
     return E;

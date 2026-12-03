@@ -45,7 +45,15 @@ public:
   ExecutableFileMemoryManager(BinaryContext &BC) : BC(BC) {}
 
   void allocate(const jitlink::JITLinkDylib *JD, jitlink::LinkGraph &G,
-                OnAllocatedFunction OnAllocated) override;
+                OnAllocatedFunction OnAllocated) override {
+    allocateSections(G, std::move(OnAllocated), /*UseSectionOffsets=*/false);
+  }
+
+  /// Allocate the sections of \p G. With \p UseSectionOffsets every section
+  /// gets one aligned layout, and the address of a block is its offset in
+  /// the buffer of its section until the section mapper runs.
+  void allocateSections(jitlink::LinkGraph &G, OnAllocatedFunction OnAllocated,
+                        bool UseSectionOffsets);
 
   void deallocate(std::vector<FinalizedAlloc> Allocs,
                   OnDeallocatedFunction OnDeallocated) override;

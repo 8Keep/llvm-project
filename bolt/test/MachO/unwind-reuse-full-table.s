@@ -31,9 +31,9 @@
 # KEEP:     BOLT-INFO: the unwind table has room for the new code of 0 out of 41 functions that have unwind information.
 # KEEP-NOT: reuses the table entries
 
-# CHECK: BOLT-INFO: the unwind table has room for the new code of 37 out of 41 functions that have unwind information.
-# CHECK: BOLT-INFO: {{.*}} reuses the table entries of 38 moved functions
-# CHECK: BOLT-INFO: entry redirects: 38 direct, 0 via branch islands, 0 not redirected
+# CHECK: BOLT-INFO: the unwind table has room for the new code of 29 out of 41 functions that have unwind information.
+# CHECK: BOLT-INFO: {{.*}} reuses the table entries of 30 moved functions
+# CHECK: BOLT-INFO: entry redirects: 30 direct, 0 via branch islands, 0 not redirected
 
 ## The table of the output: one entry without unwind information for the
 ## original code of the functions at the start of the image, and the entries

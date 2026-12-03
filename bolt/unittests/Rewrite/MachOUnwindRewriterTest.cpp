@@ -909,7 +909,8 @@ public:
   /// Return the size that a budget for new code at \p Segment has for the
   /// functions \p Emitted: the size of the unwind table for code of the
   /// sizes of the functions, one after the other after the code of the
-  /// input, and 16 bytes for every 16 MB of code.
+  /// input, 64 bytes for the startup code, and 16 bytes for every 16 MB of
+  /// code.
   ///
   /// With \p LiveEntries, the table has these entries for the code of the
   /// input and is built for its size. The size of the code of a function
@@ -942,7 +943,7 @@ public:
       return 0;
     }
     const uint64_t NumPieces = (Address - Start) >> 24;
-    return Table->size() +
+    return Table->size() + 64 +
            (LiveEntries ? 24 * (1 + NumPieces) : 16 * NumPieces);
   }
 };
@@ -2194,8 +2195,8 @@ TEST(MachOUnwindRewriter, ReuseBudgetFitOfEqualProfiles) {
   DeadCode Dead;
   Dead.EnteredInside = Image.getSet({2, 4, 5});
   TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
-  ASSERT_GT(Budget.getSize(8), 124u);
-  EXPECT_EQ(Budget.fit(124), 3u);
+  ASSERT_GT(Budget.getSize(8), 188u);
+  EXPECT_EQ(Budget.fit(188), 3u);
   EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
             Indices({6, 3, 7, 0, 4, 2, 5, 1}));
   EXPECT_EQ(Budget.getGain(3),
@@ -2238,9 +2239,9 @@ TEST(MachOUnwindRewriter, ReuseBudgetPages) {
   ASSERT_TRUE(Image.IsValid);
   const DeadCode Dead;
   EXPECT_EQ(TableBudget(Image.Unwind, NewSegmentAddress).getSize(0),
-            28u + 2 * 12 + (12 + 8 * 8));
+            28 + 2 * 12 + (12 + 8 * 8) + 64u);
   EXPECT_EQ(TableBudget(Image.Unwind, NewSegmentAddress, &Dead).getSize(0),
-            28 + 2 * 12 + (8 + 8 * 8) + 24u);
+            28 + 2 * 12 + (8 + 8 * 8) + 64u + 24u);
 }
 
 TEST(MachOUnwindRewriter, InputCodeIsDead) {

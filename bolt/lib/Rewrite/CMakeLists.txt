@@ -21,8 +21,11 @@ add_llvm_library(LLVMBOLTRewrite
   JITLinkLinker.cpp
   LinuxKernelRewriter.cpp
   MachODyldInfo.cpp
+  MachOInstrumentationHooks.cpp
+  MachOInstrumentationLinker.cpp
   MachORewriteBranches.cpp
   MachORewriteInstance.cpp
+  MachORewriteInstrumentation.cpp
   MachORewriteSelection.cpp
   MachORewriteUnwind.cpp
   MachOSkippedFunctions.cpp

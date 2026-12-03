@@ -1,0 +1,46 @@
+## Check that llvm-bolt rejects the instrumentation of arm64 Mach-O files that
+## it cannot instrument. Instrumentation requires named code and data sections,
+## and dylibs and bundles have no executable startup to wrap.
+
+# RUN: %clang %macho_cflags -O2 -c %S/instrument-counts.c -o %t.o
+# RUN: %clang %macho_cflags -c %S/Inputs/instrument-red-zone.s -o %t.rz.o
+# RUN: %macho_lld_nopad -headerpad 0 %t.o %t.rz.o -o %t.nopad
+# RUN: %macho_lld_nopad -headerpad 0x100000 -dylib %t.rz.o -o %t.dylib
+# RUN: %macho_lld_nopad -headerpad 0x100000 -bundle %t.rz.o -o %t.bundle
+# RUN: rm -f %t.out
+# RUN: not llvm-bolt %t.nopad -instrument -o %t.out 2>&1 | FileCheck %s --check-prefix=NOPAD
+# RUN: not llvm-bolt %t.dylib -instrument -o %t.out 2>&1 | FileCheck %s --check-prefix=NOENTRY
+# RUN: not llvm-bolt %t.bundle -instrument -o %t.out 2>&1 | FileCheck %s --check-prefix=NOENTRY
+# RUN: echo '.text' > %t.none.s
+# RUN: echo '.globl _main' >> %t.none.s
+# RUN: echo '_main: mov w0, #0' >> %t.none.s
+# RUN: echo 'ret' >> %t.none.s
+# RUN: %clang %macho_cflags -c %t.none.s -o %t.none.o
+# RUN: %macho_lld_nopad -headerpad 0x1000 %t.none.o -o %t.none
+# RUN: %if bolt-runtime-darwin-arm64 %{ not %macho_bolt %t.none -instrument --macho-no-unwind-functions=none -o %t.out 2>&1 | FileCheck %s --check-prefix=NOUNWIND %}
+## An image whose only function has control flow that BOLT does not follow.
+# RUN: echo '.text' > %t.nofunc.s
+# RUN: echo '.globl _main' >> %t.nofunc.s
+# RUN: echo '_main: .cfi_startproc' >> %t.nofunc.s
+# RUN: echo 'adr x8, Lnext' >> %t.nofunc.s
+# RUN: echo 'br x8' >> %t.nofunc.s
+# RUN: echo 'Lnext: mov w0, #0' >> %t.nofunc.s
+# RUN: echo 'ret' >> %t.nofunc.s
+# RUN: echo '.cfi_endproc' >> %t.nofunc.s
+# RUN: %clang %macho_cflags -c %t.nofunc.s -o %t.nofunc.o
+# RUN: %macho_lld_nopad -headerpad 0x1000 %t.nofunc.o -o %t.nofunc
+# RUN: %if bolt-runtime-darwin-arm64 %{ not %macho_bolt %t.nofunc -instrument -o %t.out 2>&1 | FileCheck %s --check-prefix=NOFUNC %}
+## A plain copy of an eligible function can still have no unwind section.
+## Startup code cannot: there is no section in which to record its frame.
+# RUN: %macho_bolt %t.none --macho-no-unwind-functions=all -o %t.opt | FileCheck %s --check-prefix=PLAIN
+# RUN: llvm-objdump --section-headers %t.opt | FileCheck %s --check-prefix=SECTIONS --implicit-check-not=__unwind_info
+# RUN: %if bolt-runtime-darwin-arm64 %{ not %macho_bolt %t.none -instrument --macho-no-unwind-functions=all -o %t.out 2>&1 | FileCheck %s --check-prefix=NOUNWIND %}
+# RUN: %python -c "import os, sys; sys.exit(os.path.exists(sys.argv[1]))" %t.out
+
+# NOFUNC: no eligible functions for Mach-O instrumentation
+# PLAIN: entry redirects: 1 direct, 0 via branch islands, 0 not redirected
+# SECTIONS: __text
+# NOUNWIND: instrumentation needs __TEXT,__unwind_info to describe the startup routine
+
+# NOPAD: __BOLT_DATA{{.*}}-Wl,-headerpad
+# NOENTRY: Mach-O instrumentation requires an executable with LC_MAIN; dylibs and bundles are not supported

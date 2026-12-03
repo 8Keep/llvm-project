@@ -68,6 +68,22 @@ else:
 
 if config.bolt_enable_runtime:
     config.available_features.add("bolt-runtime")
+    # The Darwin archive is an ELF AArch64 object on arm64 macOS and on
+    # cross-compiling Linux builds; Intel Darwin builds the old x86 runtime.
+    # llvm-bolt uses the copy next to the other libraries. A copy can be left
+    # there by a configuration that built the archive: it counts only if the
+    # build directory of the runtime, which is cleaned of it, has it too.
+    if (
+        (platform.system() == "Linux" or platform.machine() in ("arm64", "aarch64"))
+        and config.libbolt_rt_instr
+        and os.path.isfile(
+            os.path.join(
+                os.path.dirname(config.libbolt_rt_instr), "libbolt_rt_instr_osx.a"
+            )
+        )
+        and os.path.isfile(os.path.join(config.llvm_libs_dir, "libbolt_rt_instr_osx.a"))
+    ):
+        config.available_features.add("bolt-runtime-darwin-arm64")
 
 if config.gnu_ld and not config.gnu_ld.endswith("-NOTFOUND"):
     config.available_features.add("gnu_ld")

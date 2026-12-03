@@ -1,0 +1,114 @@
+## Check what llvm-bolt prints when the instrumentation runtime cannot be
+## linked into a Mach-O file, and that it writes no output then. The error is
+## a line of BOLT's output, which --log-file sends to a file, whether a check
+## before the link finds it or the link itself fails.
+# RUN: split-file %s %t
+# RUN: %clang %macho_cflags -O2 -c %S/unsupported-options.c -o %t.o
+# RUN: %macho_lld %t.o -o %t.exe
+# RUN: rm -f %t.out
+# DEFINE: %{mc} = llvm-mc -triple=aarch64-linux-gnu -filetype=obj
+# DEFINE: %{run} = not %macho_bolt %t.exe -o %t.out -instrument \
+# DEFINE:   --runtime-instrumentation-lib=%t.a
+# RUN: %{mc} %t/first.s -o %t/first.o
+
+## Two objects of the runtime define one symbol.
+# RUN: %{mc} %t/again.s -o %t/again.o
+# RUN: rm -f %t.a && llvm-ar crs %t.a %t/first.o %t/again.o
+# RUN: %{run} 2>&1 >/dev/null | FileCheck %s --check-prefix=DUPLICATE
+# RUN: %{run} --log-file=%t.log > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefix=DUPLICATE < %t.log
+# RUN: count 0 < %t.stdout
+# RUN: count 0 < %t.stderr
+
+## An absolute symbol with the name of a symbol of another object.
+# RUN: %{mc} %t/absolute.s -o %t/absolute.o
+# RUN: rm -f %t.a && llvm-ar crs %t.a %t/first.o %t/absolute.o
+# RUN: %{run} 2>&1 >/dev/null | FileCheck %s --check-prefix=DUPLICATE
+
+## A symbol that neither the runtime nor the image defines.
+# RUN: %{mc} %t/undefined.s -o %t/undefined.o
+# RUN: rm -f %t.a && llvm-ar crs %t.a %t/first.o %t/undefined.o
+# RUN: %{run} 2>&1 >/dev/null | FileCheck %s --check-prefix=UNDEFINED
+# RUN: %{run} --log-file=%t.log > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefix=UNDEFINED < %t.log
+# RUN: count 0 < %t.stdout
+# RUN: count 0 < %t.stderr
+
+## A pointer that dyld would have to rebase.
+# RUN: %{mc} %t/pointer.s -o %t/pointer.o
+# RUN: rm -f %t.a && llvm-ar crs %t.a %t/first.o %t/pointer.o
+# RUN: %{run} 2>&1 >/dev/null | FileCheck %s --check-prefix=POINTER
+# RUN: %{run} --log-file=%t.log > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefix=POINTER < %t.log
+# RUN: count 0 < %t.stdout
+# RUN: count 0 < %t.stderr
+
+## The link fails: a section that cannot be placed in the image, and a branch
+## that does not reach its target.
+# RUN: %{mc} %t/note.s -o %t/note.o
+# RUN: rm -f %t.a && llvm-ar crs %t.a %t/first.o %t/note.o
+# RUN: %{run} 2>&1 >/dev/null | FileCheck %s --check-prefix=UNMAPPED
+# RUN: %{run} --log-file=%t.log > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,UNMAPPED < %t.log
+# RUN: count 0 < %t.stdout
+# RUN: count 0 < %t.stderr
+# RUN: %{mc} %t/far.s -o %t/far.o
+# RUN: rm -f %t.a && llvm-ar crs %t.a %t/first.o %t/far.o
+# RUN: %{run} 2>&1 >/dev/null | FileCheck %s --check-prefix=FAR
+# RUN: %{run} --log-file=%t.log > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,FAR < %t.log
+# RUN: count 0 < %t.stdout
+# RUN: count 0 < %t.stderr
+
+# RUN: not ls %t.out
+
+## The log file has the output from its first line.
+# START: {{^}}BOLT-INFO: Target architecture: aarch64
+# DUPLICATE: {{^}}BOLT-ERROR: Mach-O instrumentation: duplicate symbol: runtime_first
+# UNDEFINED: {{^}}BOLT-ERROR: Mach-O instrumentation: unresolved Mach-O instrumentation symbol: runtime_missing
+# POINTER: {{^}}BOLT-ERROR: Mach-O instrumentation: .data.bolt.extra.2+0x0: Pointer64 to runtime_first: absolute image address would require a dyld rebase
+# UNMAPPED: {{^}}BOLT-ERROR: JITLink failed: unmapped section .note.runtime.bolt.extra.2
+# FAR: {{^}}BOLT-ERROR: JITLink failed: {{.*}} is out of range of TestAndBranch14PCRel fixup
+
+#--- first.s
+  .text
+  .globl runtime_first
+runtime_first:
+  ret
+
+#--- again.s
+  .text
+  .globl runtime_first
+runtime_first:
+  ret
+
+#--- absolute.s
+  .globl runtime_first
+runtime_first = 0x1234
+
+#--- undefined.s
+  .text
+  .globl runtime_second
+runtime_second:
+  bl runtime_missing
+  ret
+
+#--- pointer.s
+  .data
+  .xword runtime_first
+
+#--- note.s
+  .section .note.runtime,"a",@progbits
+  .xword 1
+
+#--- far.s
+  .text
+  .globl runtime_second
+runtime_second:
+  tbz x0, #0, runtime_far
+  ret
+  .section .text.far,"ax",@progbits
+  .space 0x10000
+runtime_far:
+  ret
+  .space 0x10000

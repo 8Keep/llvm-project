@@ -165,9 +165,9 @@ void ExecutableFileMemoryManager::updateSection(
   Section->setSectionID(SectionID);
 }
 
-void ExecutableFileMemoryManager::allocate(const jitlink::JITLinkDylib *JD,
-                                           jitlink::LinkGraph &G,
-                                           OnAllocatedFunction OnAllocated) {
+void ExecutableFileMemoryManager::allocateSections(
+    jitlink::LinkGraph &G, OnAllocatedFunction OnAllocated,
+    bool UseSectionOffsets) {
   auto Alloc = std::make_unique<AllocInfo>();
 
   for (auto *Section : orderedSections(G)) {
@@ -175,11 +175,24 @@ void ExecutableFileMemoryManager::allocate(const jitlink::JITLinkDylib *JD,
       continue;
 
     const auto Blocks = JITLinkLinker::orderedBlocks(*Section);
-    size_t Size = 0;
-    for (const auto *Block : Blocks)
-      Size = jitlink::alignToBlock(Size, *Block) + Block->getSize();
-    auto SectionAlloc =
-        Alloc->allocateSection(Size, Blocks.front()->getAlignment());
+    size_t Size = 0, Alignment = Blocks.front()->getAlignment();
+    for (const auto *B : Blocks) {
+      const size_t Offset = jitlink::alignToBlock(Size, *B);
+      if (UseSectionOffsets) {
+        Alignment = std::max<size_t>(Alignment, B->getAlignment());
+        if (Alignment > UINT_MAX || Offset < Size ||
+            B->getSize() > SIZE_MAX - Offset) {
+          OnAllocated(make_error<jitlink::JITLinkError>(
+              "unrepresentable section layout: " + Section->getName()));
+          return;
+        }
+      }
+      Size = Offset + B->getSize();
+    }
+    auto SectionAlloc = Alloc->allocateSection(Size, Alignment);
+    // The writer copies the whole section, including the space between blocks.
+    if (UseSectionOffsets)
+      std::memset(SectionAlloc.Address, 0, Size);
     updateSection(*Section, static_cast<uint8_t *>(SectionAlloc.Address),
                   SectionAlloc.Size, SectionAlloc.Alignment,
                   G.getTargetTriple().isOSBinFormatMachO());
@@ -196,6 +209,11 @@ void ExecutableFileMemoryManager::allocate(const jitlink::JITLinkDylib *JD,
       else
         std::memcpy(BlockBuf, Block->getContent().data(), BlockSize);
 
+      // Record the actual buffer offset once; moving the section to its
+      // aligned target base must not re-sort or re-pack its blocks. ELF also
+      // supports unaligned in-place functions and keeps its original policy.
+      if (UseSectionOffsets)
+        Block->setAddress(orc::ExecutorAddr(CurrentOffset));
       Block->setMutableContent({BlockBuf, Block->getSize()});
       CurrentOffset += BlockSize;
     }

@@ -50,6 +50,7 @@ struct Request {
   std::vector<NewSymbol> Symbols;
   std::vector<uint64_t> FunctionStarts;
   bool KeepUUID = false;
+  std::optional<uint64_t> Entry;
   bool MatchImageOffset = false;
   std::string OutputName;
   // Expected unmapped padding before the new segments.
@@ -160,6 +161,8 @@ static Expected<std::unique_ptr<MachOWriter>> createWriter(const TestImage &In,
     Writer.addSymbol(S.Name, S.Address);
   for (uint64_t Address : R.FunctionStarts)
     Writer.addFunctionStart(Address);
+  if (R.Entry)
+    Writer.setEntryAddress(*R.Entry);
   if (R.KeepUUID)
     Writer.setKeepUUID(true);
   if (R.MatchImageOffset)
@@ -2938,6 +2941,32 @@ TEST(MachOWriter, RepeatedBindSlot) {
   // rejects it before the writer counts a site.
   Reject(State + Segment + "\xc0" + Minus8 + StringRef("\0", 1),
          "repetition exceeds file-backed extent");
+}
+
+TEST(MachOWriter, SetMainEntry) {
+  ImageSpec Spec;
+  ImageLayout L;
+  auto In = build(Spec, &L);
+  ASSERT_TRUE(In);
+  Request R;
+  R.Segments.push_back(codeSegment(L.LinkEditAddress));
+  R.Entry = L.LinkEditAddress + 4;
+  auto Out = write(*In, R);
+  ASSERT_THAT_EXPECTED(Out, Succeeded());
+  ASSERT_EQ(Out->Image->countCommands(MachO::LC_MAIN), 1u);
+  for (const auto &Cmd : Out->Image->object().load_commands())
+    if (Cmd.C.cmd == MachO::LC_MAIN)
+      EXPECT_EQ(Out->Image->object().getEntryPointCommand(Cmd).entryoff,
+                *R.Entry - L.ImageBase);
+  R.Entry = L.LinkEditAddress + 1;
+  EXPECT_THAT(writeFailure(*In, R), HasSubstr("LC_MAIN"));
+  R.Entry = L.DataAddress;
+  EXPECT_THAT(writeFailure(*In, R), HasSubstr("LC_MAIN"));
+  Spec.FileType = MachO::MH_DYLIB;
+  auto Dylib = build(Spec);
+  ASSERT_TRUE(Dylib);
+  R.Segments.clear();
+  EXPECT_THAT(writeFailure(*Dylib, R), HasSubstr("LC_MAIN"));
 }
 
 TEST(MachOWriter, TaggedRebaseValues) {

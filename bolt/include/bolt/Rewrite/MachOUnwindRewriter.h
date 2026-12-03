@@ -333,9 +333,11 @@ public:
   /// left out if the code of all of them is dead.
   uint64_t countLiveCodeWithoutEntry() const;
 
-  /// Return the unwind table for the input and for the new code of the
-  /// functions that were emitted, whose exception tables \p Linker placed.
+  /// Return the unwind table for the input, for the new code of the
+  /// functions that were emitted, whose exception tables \p Linker placed,
+  /// and for the new code in \p Hooks.
   Expected<std::string> buildLinkedUnwindInfo(const BOLTLinker &Linker,
+                                              ArrayRef<UnwindRange> Hooks,
                                               uint64_t NewSegmentAddress,
                                               BankRanges Banks = {}) const;
 

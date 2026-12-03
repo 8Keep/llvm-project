@@ -1,0 +1,52 @@
+## Check the diagnostics of llvm-bolt for the instrumentation options and the
+## runtime libraries that it rejects for an arm64 Mach-O executable.
+## Runtime-specific diagnostics follow the common instrumentation checks. Both
+## go to BOLT's output, which --log-file sends to a file; the error for a
+## runtime library that cannot be read goes to the standard error stream.
+# RUN: %clang %macho_cflags -O2 -c %S/unsupported-options.c -o %t.o
+# RUN: %macho_lld %t.o -o %t.exe
+# DEFINE: %{run} = not %macho_bolt %t.exe -o %t.out -instrument -jump-tables=basic
+# RUN: rm -f %t.out
+# RUN: %{run} -instrumentation-sleep-time=2 -instrumentation-binpath=custom >%t.stdout 2>%t.err
+# RUN: FileCheck %s --check-prefix=FORCE < %t.stdout
+# RUN: FileCheck %s --check-prefix=REJECT -DOPT=instrumentation-sleep-time < %t.err
+# RUN: %{run} -instrumentation-sleep-time=0 -instrumentation-wait-forks -instrumentation-no-counters-clear 2>&1 | FileCheck %s --check-prefix=REJECT -DOPT=instrumentation-wait-forks
+# RUN: %{run} -instrumentation-no-counters-clear -instrumentation-binpath=custom 2>&1 | FileCheck %s --check-prefix=REJECT -DOPT=instrumentation-no-counters-clear
+# RUN: %{run} -instrumentation-binpath=custom 2>&1 | FileCheck %s --check-prefix=REJECT -DOPT=instrumentation-binpath
+# RUN: %{run} -instrumentation-wait-forks -instrumentation-file-append-pid 2>&1 | FileCheck %s --check-prefix=COMMON
+
+## With a log file nothing goes to the standard streams.
+# RUN: %{run} -instrumentation-sleep-time=2 -instrumentation-binpath=custom --log-file=%t.log >%t.stdout 2>%t.err
+# RUN: FileCheck %s --check-prefixes=FORCE,REJECT -DOPT=instrumentation-sleep-time < %t.log
+# RUN: count 0 < %t.stdout
+# RUN: count 0 < %t.err
+# RUN: %{run} -instrumentation-wait-forks -instrumentation-file-append-pid --log-file=%t.log >%t.stdout 2>%t.err
+# RUN: FileCheck %s --check-prefixes=FORCE,COMMON < %t.log
+# RUN: count 0 < %t.stdout
+# RUN: count 0 < %t.err
+
+## An archive that is not the runtime: the link of the runtime fails.
+# RUN: rm -f %t.bad.a
+# RUN: llvm-ar crs %t.bad.a %t.o
+# RUN: %{run} --runtime-instrumentation-lib=%t.bad.a 2>&1 | FileCheck %s --check-prefix=LINK -DARCHIVE=%t.bad.a -DMEMBER=%basename_t.tmp.o
+# RUN: %{run} --runtime-instrumentation-lib=%t.bad.a --log-file=%t.log >%t.stdout 2>%t.err
+# RUN: FileCheck %s --check-prefixes=FORCE,LINK -DARCHIVE=%t.bad.a -DMEMBER=%basename_t.tmp.o < %t.log
+# RUN: count 0 < %t.stdout
+# RUN: count 0 < %t.err
+
+## A runtime library that does not exist. The error is printed by code that does
+## not use BOLT's output streams: it goes to the standard error stream. The log
+## file has what was printed before.
+# RUN: rm -f %t.missing.a
+# RUN: %{run} --runtime-instrumentation-lib=%t.missing.a --log-file=%t.log >%t.stdout 2>%t.err
+# RUN: FileCheck %s --check-prefix=FORCE < %t.log
+# RUN: FileCheck %s --check-prefix=MISSING < %t.err
+# RUN: count 0 < %t.stdout
+# RUN: not ls %t.out
+
+# FORCE: BOLT-INFO: forcing -jump-tables=move for instrumentation
+# REJECT: BOLT-ERROR: -[[OPT]] is not supported for Mach-O files
+# COMMON: BOLT-ERROR: instrumentation-file-append-pid is not compatible with instrumentation-wait-forks.
+# LINK: BOLT-ERROR: Mach-O instrumentation: [[ARCHIVE]]([[MEMBER]]): expected a little-endian AArch64 ELF relocatable object;
+# LINK-SAME: use --runtime-instrumentation-lib to specify a Darwin arm64 runtime built on Linux or an arm64 Mac
+# MISSING: BOLT-ERROR: library not found: {{.*}}.missing.a

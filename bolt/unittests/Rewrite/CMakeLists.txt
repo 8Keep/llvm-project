@@ -7,12 +7,12 @@ set(LLVM_LINK_COMPONENTS
   )
 
 if ("AArch64" IN_LIST BOLT_TARGETS_TO_BUILD)
-  # The image of these tests initializes every target of BOLT.
-  set(section_tests BinarySectionMachOTest.cpp JITLinkLinkerTest.cpp
-      MachOLandingLayoutTest.cpp MachOSkippedFunctionsTest.cpp
-      MachOUnwindRewriterTest.cpp)
-  list(APPEND LLVM_LINK_COMPONENTS MC ${BOLT_TARGETS_TO_BUILD})
+  set(linker_tests JITLinkLinkerTest.cpp)
   list(APPEND LLVM_LINK_COMPONENTS AArch64AsmParser AArch64Disassembler)
+  # The image of these tests initializes every target of BOLT.
+  set(unwind_tests BinarySectionMachOTest.cpp MachOLandingLayoutTest.cpp
+      MachOSkippedFunctionsTest.cpp MachOUnwindRewriterTest.cpp)
+  list(APPEND LLVM_LINK_COMPONENTS MC ${BOLT_TARGETS_TO_BUILD})
 else()
   set(LLVM_OPTIONAL_SOURCES BinarySectionMachOTest.cpp JITLinkLinkerTest.cpp
       MachOLandingLayoutTest.cpp MachOSkippedFunctionsTest.cpp
@@ -20,15 +20,16 @@ else()
 endif()
 
 add_bolt_unittest_with_input_files(RewriteTests
-  ${section_tests}
+  ${linker_tests}
   MachODyldInfoTest.cpp
   MachOFDEsTest.cpp
   MachOTestUtils.cpp
   MachOUnsupportedOptionsTest.cpp
-  MachOUnwindInfoTest.cpp
   MachOWriter.cpp
   MachOWriterDyldTest.cpp
   MachOWriterSignTest.cpp
+  MachOUnwindInfoTest.cpp
+  ${unwind_tests}
 
   # FIXME RewriteTests uses `llvm::detail::TakeError(llvm::Error)` and
   #       `llvm::unittest::getInputFileDirectory()`, but linking to

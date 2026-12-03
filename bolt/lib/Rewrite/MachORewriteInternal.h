@@ -32,6 +32,9 @@
 
 namespace opts {
 
+// Options of other parts of BOLT.
+extern llvm::cl::opt<bool> Instrument;
+
 /// The functions without unwind information that the rewriter emits.
 enum MachONoUnwindFunctionsType : char {
   NUF_NONE,   /// Functions without unwind information are skipped.
@@ -39,8 +42,9 @@ enum MachONoUnwindFunctionsType : char {
   NUF_ALL     /// Emit all of them.
 };
 
-// Options of the rewriter. MachORewriteInstance.cpp and
-// MachORewriteSelection.cpp define them.
+// Options of the rewriter. MachORewriteInstance.cpp,
+// MachORewriteInstrumentation.cpp and MachORewriteSelection.cpp define them.
+extern llvm::cl::opt<bool> MachOAllowSectionless;
 extern llvm::cl::opt<MachONoUnwindFunctionsType> MachONoUnwindFunctions;
 extern llvm::cl::opt<bool> MachOReuseUnwindEntries;
 } // namespace opts
@@ -101,6 +105,9 @@ struct UnsupportedOption {
 /// requests: "-<name> <reason>", or the reason alone for a rule without a name.
 Error rejectUnsupportedOptions(ArrayRef<UnsupportedOption> Rules);
 
+/// Return \p E if it is a success or a rejection. Every other error is the
+/// failure of a link: return the rejection for it.
+Error rejectFailedLink(Error E);
 std::string headerPadOption(const MachOWriter::LayoutPlan &Plan);
 
 /// Return the size in bytes of the bank of landings that the rewriter

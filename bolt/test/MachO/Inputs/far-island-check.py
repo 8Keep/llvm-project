@@ -48,8 +48,10 @@ class Image:
             self.seg[name] = (int(va, 16), int(vm, 16), int(off), int(size))
             for prot in (initial, maximum):
                 assert not ("w" in prot and "x" in prot), f"{name}: W+X"
-            if name in ("__TEXT", "__BOLT"):
-                assert maximum == initial == "r-x", name
+            if name in ("__TEXT", "__BOLT", "__BOLT_DATA"):
+                assert (
+                    maximum == initial == ("rw-" if name == "__BOLT_DATA" else "r-x")
+                ), name
         self.base = self.seg["__TEXT"][0]
         self.sec, self.info = {}, {}
         for block in re.findall(
@@ -231,7 +233,21 @@ def check(old, new, sectionless=False):
         for fn in ("_main", "_far_recurse"):
             assert old.lsdas[starts[fn]] == new.lsdas[starts[fn]]
             new.offset("__BOLT", new.lsdas[copies[fn]], 1)
-        assert new.entry == old.entry == starts["_main"]
+        if "__BOLT_DATA" in new.seg:
+            assert new.entry == new.sym["__BOLT", "__bolt_instr_startup"]
+            data = ("__BOLT_DATA", "__data")
+            bss = ("__BOLT_DATA", "__bss")
+            a, n = new.sec[data]
+            b, m = new.sec[bss]
+            base, vm, _, _ = new.seg["__BOLT_DATA"]
+            assert a == base and n > 0 and new.info[data][1] == "S_REGULAR"
+            assert a + n <= b < b + m <= base + vm and new.info[bss][1] == "S_ZEROFILL"
+            off = new.offset("__BOLT_DATA", a, n)
+            assert any(
+                new.data[off : off + n]
+            ), "empty initialized instrumentation data"
+        else:
+            assert new.entry == old.entry == starts["_main"]
     else:
         assert len(starts) == 25 and 0 < len(copies) < 25, (len(starts), copies)
         assert "_cold23" in copies, "profile-hot leaf lost its island"

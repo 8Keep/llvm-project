@@ -10,8 +10,12 @@
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryData.h"
 #include "bolt/Core/BinarySection.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ExecutionEngine/JITLink/ELF_riscv.h"
 #include "llvm/ExecutionEngine/JITLink/JITLink.h"
+#include "llvm/ExecutionEngine/JITLink/aarch64.h"
+#include "llvm/ExecutionEngine/JITLink/riscv.h"
+#include "llvm/ExecutionEngine/JITLink/x86_64.h"
 #include "llvm/ExecutionEngine/Orc/Shared/ExecutorAddress.h"
 #include "llvm/ExecutionEngine/Orc/Shared/ExecutorSymbolDef.h"
 #include "llvm/Support/Debug.h"
@@ -21,6 +25,8 @@
 
 namespace llvm {
 namespace bolt {
+
+char DuplicateSymbolError::ID = 0;
 
 namespace {
 
@@ -55,6 +61,180 @@ Error markSectionsLive(jitlink::LinkGraph &G) {
   return jitlink::markAllSymbolsLive(G);
 }
 
+using namespace jitlink;
+
+// This is used only to print relocation names, not to select a linker.
+LinkGraph::GetEdgeKindNameFunction edgeNamesFor(const Triple &TT) {
+  if (TT.isAArch64())
+    return aarch64::getEdgeKindName;
+  if (TT.getArch() == Triple::x86_64)
+    return x86_64::getEdgeKindName;
+  if (TT.isRISCV())
+    return riscv::getEdgeKindName;
+  return getGenericEdgeKindName;
+}
+
+// Copy the loadable part of each graph, retaining symbol identity (especially
+// locals and section symbols). Only non-local names participate in resolution
+// between objects. Diagnose ambiguous definitions rather than implementing
+// general-purpose archive selection, weak coalescing or COMDAT selection.
+// The local symbols of the first object keep their names, by which BOLT
+// finds them after the link, so such a name is ambiguous too if a non-local
+// symbol has it.
+Expected<std::unique_ptr<LinkGraph>>
+combineObjectGraphs(ArrayRef<std::unique_ptr<LinkGraph>> Inputs) {
+  auto &First = *Inputs.front();
+  auto G = std::make_unique<LinkGraph>(
+      First.getName(), First.getSymbolStringPool(), First.getTargetTriple(),
+      First.getPointerSize(), First.getFeatures(),
+      edgeNamesFor(First.getTargetTriple()));
+  DenseMap<const Block *, Block *> Blocks;
+  DenseMap<const Symbol *, Symbol *> Symbols;
+  StringMap<Symbol *> Globals, Externals;
+  StringSet<> FirstObjectLocals;
+  for (auto &S : First.sections())
+    if (S.getMemLifetime() != orc::MemLifetime::NoAlloc)
+      for (auto *Sym : S.symbols())
+        if (Sym->getScope() == Scope::Local && Sym->hasName())
+          FirstObjectLocals.insert(*Sym->getName());
+  for (auto [I, Input] : llvm::enumerate(Inputs)) {
+    SmallVector<Section *> Sections;
+    for (auto &S : Input->sections())
+      Sections.push_back(&S);
+    llvm::sort(Sections, [](const Section *L, const Section *R) {
+      return L->getOrdinal() < R->getOrdinal();
+    });
+    for (Section *SrcSection : Sections) {
+      auto &S = *SrcSection;
+      if (S.getMemLifetime() == orc::MemLifetime::NoAlloc || S.empty())
+        continue;
+      StringRef Name =
+          I ? G->allocateName(S.getName() + ".bolt.extra." + Twine(I))
+            : S.getName();
+      if (Name.empty() || G->findSectionByName(Name))
+        return make_error<JITLinkError>(
+            "invalid or duplicate output section: " + Name);
+      auto &Dest = G->createSection(Name, S.getMemProt());
+      Dest.setMemLifetime(S.getMemLifetime());
+      for (auto *B : S.blocks()) {
+        auto *New =
+            B->isZeroFill()
+                ? &G->createZeroFillBlock(Dest, B->getSize(), B->getAddress(),
+                                          B->getAlignment(),
+                                          B->getAlignmentOffset())
+                : &G->createContentBlock(Dest, B->getContent(), B->getAddress(),
+                                         B->getAlignment(),
+                                         B->getAlignmentOffset());
+        Blocks[B] = New;
+      }
+      for (auto *Sym : S.symbols()) {
+        auto &B = *Blocks.lookup(&Sym->getBlock());
+        Symbol **Global = nullptr;
+        if (Sym->getScope() != Scope::Local) {
+          Global = &Globals[*Sym->getName()];
+          if (*Global || FirstObjectLocals.contains(*Sym->getName()))
+            return make_error<DuplicateSymbolError>(*Sym->getName());
+        }
+        const bool Private = I && Sym->getScope() == Scope::Local;
+        // Runtime-local labels must neither satisfy external references nor
+        // shadow primary function names in BOLT's symbol-address lookup.
+        auto &New =
+            Sym->hasName() && !Private
+                ? G->addDefinedSymbol(B, Sym->getOffset(), Sym->getName(),
+                                      Sym->getSize(), Sym->getLinkage(),
+                                      Sym->getScope(), Sym->isCallable(), true)
+                : G->addAnonymousSymbol(B, Sym->getOffset(), Sym->getSize(),
+                                        Sym->isCallable(), true);
+        New.setTargetFlags(Sym->getTargetFlags());
+        Symbols[Sym] = &New;
+        if (Global)
+          *Global = &New;
+      }
+    }
+    for (auto *Sym : Input->absolute_symbols()) {
+      if (Sym->getScope() != Scope::Local && Globals.count(*Sym->getName()))
+        return make_error<DuplicateSymbolError>(*Sym->getName());
+      auto &New = G->addAbsoluteSymbol(Sym->getName(), Sym->getAddress(),
+                                       Sym->getSize(), Sym->getLinkage(),
+                                       Sym->getScope(), true);
+      Symbols[Sym] = &New;
+      if (Sym->getScope() != Scope::Local)
+        Globals[*Sym->getName()] = &New;
+    }
+  }
+
+  for (auto [Src, Dst] : Blocks) {
+    for (const auto &E : Src->edges()) {
+      auto &T = E.getTarget();
+      auto *Target = Symbols.lookup(&T);
+      if (!Target) {
+        if (!T.isExternal())
+          return make_error<JITLinkError>(
+              "allocated section references discarded section " +
+              T.getSection().getName());
+        StringRef Name = *T.getName();
+        Target = Globals.lookup(Name);
+        if (!Target) {
+          auto &External = Externals[Name];
+          if (!External)
+            External = &G->addExternalSymbol(T.getName(), T.getSize(),
+                                             T.isWeaklyReferenced());
+          else if (!T.isWeaklyReferenced())
+            External->setWeaklyReferenced(false);
+          Target = External;
+        }
+      }
+      Dst->addEdge(E.getKind(), E.getOffset(), *Target, E.getAddend());
+    }
+  }
+  return G;
+}
+
+// The memory manager leaves each block's section-relative buffer offset in
+// its address. Rebase those exact offsets; never lay the blocks out twice.
+Error mapObjectSections(LinkGraph &G, BinaryContext &BC,
+                        JITLinkLinker::CheckedSectionsMapper &MapSections) {
+  DenseSet<Section *> Mapped;
+  SmallVector<std::pair<uint64_t, uint64_t>> Ranges;
+  std::string Problem;
+  Error MapperError = MapSections([&](const BinarySection &BS,
+                                      uint64_t Address) {
+    if (!Problem.empty())
+      return;
+    auto *S = BS.hasValidSectionID() ? G.findSectionByName(BS.getSectionID())
+                                     : nullptr;
+    if (!S || BS.isLinkOnly() || !Mapped.insert(S).second) {
+      Problem = ("invalid or duplicate mapping for " + BS.getName()).str();
+      return;
+    }
+    if ((Address & (BS.getAlignment() - 1)) ||
+        BS.getOutputSize() > UINT64_MAX - Address) {
+      Problem = ("unaligned or overflowing mapping for " + S->getName()).str();
+      return;
+    }
+    if (BS.getOutputSize())
+      Ranges.emplace_back(Address, Address + BS.getOutputSize());
+    for (auto *B : S->blocks())
+      B->setAddress(B->getAddress() + Address);
+  });
+  if (MapperError)
+    return MapperError;
+  if (!Problem.empty())
+    return make_error<JITLinkError>(Problem);
+  for (auto &S : G.sections()) {
+    if (S.empty() || Mapped.contains(&S))
+      continue;
+    auto BS = BC.getUniqueSectionByName(S.getName());
+    if (!BS || !BS->isLinkOnly())
+      return make_error<JITLinkError>("unmapped section " + S.getName());
+  }
+  llvm::sort(Ranges);
+  for (size_t I = 1; I < Ranges.size(); ++I)
+    if (Ranges[I - 1].second > Ranges[I].first)
+      return make_error<JITLinkError>("overlapping sections");
+  return Error::success();
+}
+
 void reassignSectionAddress(jitlink::LinkGraph &LG,
                             const BinarySection &BinSection, uint64_t Address) {
   auto *JLSection = LG.findSectionByName(BinSection.getSectionID());
@@ -72,22 +252,45 @@ void reassignSectionAddress(jitlink::LinkGraph &LG,
   }
 }
 
+/// The memory of a link of several objects: one aligned layout for each
+/// section.
+class GroupedLinkMemory : public jitlink::JITLinkMemoryManager {
+  ExecutableFileMemoryManager &MM;
+
+public:
+  explicit GroupedLinkMemory(ExecutableFileMemoryManager &MM) : MM(MM) {}
+
+  void allocate(const jitlink::JITLinkDylib *JD, jitlink::LinkGraph &G,
+                OnAllocatedFunction OnAllocated) override {
+    MM.allocateSections(G, std::move(OnAllocated), /*UseSectionOffsets=*/true);
+  }
+
+  void deallocate(std::vector<FinalizedAlloc> Allocs,
+                  OnDeallocatedFunction OnDeallocated) override {
+    MM.deallocate(std::move(Allocs), std::move(OnDeallocated));
+  }
+};
+
 } // anonymous namespace
 
 struct JITLinkLinker::Context : jitlink::JITLinkContext {
   JITLinkLinker &Linker;
   jitlink::JITLinkMemoryManager &Memory;
   JITLinkLinker::CheckedSectionsMapper MapSections;
+  /// A link of several objects. The sections keep the layout that the memory
+  /// manager gave them, and every symbol has to be found.
+  const bool Grouped;
   /// The destination of the failure of the link, and the flag that says whether
   /// the link is over: both are read when jitlink::link() returns.
   Error &Failure;
   bool &Done;
 
   Context(JITLinkLinker &Linker, jitlink::JITLinkMemoryManager &Memory,
-          JITLinkLinker::CheckedSectionsMapper MapSections, Error &Failure,
-          bool &Done)
+          JITLinkLinker::CheckedSectionsMapper MapSections, bool Grouped,
+          Error &Failure, bool &Done)
       : JITLinkContext(&Linker.Dylib), Linker(Linker), Memory(Memory),
-        MapSections(std::move(MapSections)), Failure(Failure), Done(Done) {}
+        MapSections(std::move(MapSections)), Grouped(Grouped), Failure(Failure),
+        Done(Done) {}
 
   ~Context() { Done = true; }
 
@@ -105,6 +308,8 @@ struct JITLinkLinker::Context : jitlink::JITLinkContext {
                          jitlink::PassConfiguration &Config) override {
     Config.PrePrunePasses.push_back(markSectionsLive);
     Config.PostAllocationPasses.push_back([this](auto &G) -> Error {
+      if (Grouped)
+        return mapObjectSections(G, Linker.BC, MapSections);
       return MapSections([&G](const BinarySection &Section, uint64_t Address) {
         reassignSectionAddress(G, Section, Address);
       });
@@ -162,6 +367,12 @@ struct JITLinkLinker::Context : jitlink::JITLinkContext {
         }
       }
 
+      if (Grouped &&
+          Symbol.second == jitlink::SymbolLookupFlags::RequiredSymbol) {
+        LC->run(
+            make_error<jitlink::JITLinkError>("unresolved symbol: " + SymName));
+        return;
+      }
       LLVM_DEBUG(dbgs() << "Resolved to address 0x0\n");
       AllResults[Symbol.first] =
           orc::ExecutorSymbolDef(orc::ExecutorAddr(0), JITSymbolFlags());
@@ -218,10 +429,13 @@ void JITLinkLinker::loadObject(MemoryBufferRef Obj,
     exit(1);
   }
 
-  Error Failure = linkGraph(std::move(*LG), [&](SectionMapper MapSection) {
-    MapSections(std::move(MapSection));
-    return Error::success();
-  });
+  Error Failure = linkGraph(
+      std::move(*LG),
+      [&](SectionMapper MapSection) {
+        MapSections(std::move(MapSection));
+        return Error::success();
+      },
+      /*Grouped=*/false);
   if (Failure) {
     errs() << "BOLT-ERROR: JITLink failed: " << Failure << '\n';
     // It is printed. Destroy it: a leak checker reports the payload of a
@@ -232,13 +446,18 @@ void JITLinkLinker::loadObject(MemoryBufferRef Obj,
 }
 
 Error JITLinkLinker::linkGraph(std::unique_ptr<jitlink::LinkGraph> G,
-                               CheckedSectionsMapper MapSections) {
+                               CheckedSectionsMapper MapSections,
+                               bool Grouped) {
   assert(!LinkFailed && "a linker cannot be used after a failed link");
   Error Failure = Error::success();
   bool Done = false;
+  GroupedLinkMemory GroupedMemory(*MM);
+  jitlink::JITLinkMemoryManager &Memory =
+      Grouped ? static_cast<jitlink::JITLinkMemoryManager &>(GroupedMemory)
+              : *MM;
   jitlink::link(std::move(G),
-                std::make_unique<Context>(*this, *MM, std::move(MapSections),
-                                          Failure, Done));
+                std::make_unique<Context>(*this, Memory, std::move(MapSections),
+                                          Grouped, Failure, Done));
   assert(Done && "the link continues after jitlink::link() has returned");
   return Failure;
 }
@@ -260,7 +479,8 @@ Error JITLinkLinker::linkObject(MemoryBufferRef Obj,
     if (S.getName().empty() && !S.empty())
       return make_error<jitlink::JITLinkError>("section without a name in " +
                                                Obj.getBufferIdentifier());
-  Error Failure = linkGraph(std::move(*G), std::move(MapSections));
+  Error Failure =
+      linkGraph(std::move(*G), std::move(MapSections), /*Grouped=*/false);
   if (Failure)
     discardFailedLink();
   return Failure;
@@ -282,6 +502,37 @@ void JITLinkLinker::discardFailedLink() {
     if (!Section.hasSectionRef())
       Section.clearContents();
   }
+}
+
+Error JITLinkLinker::loadObjects(
+    ArrayRef<MemoryBufferRef> Objects, CheckedSectionsMapper MapSections,
+    function_ref<Error(jitlink::LinkGraph &)> Prepare) {
+  if (Objects.empty() || !isFresh())
+    return make_error<jitlink::JITLinkError>(
+        "expected objects and a fresh linker");
+  SmallVector<std::unique_ptr<jitlink::LinkGraph>> Inputs;
+  for (auto Obj : Objects) {
+    auto G = jitlink::createLinkGraphFromObject(Obj, BC.getSymbolStringPool());
+    if (!G)
+      return G.takeError();
+    if ((*G)->getTargetTriple().getArch() != BC.TheTriple->getArch() ||
+        (!Inputs.empty() &&
+         (*G)->getTargetTriple() != Inputs.front()->getTargetTriple()))
+      return make_error<jitlink::JITLinkError>("incompatible target for " +
+                                               Obj.getBufferIdentifier());
+    Inputs.push_back(std::move(*G));
+  }
+  auto G = combineObjectGraphs(Inputs);
+  if (!G)
+    return G.takeError();
+  if (Prepare)
+    if (Error E = Prepare(**G))
+      return E;
+  Error Failure =
+      linkGraph(std::move(*G), std::move(MapSections), /*Grouped=*/true);
+  if (Failure)
+    discardFailedLink();
+  return Failure;
 }
 
 std::optional<JITLinkLinker::SymbolInfo>

@@ -9,11 +9,13 @@
 # DEFINE: %{dump} = llvm-objdump --macho --private-headers --unwind-info
 # DEFINE: %{check} = %python %S/Inputs/check-rx-sections.py
 
-## With a roomy pad, the RX segment has a pure code section and a regular
-## section covering the complete tail.
+## With a roomy pad, both plain and instrumented RX segments have a pure code
+## section and a regular section covering the complete tail.
 # RUN: %{link} -headerpad 0x800 -o %t.full
 # RUN: %{rewrite} %t.full -o %t.opt | FileCheck %s --check-prefix=ALL
 # RUN: %{dump} %t.opt | %{check} split %t.opt 0xc800000
+# RUN: %if bolt-runtime-darwin-arm64 %{ %{rewrite} %t.full -instrument -o %t.instr | FileCheck %s --check-prefix=ALL %}
+# RUN: %if bolt-runtime-darwin-arm64 %{ %{dump} %t.instr | %{check} split %t.instr %}
 
 ## This pad fits either two RX sections or one mixed RX section and a partial
 ## branch island bank. The second RX header must not cost either of the two

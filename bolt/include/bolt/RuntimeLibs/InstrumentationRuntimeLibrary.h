@@ -22,8 +22,26 @@
 namespace llvm {
 namespace bolt {
 
+/// Data shared by the instrumentation pass, the object emitter and the
+/// rewriter.
+struct InstrumentationRuntimeABI {
+  /// The file-note runtime redirects start/fini through trampolines and puts
+  /// counters before configuration. The loaded-table runtime is entered by
+  /// the rewriter and puts counters last for zero-fill storage.
+  enum class Kind { FileBacked, Loaded };
+  Kind Layout = Kind::FileBacked;
+  /// When present, the rewriter fills this word with its own unslid address.
+  StringRef SlideWord;
+  /// Optional alternative to the command-line option's default archive.
+  StringRef ArchiveName;
+  bool usesRewriterHooks() const { return Layout == Kind::Loaded; }
+};
+
 class InstrumentationRuntimeLibrary : public RuntimeLibrary {
 public:
+  explicit InstrumentationRuntimeLibrary(InstrumentationRuntimeABI ABI = {})
+      : ABI(ABI) {}
+
   /// The runtime installed by the rewriter when instrumentation is requested.
   static InstrumentationRuntimeLibrary &get(BinaryContext &BC) {
     assert(BC.getRuntimeLibrary() &&
@@ -31,6 +49,7 @@ public:
     return static_cast<InstrumentationRuntimeLibrary &>(
         *BC.getRuntimeLibrary());
   }
+  const InstrumentationRuntimeABI &getABI() const { return ABI; }
 
   void setSummary(std::unique_ptr<InstrumentationSummary> &&S) {
     Summary.swap(S);
@@ -47,12 +66,14 @@ public:
   void link(BinaryContext &BC, StringRef ToolPath, BOLTLinker &Linker,
             BOLTLinker::SectionsMapper MapSections) override;
 
-  /// Return the path of the archive of the runtime.
+  /// Return the requested archive, or the default one for this runtime ABI.
   std::string getRuntimePath(StringRef ToolPath) const;
 
 private:
   void resolveEntryHooks(StringRef LibPath, BOLTLinker &Linker);
 
+  /// Serialize the tables read by the profiling runtime. Entry redirects
+  /// preserve input entry addresses; other modes use final output addresses.
   std::string buildTables(BinaryContext &BC);
 
   /// Create a non-allocatable ELF section with read-only tables necessary for
@@ -61,6 +82,7 @@ private:
   /// disk, this is not loaded by the system.
   void emitTablesAsELFNote(BinaryContext &BC);
 
+  const InstrumentationRuntimeABI ABI;
   std::unique_ptr<InstrumentationSummary> Summary;
 };
 

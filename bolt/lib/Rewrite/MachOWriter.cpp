@@ -288,6 +288,8 @@ class Writer final : public MachOWriter {
   bool HasFunctionStarts = false;
   // entryoff of LC_MAIN, if the image has the command.
   std::optional<uint64_t> Entry;
+  // The address that setEntryAddress() got, if it was called.
+  std::optional<uint64_t> NewEntry;
   // The file range that LC_ENCRYPTION_INFO_64 names, if it is not empty. The
   // bytes are not encrypted: create() rejects an image that says they are.
   std::optional<Range> Crypt;
@@ -421,6 +423,7 @@ public:
     NewStarts.push_back(VA);
   }
   void setKeepUUID(bool Keep) override { KeepUUID = Keep; }
+  void setEntryAddress(uint64_t VA) override { NewEntry = VA; }
   void setMatchImageOffset(bool Match) override { MatchImageOffset = Match; }
   void setOutputName(StringRef S) override {
     OutputName = sys::path::filename(S).str();
@@ -1711,6 +1714,33 @@ Error Writer::build(std::string &Output, std::vector<std::string> &Messages,
   if (Error E = makeSegments(SegCmds, NewVA, NewFO))
     return E;
   auto Cmds = Commands;
+  if (NewEntry) {
+    if (Header.filetype != MH_EXECUTE || !Entry)
+      return error("setting an entry requires an executable with LC_MAIN");
+    uint64_t VA = *NewEntry;
+    unsigned Width = Header.cputype == CPU_TYPE_ARM64 ? 4 : 1;
+    bool Executable = false;
+    if (auto Off = fileOffset(VA, Width)) {
+      for (auto [I, S] : enumerate(Segments))
+        if (VA >= S.VMAddr && fits(VA - S.VMAddr, Width, S.FileSize) &&
+            *Off >= HeaderLimit && (SegHeaders[I].initprot & VM_PROT_EXECUTE))
+          Executable = true;
+    }
+    for (const Segment &S : NewSegments)
+      if (VA >= S.Address && fits(VA - S.Address, Width, S.Contents.size()) &&
+          (S.Prot & VM_PROT_EXECUTE))
+        Executable = true;
+    if (!Executable || VA < getImageBase() || VA % Width)
+      return error("LC_MAIN entry is not aligned file-backed executable code");
+    // entryoff is the distance of the entry from the Mach-O header, as
+    // ld64.lld computes it (LCMain in lld/MachO/Writer.cpp). A segment
+    // without file contents before the entry makes it larger than the
+    // offset of the entry in the file.
+    for (Command &C : Cmds)
+      if (C.Type == LC_MAIN)
+        write64le(C.Bytes.data() + offsetof(entry_point_command, entryoff),
+                  VA - getImageBase());
+  }
   auto Tail = Pieces;
   LayoutRequest Request;
   for (const Command &C : SegCmds)

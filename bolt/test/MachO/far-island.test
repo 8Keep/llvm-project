@@ -14,14 +14,26 @@
 # DEFINE: %{report} = FileCheck %s --check-prefix=ALL < %t.log
 # DEFINE: %{opt} = %macho_bolt %{input} -skip-funcs=_far_seed -o %{input}.opt > %t.log && %{report} && \
 # DEFINE:   %{check} %{input} %{input}.opt %t.log
+# DEFINE: %{instr} = %macho_bolt %{input} -skip-funcs=_far_seed -instrument --instrumentation-file=%t.fdata -o %{input}.instr > %t.log && %{report} && \
+# DEFINE:   %{check} %{input} %{input}.instr %t.log
 # DEFINE: %{native} = %{verify} %{input} %{input}.opt && %{input} && %{input}.opt && \
 # DEFINE:   %{check} --rpath %{input}.opt && %{verify} %{input}.opt.rpath && %{input}.opt.rpath
+# DEFINE: %{native-instr} = %{verify} %{input}.instr && rm -f %t.fdata && %{input}.instr && \
+# DEFINE:   FileCheck %s --check-prefix=FDATA < %t.fdata && mv %t.fdata %t.original.fdata && \
+# DEFINE:   %{check} --rpath %{input}.instr && %{verify} %{input}.instr.rpath && %{input}.instr.rpath && \
+# DEFINE:   sort %t.original.fdata > %t.expected && sort %t.fdata > %t.actual && diff %t.expected %t.actual
 
 # RUN: %{opt}
+# RUN: %if bolt-runtime-darwin-arm64 %{ %{instr} %}
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{native} %}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} && bolt-runtime-darwin-arm64 %{ %{native-instr} %}
 # REDEFINE: %{input} = %t.apple
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{opt} %}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} && bolt-runtime-darwin-arm64 %{ %{instr} %}
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{native} %}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} && bolt-runtime-darwin-arm64 %{ %{native-instr} %}
 
 # The verifier derives this same row independently from the encoded branches.
 # ALL: BOLT-INFO: entry redirects: 0 direct, 4 via branch islands, 0 not redirected{{$}}
+# FDATA-DAG: {{^}}1 _main {{[0-9a-f]+}} 1 _far_tiny 0 0 1{{$}}
+# FDATA-DAG: {{^}}1 _far_recurse {{[0-9a-f]+}} 1 _far_recurse 0 0 3{{$}}

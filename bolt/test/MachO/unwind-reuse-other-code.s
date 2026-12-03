@@ -11,7 +11,7 @@
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld_nopad -headerpad 0xc0 -lc++abi %t.o -o %t.raw
-# RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 48 0
+# RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 112 0
 # RUN: llvm-nm -n %t.exe > %t.in.txt
 # RUN: llvm-objdump --macho --unwind-info %t.exe >> %t.in.txt
 # RUN: FileCheck %s --check-prefix=INPUT < %t.in.txt
@@ -25,14 +25,14 @@
 
 # RUN: %clang %macho_cflags -Wa,-defsym,SIGNED=1 -c %s -o %t.signed.o
 # RUN: %macho_lld_nopad -headerpad 0xc0 -lc++abi %t.signed.o -o %t.signed.raw
-# RUN: %python %S/Inputs/tighten-unwind.py %t.signed.raw %t.signed.exe 48 0
+# RUN: %python %S/Inputs/tighten-unwind.py %t.signed.raw %t.signed.exe 112 0
 # RUN: llvm-bolt %t.signed.exe -o %t.signed.bolt \
 # RUN:   | FileCheck %s --check-prefix=SIGNED
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.signed.raw && %t.signed.bolt %}
 
 # RUN: %clang %macho_cflags -Wa,-defsym,CUSTOM=1 -c %s -o %t.custom.o
 # RUN: %macho_lld_nopad -headerpad 0xc0 -lc++abi %t.custom.o -o %t.custom.raw
-# RUN: %python %S/Inputs/tighten-unwind.py %t.custom.raw %t.custom.exe 40 0
+# RUN: %python %S/Inputs/tighten-unwind.py %t.custom.raw %t.custom.exe 104 0
 # RUN: llvm-bolt %t.custom.exe -o %t.custom.bolt \
 # RUN:   | FileCheck %s --check-prefix=CUSTOM
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.custom.raw && %t.custom.bolt %}
