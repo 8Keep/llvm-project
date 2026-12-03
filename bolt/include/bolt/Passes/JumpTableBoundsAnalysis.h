@@ -119,11 +119,31 @@ public:
   /// again.
   std::vector<Rejected> analyze();
 
+  /// Return the functions that are skipped and whose control flow graph could
+  /// confirm where a jump table of another function ends: the file describes
+  /// them as code, and a table of a function with registered tables ends where
+  /// one of their tables starts. The functions are in address order. examine()
+  /// changes the result: the function that it examined is not returned again,
+  /// and the functions that the tables of that function end at are added.
+  std::vector<BinaryFunction *> getFunctionsToExamine() const;
+
+  /// Register the jump tables of \p Function with it, the way analyze() does it
+  /// for a function that is going to be emitted. The function is one that is
+  /// skipped, that the file describes as code and that has been disassembled
+  /// since analyze() examined it: one of getFunctionsToExamine(), for example.
+  /// If the caller then builds a control flow graph for the function,
+  /// verifyTables() checks its tables on it. Return false if the function is
+  /// not of this kind or if one of its tables cannot be used: nothing is
+  /// registered then, and the function confirms nothing.
+  bool examine(BinaryFunction &Function);
+
   /// Find the functions whose jump tables are known: the control flow graph
   /// confirms what analyze() assumed, and so does the graph of the function
   /// with the table that another table ends at. Must be called once, when the
-  /// functions that are going to be emitted have control flow graphs, before
-  /// rewriteDispatches() and getBranchTargets() are called.
+  /// functions that are going to be emitted, and the ones that examine()
+  /// registered tables with, have control flow graphs, before
+  /// rewriteDispatches() and getBranchTargets() are called. The graph of a
+  /// function that is skipped is not used after this call.
   ///
   /// \p EnteredInside are the functions whose code in the input can be entered
   /// at an address that their control flow graph does not have as an entry, for
@@ -365,8 +385,12 @@ private:
                       std::string &Explanation);
 
   /// Jump table branches of the functions that tables are registered with:
-  /// the ones that are going to be emitted.
+  /// the ones that are going to be emitted, and those of examine().
   DenseMap<BinaryFunction *, std::vector<Site>> Sites;
+
+  /// The branches that analyze() found in the functions that are skipped and
+  /// that the file describes as code, until examine() processes them.
+  DenseMap<BinaryFunction *, std::vector<FoundSite>> UnexaminedSites;
 
   /// The number of branches for which analyze() found or assumed the table at
   /// an address, before their control flow graphs are checked.

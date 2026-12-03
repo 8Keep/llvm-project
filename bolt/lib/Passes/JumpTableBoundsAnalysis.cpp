@@ -1100,9 +1100,9 @@ JumpTableBoundsAnalysis::analyze() {
   llvm::sort(TableAddresses);
   TableAddresses.erase(llvm::unique(TableAddresses), TableAddresses.end());
 
-  // The tables of the functions that are skipped are not read: what was
-  // found about such a function shows where the table of another function
-  // could end, and nothing else.
+  // The tables of the functions that are skipped are not read here: what was
+  // found about such a function shows where the table of another function could
+  // end, and nothing else, unless examine() is called for it.
   for (FoundSite &Found : FoundSites) {
     if (!Found.IsEmitted)
       continue;
@@ -1123,9 +1123,13 @@ JumpTableBoundsAnalysis::analyze() {
       ++End;
     const MutableArrayRef<FoundSite> FunctionSites =
         MutableArrayRef<FoundSite>(FoundSites).slice(Begin, End - Begin);
-    // Nothing is registered with a function that is skipped.
-    if (!FunctionSites.front().IsEmitted)
+    // What was found about a function that is skipped, which is known to be
+    // code, is kept for examine().
+    if (!FunctionSites.front().IsEmitted) {
+      UnexaminedSites[&Function].assign(FunctionSites.begin(),
+                                        FunctionSites.end());
       continue;
+    }
     std::string Explanation;
     if (!registerTables(Function, FunctionSites, Explanation)) {
       reject(Function, Obstacle::UnknownTable, std::move(Explanation));
@@ -1134,6 +1138,42 @@ JumpTableBoundsAnalysis::analyze() {
   }
 
   return RejectedFunctions;
+}
+
+std::vector<BinaryFunction *>
+JumpTableBoundsAnalysis::getFunctionsToExamine() const {
+  std::vector<BinaryFunction *> Functions;
+  for (const auto &[Function, FunctionSites] : Sites) {
+    for (const Site &S : FunctionSites) {
+      if (!S.EndedByTable)
+        continue;
+      BinaryFunction *User = TableUsers.lookup(*S.EndedByTable);
+      if (User && UnexaminedSites.count(User))
+        Functions.push_back(User);
+    }
+  }
+  llvm::sort(Functions, [](const BinaryFunction *A, const BinaryFunction *B) {
+    return A->getAddress() < B->getAddress();
+  });
+  Functions.erase(llvm::unique(Functions), Functions.end());
+  return Functions;
+}
+
+bool JumpTableBoundsAnalysis::examine(BinaryFunction &Function) {
+  assert(!AreTablesVerified && "the jump tables are verified once");
+  const auto Unexamined = UnexaminedSites.find(&Function);
+  if (Unexamined == UnexaminedSites.end() ||
+      Function.getState() != BinaryFunction::State::Disassembled)
+    return false;
+  std::vector<FoundSite> FunctionSites = std::move(Unexamined->second);
+  UnexaminedSites.erase(Unexamined);
+  for (FoundSite &Found : FunctionSites) {
+    readTable(Found);
+    recordBranch(Found);
+  }
+  // The function is skipped: nothing has to be explained to the user.
+  std::string Explanation;
+  return registerTables(Function, FunctionSites, Explanation);
 }
 
 JumpTableBoundsAnalysis::AddressState
@@ -1379,7 +1419,16 @@ void JumpTableBoundsAnalysis::verifyTables(
     else
       checkFunction(*Function, Check);
     Check.IsEnteredInside = EnteredInside.count(Function);
+    // A function that is skipped does not get new instructions.
+    if (Function->isIgnored())
+      Check.Dispatches.clear();
   }
+  assert(llvm::none_of(Checks,
+                       [](const auto &Check) {
+                         return Check.first->isIgnored() &&
+                                !Check.second.Dispatches.empty();
+                       }) &&
+         "instructions to replace in a function that is skipped");
 
   // A table that ends where another table starts relies on the address of the
   // other table. The compiler does not generate code that refers to the inside

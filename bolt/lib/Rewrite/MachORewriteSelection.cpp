@@ -444,6 +444,8 @@ Error MachORewriteInstance::selectFunctionsToProcess() {
       continue;
     }
     if (Function.isIgnored()) {
+      if (!Function.isPseudo())
+        UnselectedFunctions.insert(&Function);
       skipFunction(Function, ProfileReader ? SkipReason::NotInProfileOrExcluded
                                            : SkipReason::Excluded);
       continue;

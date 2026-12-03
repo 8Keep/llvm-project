@@ -180,11 +180,44 @@ protected:
       ASSERT_FALSE(errorToBool(Function->buildCFG(/*AllocatorId=*/0)));
     for (BinaryFunction *Function : Examined)
       Function->postProcessCFG();
+    if (ExamineSkippedFunctions)
+      ASSERT_NO_FATAL_FAILURE(examineSkippedFunctions());
     if (ChangeGraphs)
       ChangeGraphs();
     // The analysis reports where the branches go once it has checked the
     // tables.
     Analysis->verifyTables(getFunctionsEnteredInside());
+    for (BinaryFunction *Function : ExaminedToConfirm)
+      Function->setIgnored();
+  }
+
+  /// Build a control flow graph for the functions that are skipped and that the
+  /// analysis requests, the way a rewriter does it for a function that is
+  /// skipped only because of the user's selection.
+  void examineSkippedFunctions() {
+    DenseSet<const BinaryFunction *> Tried;
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (BinaryFunction *Function : Analysis->getFunctionsToExamine()) {
+        // The analysis requests a function once.
+        ASSERT_TRUE(Tried.insert(Function).second);
+        RequestedForExamination.push_back(Function->getAddress());
+        Function->setSimple(true);
+        ASSERT_FALSE(errorToBool(Function->disassemble()));
+        if (!Analysis->examine(*Function)) {
+          Function->setIgnored();
+          continue;
+        }
+        Function->validateInternalBranches();
+        Function->postProcessEntryPoints();
+        Function->postProcessJumpTables();
+        ASSERT_FALSE(errorToBool(Function->buildCFG(/*AllocatorId=*/0)));
+        Function->postProcessCFG();
+        ASSERT_TRUE(Function->isIgnored() && Function->hasCFG());
+        ExaminedToConfirm.push_back(Function);
+        Changed = true;
+      }
+    }
   }
 
   /// Run the first part of the analysis, and do with the functions that it
@@ -236,6 +269,13 @@ protected:
   /// The addresses of the functions whose code something enters at an address
   /// that the test does not show to the analysis.
   std::vector<uint64_t> EnteredInside;
+  /// Let the analysis check the tables of functions that are skipped on
+  /// their graphs, where the table of another function ends at one of them.
+  bool ExamineSkippedFunctions{false};
+  /// The functions that are skipped and got a graph for that, and the
+  /// addresses of all the functions that the analysis requested.
+  std::vector<BinaryFunction *> ExaminedToConfirm;
+  std::vector<uint64_t> RequestedForExamination;
   JumpTableBoundsAnalysis::Policy Policy;
   std::unique_ptr<JumpTableBoundsAnalysis> Analysis;
   /// The functions that the first part of the analysis rejects.
@@ -1313,6 +1353,187 @@ TEST_F(JumpTableRewriteTest, TableAfterATableOfCodeThatIsNotDescribed) {
       reported(A.Address, A.Branch, "the size of the table is not known"))
       << Output;
   EXPECT_EQ(dispatch(A), InputDispatch);
+}
+
+TEST_F(JumpTableRewriteTest, TableAfterATableOfAFunctionThatIsExamined) {
+  // The function with the second table is skipped, and it is given a
+  // control flow graph to check its table on. The graph confirms the address
+  // of the table, and with it the size of the first one.
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({1, 0, 1});
+  const Switch A = addSwitch(First, 3, /*Limit=*/0);
+  const Switch B = addSwitch(Second, 2, /*Limit=*/0);
+  Functions.back().IsIgnored = true;
+  ExamineSkippedFunctions = true;
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(RequestedForExamination, std::vector<uint64_t>({B.Address}));
+  EXPECT_TRUE(RejectedFunctions.empty());
+  EXPECT_EQ(Reasons[A.Address], std::nullopt);
+  EXPECT_EQ(dispatch(A), NewDispatch);
+  EXPECT_EQ(block(A.Address, A.Branch).succ_size(), 2u);
+  // The skipped function is not changed, and the destination of its branch is
+  // known.
+  EXPECT_TRUE(function(B.Address).isIgnored());
+  EXPECT_FALSE(function(B.Address).hasCFG());
+  EXPECT_EQ(Reasons.count(B.Address), 0u);
+  EXPECT_EQ(targets(B.Branch),
+            std::vector<uint64_t>({B.Cases[1], B.Cases[0], B.Cases[1]}));
+  EXPECT_EQ(statistics(),
+            "BOLT-INFO: 1 jump tables in 1 functions were analyzed, the limit "
+            "of the index gives the number of entries of 0 of them\n");
+}
+
+TEST_F(JumpTableRewriteTest,
+       TableAfterATableOfAnExaminedFunctionThatIsEntered) {
+  // The function with the second table is skipped and is examined, but
+  // other code enters it at an address that its graph does not have: the graph
+  // confirms nothing about the code of the input.
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({1, 0, 1});
+  const Switch A = addSwitch(First, 3, /*Limit=*/0);
+  const Switch B = addSwitch(Second, 2, /*Limit=*/2);
+  Functions.back().IsIgnored = true;
+  EnteredInside = {B.Address};
+  ExamineSkippedFunctions = true;
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(RequestedForExamination, std::vector<uint64_t>({B.Address}));
+  EXPECT_EQ(ExaminedToConfirm.size(), 1u);
+  EXPECT_EQ(Reasons[A.Address], Obstacle::UnknownTable);
+  EXPECT_TRUE(
+      reported(A.Address, A.Branch, "the size of the table is not known"))
+      << Output;
+  EXPECT_TRUE(targets(B.Branch).empty());
+}
+
+TEST_F(JumpTableRewriteTest, TablesOfTwoFunctionsThatAreExamined) {
+  // Three tables that follow each other. The functions with the second and
+  // with the third one are skipped. The analysis requests the second
+  // function, and when it knows the table of that one, for the third.
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({1, 0});
+  const uint64_t Third = Constants->emitBytes({0, 1, 1});
+  const Switch A = addSwitch(First, 2, /*Limit=*/0);
+  const Switch B = addSwitch(Second, 2, /*Limit=*/0);
+  Functions.back().IsIgnored = true;
+  const Switch C = addSwitch(Third, 2, /*Limit=*/0);
+  Functions.back().IsIgnored = true;
+  ExamineSkippedFunctions = true;
+  rewrite();
+
+  EXPECT_EQ(RequestedForExamination,
+            std::vector<uint64_t>({B.Address, C.Address}));
+  EXPECT_EQ(Reasons[A.Address], std::nullopt);
+  EXPECT_EQ(dispatch(A), NewDispatch);
+  EXPECT_EQ(block(A.Address, A.Branch).succ_size(), 2u);
+}
+
+TEST_F(JumpTableRewriteTest, TableAfterATableThatAnExaminedFunctionRefutes) {
+  // The same three tables. The graph of the third function shows that the
+  // register of its table can have another address: the second function
+  // does not confirm its table, and the first one is skipped.
+  const uint64_t Other = Constants->emitBytes({0, 1, 0xff, 0xff});
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({1, 0});
+  const uint64_t Third = Constants->emitBytes({0, 1});
+  const Switch A = addSwitch(First, 2, /*Limit=*/0);
+  const Switch B = addSwitch(Second, 2, /*Limit=*/0);
+  Functions.back().IsIgnored = true;
+  const uint64_t Address = Text->here();
+  const uint64_t Join = Address + 4 * 6;
+  const uint64_t Base = Join + 4 * 4;
+  Text->emit(
+      {a64::cbz(0, Address, Address + 16), a64::adrp(8, Address + 4, Other),
+       a64::addImm(8, 8, Other & 0xfff), a64::b(Address + 12, Join),
+       a64::adrp(8, Address + 16, Third), a64::addImm(8, 8, Third & 0xfff)});
+  Text->emit({a64::adr(9, Join, Base), a64::ldrbIndexed(10, 8, 1),
+              a64::addShifted(9, 9, 10, 2)});
+  const uint64_t Branch = Text->emit(a64::br(9));
+  Text->emit({a64::ret(), a64::ret()});
+  Functions.push_back({Address, Text->here(), /*IsCode=*/true});
+  Functions.back().IsIgnored = true;
+  ExamineSkippedFunctions = true;
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(RequestedForExamination,
+            std::vector<uint64_t>({B.Address, Address}));
+  EXPECT_EQ(Reasons[A.Address], Obstacle::UnknownTable);
+  EXPECT_TRUE(
+      reported(A.Address, A.Branch, "the size of the table is not known"))
+      << Output;
+  EXPECT_EQ(dispatch(A), InputDispatch);
+  EXPECT_TRUE(targets(B.Branch).empty());
+  EXPECT_TRUE(targets(Branch).empty());
+}
+
+TEST_F(JumpTableRewriteTest, TableAfterATableThatCannotBeExamined) {
+  // Two functions that are skipped use the second table as theirs: the
+  // analysis registers nothing with the one that it requests, and the first
+  // table has no known size.
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({1, 0, 1});
+  const Switch A = addSwitch(First, 3, /*Limit=*/0);
+  const Switch B = addSwitch(Second, 2, /*Limit=*/0);
+  Functions.back().IsIgnored = true;
+  const Switch C = addSwitch(Second, 2, /*Limit=*/0);
+  Functions.back().IsIgnored = true;
+  ExamineSkippedFunctions = true;
+  rewrite();
+
+  EXPECT_EQ(RequestedForExamination, std::vector<uint64_t>({C.Address}));
+  EXPECT_TRUE(ExaminedToConfirm.empty());
+  EXPECT_TRUE(function(C.Address).jumpTables().empty());
+  EXPECT_EQ(Reasons[A.Address], Obstacle::UnknownTable);
+  EXPECT_EQ(dispatch(A), InputDispatch);
+  EXPECT_TRUE(targets(B.Branch).empty());
+  EXPECT_TRUE(targets(C.Branch).empty());
+}
+
+TEST_F(JumpTableRewriteTest, FunctionsNotRequestedForExamination) {
+  // The analysis requests a function that is skipped only if the table
+  // of a function with known tables ends at one of its tables, and only if
+  // the file describes the function as code.
+  const uint64_t First = Constants->emitBytes({0, 1});
+  const uint64_t Second = Constants->emitBytes({1, 0, 0xff});
+  const uint64_t Third = Constants->emitBytes({0, 1});
+  const uint64_t Fourth = Constants->emitBytes({1, 0, 1});
+  const Switch A = addSwitch(First, 2, /*Limit=*/2);
+  // No table ends at the table of this function.
+  const Switch B = addSwitch(Second, 2, /*Limit=*/0);
+  Functions.back().IsIgnored = true;
+  const Switch C = addSwitch(Third, 2, /*Limit=*/0);
+  // The file says that the bytes of this function are not code: it is not
+  // examined, and the table before its table continues.
+  const Switch D = addSwitch(Fourth, 2, /*Limit=*/0);
+  Functions.back().IsIgnored = true;
+  Functions.back().IsCode = false;
+  // The function with the table that this table ends at has a graph.
+  Constants->emitBytes({0xff});
+  const uint64_t Fifth = Constants->emitBytes({0, 1});
+  const uint64_t Sixth = Constants->emitBytes({1, 0, 1});
+  const Switch E = addSwitch(Fifth, 3, /*Limit=*/0);
+  const Switch F = addSwitch(Sixth, 2, /*Limit=*/0);
+  ExamineSkippedFunctions = true;
+  // A caller that queries anyway gets a negative result.
+  ChangeGraphs = [&]() {
+    EXPECT_FALSE(Analysis->examine(function(A.Address)));
+    EXPECT_FALSE(Analysis->examine(function(B.Address)));
+    EXPECT_FALSE(Analysis->examine(function(D.Address)));
+    EXPECT_FALSE(Analysis->examine(function(F.Address)));
+  };
+  rewrite();
+
+  EXPECT_TRUE(RequestedForExamination.empty());
+  EXPECT_EQ(Reasons[A.Address], std::nullopt);
+  EXPECT_EQ(Reasons[C.Address], std::nullopt);
+  EXPECT_EQ(Reasons[E.Address], std::nullopt);
+  EXPECT_EQ(block(E.Address, E.Branch).succ_size(), 2u);
+  EXPECT_EQ(targets(C.Branch),
+            std::vector<uint64_t>(
+                {C.Cases[0], C.Cases[1], C.Cases[1], C.Cases[0], C.Cases[1]}));
+  EXPECT_TRUE(targets(B.Branch).empty());
+  EXPECT_FALSE(usesTable(D.Branch));
 }
 
 } // namespace

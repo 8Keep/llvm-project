@@ -905,6 +905,128 @@ void MachORewriteInstance::buildFunctionsCFG() {
   buildCFGs(WorkFun, opts::PrintAll);
 }
 
+/// Discard what was built for \p Function, which is skipped, to check its jump
+/// tables on its control flow graph.
+static void dropExamination(BinaryFunction &Function) {
+  BinaryContext &BC = Function.getBinaryContext();
+  SmallVector<uint64_t, 4> Tables;
+  for (const auto &Table : Function.jumpTables())
+    Tables.push_back(Table.first);
+  for (const uint64_t Address : Tables)
+    BC.detachJumpTable(Function, Address);
+  Function.setLSDAAddress(0);
+  Function.setIgnored();
+}
+
+bool MachORewriteInstance::examineFunction(BinaryFunction &Function) {
+  // Only a function that is skipped because of the user's selection. Another
+  // reason can mean that the image refers to the inside of the function or that
+  // its bytes are not code: findMoveObstacle() finds these. It does not find
+  // that --instrumentation-dump-function redirects the primary entry of the
+  // function to the runtime, nor that the function is skipped for the number of
+  // personality routines, which says nothing about its graph.
+  if (!UnselectedFunctions.count(&Function))
+    return false;
+  CompactUnwindEntry Entry{};
+  if (findMoveObstacle(Function, Entry))
+    return false;
+
+  // The landing pads of a function are entries of its graph. They are known
+  // if the exception table is one that BOLT reads.
+  if (Entry.LSDA && Entry.Personality) {
+    Expected<DenseMap<uint64_t, StringRef>> Names =
+        DyldInfo.getBoundNames({Entry.Personality});
+    if (!Names) {
+      consumeError(Names.takeError());
+      return false;
+    }
+    if (!MachOUnwindRewriter::isCxxPersonalityName(
+            Names->lookup(Entry.Personality)))
+      return false;
+  }
+
+  // The function stays ignored throughout, so that nothing treats it as one
+  // that is going to be emitted. The steps are the ones that a function which
+  // is emitted goes through, up to its control flow graph.
+  Function.setLSDAAddress(Entry.LSDA);
+  SmallVector<uint64_t, 16> ExceptionTableOffsets;
+  bool IsExamined = Unwind.isLSDASupported(Function, ExceptionTableOffsets);
+  if (IsExamined) {
+    Function.setSimple(true);
+    if (Error E = Function.disassemble()) {
+      consumeError(std::move(E));
+      IsExamined = false;
+    }
+  }
+  IsExamined = IsExamined && Function.isSimple() &&
+               Function.getState() == BinaryFunction::State::Disassembled &&
+               llvm::none_of(ExceptionTableOffsets, [&](uint64_t Offset) {
+                 return !Function.getInstructionAtOffset(Offset);
+               });
+  IsExamined = IsExamined && JumpTables->examine(Function);
+  if (IsExamined) {
+    Function.validateInternalBranches();
+    Function.postProcessEntryPoints();
+    Function.postProcessJumpTables();
+    IsExamined = Function.isSimple();
+  }
+  if (IsExamined && Function.getLSDAAddress()) {
+    ErrorOr<BinarySection &> LSDASection =
+        BC->getSectionForAddress(Function.getLSDAAddress());
+    IsExamined = !LSDASection.getError();
+    if (IsExamined) {
+      Error E = Function.parseLSDA(
+          ArrayRef<uint8_t>(LSDASection->getData(),
+                            LSDASection->getContents().size()),
+          LSDASection->getAddress());
+      IsExamined = !E;
+      consumeError(std::move(E));
+    }
+  }
+  if (IsExamined) {
+    Error E = Function.buildCFG(/*AllocatorId=*/0);
+    IsExamined = !E;
+    consumeError(std::move(E));
+  }
+  if (IsExamined) {
+    Function.postProcessCFG();
+    IsExamined = Function.isSimple() && Function.hasCFG();
+  }
+  if (!IsExamined) {
+    dropExamination(Function);
+    return false;
+  }
+  ExaminedFunctions.push_back(&Function);
+  return true;
+}
+
+void MachORewriteInstance::examineJumpTableUsers(
+    const DenseSet<const BinaryFunction *> &EnteredInside) {
+  // A function that is examined can have a table that ends where the table of
+  // another function that is skipped starts: repeat until no function is left
+  // to try. The graph of a function that other code enters where the graph has
+  // no entry confirms nothing: such a function is not examined. The branches of
+  // the functions that are examined count as such code: they are ignored, and
+  // the functions that they branch to no longer get an entry for them.
+  DenseSet<const BinaryFunction *> Tried;
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    for (BinaryFunction *Function : JumpTables->getFunctionsToExamine())
+      if (Tried.insert(Function).second && !EnteredInside.count(Function) &&
+          examineFunction(*Function))
+        Changed = true;
+  }
+  if (opts::Verbosity >= 1 && !ExaminedFunctions.empty())
+    BC->outs() << "BOLT-INFO: " << ExaminedFunctions.size()
+               << " skipped functions were examined for the jump "
+               << "tables of other functions\n";
+}
+
+void MachORewriteInstance::dropExaminedFunctions() {
+  for (BinaryFunction *Function : ExaminedFunctions)
+    dropExamination(*Function);
+}
+
 Error MachORewriteInstance::postProcessFunctions() {
   BC->TotalScore = 0;
   BC->SumExecutionCount = 0;
@@ -925,11 +1047,17 @@ Error MachORewriteInstance::postProcessFunctions() {
     FunctionsWithUnreachedCode = findFunctionsWithUnreachedCode();
 
   // The control flow graphs show whether the jump tables are what they were
-  // assumed to be. A graph has the entries of its function that BOLT found in
+  // assumed to be: the graphs of the functions that are emitted, and of the
+  // functions that are skipped and have a table at which a table of another
+  // function ends. A graph has the entries of its function that BOLT found in
   // the code that it disassembled: what it shows about the code of the input is
-  // not used for a function that other code can enter elsewhere.
-  JumpTables->verifyTables(
-      findFunctionsEnteredInside(InsideEntries::NotInGraph));
+  // not used for a function that other code can enter elsewhere, and such a
+  // function is not examined.
+  const DenseSet<const BinaryFunction *> EnteredInside =
+      findFunctionsEnteredInside(InsideEntries::NotInGraph);
+  examineJumpTableUsers(EnteredInside);
+  JumpTables->verifyTables(EnteredInside);
+  dropExaminedFunctions();
 
   // Without relocations, BOLT cannot find every destination of an indirect
   // branch and all the data that refers to the code. A function is emitted only
@@ -981,6 +1109,19 @@ Error MachORewriteInstance::postProcessFunctions() {
 
   // This checks the functions that are left.
   checkSectionBounds();
+
+  // The functions that were examined for the jump tables of other functions are
+  // ignored again and have nothing of what the examination built: the passes
+  // and the emission do not process them.
+  assert(llvm::all_of(ExaminedFunctions,
+                      [&](const BinaryFunction *Function) {
+                        return UnselectedFunctions.count(Function) &&
+                               Function->isIgnored() && !Function->hasCFG() &&
+                               !Function->hasInstructions() &&
+                               Function->jumpTables().empty() &&
+                               !Function->getLSDAAddress();
+                      }) &&
+         "a function that was examined kept its code or its jump tables");
   return Error::success();
 }
 
