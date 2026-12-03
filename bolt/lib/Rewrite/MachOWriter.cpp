@@ -1338,6 +1338,7 @@ Writer::layout(const LayoutRequest &R, SplitInfoPolicy Policy,
   const bool HasOrdinal =
       OrdinaryFit && Sections.size() + NewSections < UINT8_MAX;
   P.SectionOrdinalsFit = OrdinaryFit && (!R.IslandBytes || HasOrdinal);
+  P.KeepsUnwindAddress = KeepUnwindAddress;
   const bool HasName = llvm::none_of(Sections, [&](const InputSection &S) {
     return S.SegIndex == TextIndex &&
            name(S.Header.sectname) == "__bolt_islands";

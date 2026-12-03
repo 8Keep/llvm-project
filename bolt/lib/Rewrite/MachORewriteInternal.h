@@ -34,6 +34,7 @@ namespace opts {
 
 // Options of other parts of BOLT.
 extern llvm::cl::opt<bool> Instrument;
+extern llvm::cl::opt<bool> InstrumentCalls;
 
 /// The functions without unwind information that the rewriter emits.
 enum MachONoUnwindFunctionsType : char {
@@ -45,6 +46,7 @@ enum MachONoUnwindFunctionsType : char {
 // Options of the rewriter. MachORewriteInstance.cpp,
 // MachORewriteInstrumentation.cpp and MachORewriteSelection.cpp define them.
 extern llvm::cl::opt<bool> MachOAllowSectionless;
+extern llvm::cl::opt<bool> MachOInstrumentPartial;
 extern llvm::cl::opt<MachONoUnwindFunctionsType> MachONoUnwindFunctions;
 extern llvm::cl::opt<bool> MachOReuseUnwindEntries;
 } // namespace opts
@@ -109,6 +111,27 @@ Error rejectUnsupportedOptions(ArrayRef<UnsupportedOption> Rules);
 /// failure of a link: return the rejection for it.
 Error rejectFailedLink(Error E);
 std::string headerPadOption(const MachOWriter::LayoutPlan &Plan);
+
+/// Return the linker option for \p Pad bytes of room after the load
+/// commands.
+std::string headerPadOption(uint64_t Pad);
+
+/// Return a bound of the number of entries of the unwind table of an output:
+/// the \p NumInputEntries entries of the table of the input, for each of
+/// \p NumFragments fragments of new code an entry and one for a gap before
+/// it, and eight for each of \p NumHooks pieces of code that the
+/// rewriter adds, like the code that calls the instrumentation runtime and
+/// a bank of branch islands, and for the ends of the table.
+uint64_t getMaxUnwindEntries(uint64_t NumInputEntries, uint64_t NumFragments,
+                             uint64_t NumHooks);
+
+/// Return a bound of how far a link of the same objects with other room
+/// after the load commands moves a section, apart from that room: less
+/// than a page of \p PageSize bytes for each of \p NumSegments segments
+/// and for a new one, and less than its alignment for each of the sections
+/// with \p Alignments from the start of the image up to the section.
+uint64_t getMaxRelinkShift(uint64_t PageSize, uint64_t NumSegments,
+                           ArrayRef<uint64_t> Alignments);
 
 /// Return the size in bytes of the bank of landings that the rewriter
 /// reserves at the start of the new segment, before the copies; 0 if it

@@ -189,9 +189,21 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// Set FarStubsAreSafe.
   void checkFarBranches();
 
-  /// Bound the space before the new functions: landings, the code that calls
-  /// the instrumentation runtime, and alignment.
+  /// Return an upper bound of the address at which the new code ends if its
+  /// functions have at most \p MaxNewCodeSize bytes (see
+  /// FarStubSafety::getMaxNewCodeSizeWithStubs()). The bound includes the
+  /// landings, the code that calls the instrumentation runtime, the runtime
+  /// library, and the padding between the sections.
+  uint64_t getMaxNewCodeEnd(uint64_t MaxNewCodeSize) const;
+
+  /// Return an upper bound of the number of bytes before the new code of the
+  /// functions: at most a landing for each of them, the code that calls the
+  /// instrumentation runtime, and the padding before the section.
   uint64_t getMaxFrontBytes() const;
+
+  /// The size of the file of the instrumentation runtime library, which
+  /// bounds the code of the library in the output.
+  uint64_t RuntimeLibrarySize{0};
 
   /// True if checkFarBranches() has checked the branches of the functions of
   /// the output: their branches can go through a stub that changes x16. False
@@ -226,10 +238,167 @@ class MachORewriteInstance : public RewriteInstanceBase {
     /// The size of an unwind table for all functions, if a layout can be
     /// planned with it.
     std::optional<uint64_t> UnwindInfoSize;
-    /// The bytes of the islands for the entries that a branch cannot take
-    /// to the new segment.
-    uint64_t IslandBytes{0};
   };
+
+  /// The advice that a message gives about the room for all functions.
+  struct RoomAdvice {
+    /// A sentence without its period that says how to link the input for that
+    /// room, or why more room does not help this image. Empty if neither is
+    /// known.
+    std::string Text;
+    /// True if Text names an option of the linker.
+    bool IsOption{false};
+    /// True if Text names a limit of what the option achieves.
+    bool HasLimit{false};
+
+    /// Return the start of a sentence that offers \p Alternative, which starts
+    /// with a verb, as the other option or as the only one.
+    std::string orElse(const Twine &Alternative) const;
+
+    /// Return Text as a sentence that follows another one, with the period
+    /// that ends that one, or nothing.
+    std::string asNextSentence() const {
+      return Text.empty() ? std::string() : ". " + Text;
+    }
+
+    /// Return Text as the start of a line, or nothing.
+    std::string asLine() const;
+  };
+
+  /// The room after the load commands of the input that the new code of all
+  /// functions and the redirection of all their entries need, and the limits
+  /// that remain with that room.
+  struct RoomForAll {
+    /// The room, as the value of the linker option -headerpad. 0 if the
+    /// image has it.
+    uint64_t HeaderPad{0};
+
+    /// True if no function gets new code, whatever the room.
+    bool HasNoFunctions{false};
+
+    /// True if the image has no section ordinal left for the section of the
+    /// new code.
+    bool HasNoSectionOrdinal{false};
+
+    /// True if the unwind table has to keep its address: it cannot use the
+    /// room, and the free space after the table can differ from link to link.
+    bool UnwindTableKeepsAddress{false};
+
+    /// The reason why the image gets no branch islands, if an entry can need
+    /// one and the room has none: a clause.
+    std::string NoIslandsReason;
+
+    /// The number of entries that can need a branch island in that room and can
+    /// be out of reach of a branch to it.
+    uint64_t NumEntriesBeyondIslands{0};
+
+    /// True if the segments of the image with that room can take more
+    /// than MaxImageSize.
+    bool CanExceedImageSize{false};
+  };
+
+  /// Plan the room for all functions, for the messages that say how to link the
+  /// input: for the commands of the new segments with the section header of the
+  /// new code, for an unwind table for all functions, and for a branch island
+  /// for every entry if a branch may not reach the end of the new code from the
+  /// code of the input. The room is an upper bound: the functions are those of
+  /// this run and the ones that are skipped because a branch of them could need
+  /// a stub, which another link can make eligible; the new code is as large as
+  /// getMaxNewCodeEnd() says; every entry of the table takes the room of an
+  /// entry of a regular page; and the table is after the load commands. With
+  /// -v=2, print the bounds. Must be called while the functions have their
+  /// control flow graphs.
+  Expected<RoomForAll> planRoomForAll() const;
+
+  /// Set RoomForAllFunctions to what planRoomForAll() returns. A layout
+  /// that cannot be planned is an error.
+  Error findRoomForAll();
+
+  /// Return the advice of a message about the room for all functions: about the
+  /// room of the unwind table if \p ForTable is set, about the room for the
+  /// load commands and for the redirection of the entries otherwise. Return an
+  /// empty advice if the room has not been planned.
+  RoomAdvice getAdviceForAll(bool ForTable) const;
+
+  /// Return the rejection of new code that would get no section. \p Advice says
+  /// how to link the input for the room of its header, if a link can make that
+  /// room.
+  static Error rejectSectionlessCode(const RoomAdvice &Advice);
+
+  /// Find the functions that the instrumentation pass gave counters:
+  /// InstrumentedFunctions.
+  void findInstrumentedFunctions();
+
+  /// The number of functions for which the instrumentation pass prepared
+  /// counters or the recording of the targets of calls, and the number of them
+  /// that are not in the output. The functions that checkFarBranches() skipped
+  /// are in neither number.
+  struct InstrumentedCount {
+    uint64_t NumWithCounters{0};
+    uint64_t NumNotInOutput{0};
+  };
+
+  /// Count them. \p IsInOutput returns whether a function is in the output:
+  /// while the passes run, a function that is to be emitted, and after them,
+  /// one that is emitted.
+  InstrumentedCount countInstrumentedFunctions(
+      function_ref<bool(const BinaryFunction &)> IsInOutput) const;
+
+  /// Return the rejection of a file for which a pass after the instrumentation
+  /// pass removed \p NumWithoutNewCode of the \p NumWithCounters functions with
+  /// counters from the output.
+  static Error rejectFunctionsWithoutNewCode(uint64_t NumWithoutNewCode,
+                                             uint64_t NumWithCounters);
+
+  /// Warn the user of --macho-instrument-partial about what the profile lacks.
+  void warnAboutPartialProfile() const;
+
+  /// A function that is skipped because a branch of it could need a
+  /// stub that changes a register that the code at its target can read:
+  /// its address, and the bound of the size of its new code. Another link
+  /// of the input can make it a function that gets new code.
+  struct FunctionSkippedForFarStubs {
+    uint64_t Address;
+    uint64_t MaxNewCodeSize;
+  };
+  std::vector<FunctionSkippedForFarStubs> FunctionsSkippedForFarStubs;
+
+  /// The room that is named by every message of the run that says how to link
+  /// the input, once findRoomForAll() has planned it.
+  std::optional<RoomForAll> RoomForAllFunctions;
+
+  /// The functions for whose new code the instrumentation pass prepared
+  /// counters or the recording of the targets of calls. A later pass can remove
+  /// one from the output.
+  DenseSet<const BinaryFunction *> InstrumentedFunctions;
+
+  /// The gaps in the profile of an instrumented output: the instrumented
+  /// functions that are skipped because the unwind table has no room for their
+  /// new code, which have no counters, with the size of their code; the ones
+  /// that a pass removed from the output after the instrumentation pass; and
+  /// the functions with counters whose original entry is not redirected: when
+  /// called through that entry, these functions run their original code
+  /// without counters. An instrumented caller still counts such a call.
+  uint64_t NumWithoutTableRoom{0};
+  uint64_t SizeWithoutTableRoom{0};
+  uint64_t NumWithoutNewCode{0};
+  uint64_t NumEntriesNotRedirected{0};
+
+  /// True if entries were not redirected for another reason than the reach of a
+  /// branch island: for the lack of room for a branch island or a landing, or
+  /// because no landing is in reach. Set when the routes are planned; for an
+  /// image that has the room, getAdviceForAll() then gives no reason.
+  bool EntriesLackMoreThanReach{false};
+
+  /// The number of entries that were not redirected because no landing is in
+  /// reach of their new code or of the branch islands. More room does not help
+  /// them.
+  uint64_t NumEntriesWithoutLandingInReach{0};
+
+  /// The number of entries that were not redirected because the landings in
+  /// reach are taken. Room after the load commands gives such an entry a
+  /// landing only if that room is what kept its bank of landings small.
+  uint64_t NumEntriesWithoutLanding{0};
 
   /// Before the passes lay the code out, reject an input whose load commands
   /// have no room for the commands of the new segments, and choose whether
@@ -246,16 +415,6 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// Return true if requireCodeSection() allows a run that emits functions to
   /// continue.
   bool canEmitCode() const;
-
-  /// Return the linker option that makes room in the load commands of the
-  /// input for an unwind table that describes all functions, if there is
-  /// one.
-  Expected<std::optional<std::string>>
-  getHeaderPadForAll(const CodeSectionPlan &Plan) const;
-
-  /// In a run that instruments, the functions that were to be emitted when
-  /// the passes started: the ones that the instrumentation pass sees.
-  uint64_t NumFunctionsToInstrument{0};
 
   /// Install the runtime used by the arm64 Mach-O entry and exit hooks.
   void setInstrumentationRuntime();

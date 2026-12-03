@@ -18,11 +18,13 @@
 # RUN: %if bolt-runtime-darwin-arm64 %{ not %macho_bolt %t.computed -instrument -o /dev/null 2>&1 | FileCheck %s --check-prefix=REJECT --implicit-check-not='skipping writing' %}
 # REJECT: no eligible functions for Mach-O instrumentation
 
-## With no functions to move, BOLT still checks the minimum header room.
+## The same image without room after its load commands. A run that
+## optimizes says that the room for the new load commands is all that a
+## link with it gets: its function is skipped.
 # RUN: %macho_lld_nopad %t.computed.o -headerpad 0x20 -o %t.tight
 # RUN: not %macho_bolt %t.tight -o /dev/null 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=NOTHING
-# NOTHING: {{^}}BOLT-ERROR: 'Mach-O layout': no room for the load command of a new segment: {{[0-9]+}} bytes are free, 72 are required. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}}.{{$}}
+# NOTHING: {{^}}BOLT-ERROR: 'Mach-O layout': no room for the load command of a new segment: {{[0-9]+}} bytes are free, 72 are required. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for the new load commands; even then no function of the input gets new code.{{$}}
 
   .text
   .globl _main

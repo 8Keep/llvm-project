@@ -803,6 +803,62 @@ TEST(MachOUnwindInfo, CompressedPagesAreUsedWherePossible) {
   EXPECT_LE(Table.size(), 28 + 21 * 4 + 11 * 12 + 10 * 12 + 10000 * 4u);
 }
 
+TEST(MachOUnwindInfo, MaxSize) {
+  using PageChoice = MachOUnwindInfo::PageChoice;
+  auto getSize = [](const Model &M, PageChoice Pages) -> size_t {
+    Expected<std::string> Table =
+        MachOUnwindInfo::build(M.Entries, M.End, Base, Pages);
+    if (!Table) {
+      ADD_FAILURE() << toString(Table.takeError());
+      return 0;
+    }
+    return Table->size();
+  };
+  // No table is larger than the bound: with one encoding, with few, and
+  // with an encoding for every entry; with entries close to each other and
+  // too far apart for a compressed page; with an exception table for every
+  // entry.
+  for (size_t NumEntries : {1, 127, 128, 510, 511, 512, 1021, 1022, 3150})
+    for (unsigned NumEncodings : {1u, 3u, 255u, 1u << 20})
+      for (uint64_t Distance : {16ull, 1ull << 14}) {
+        SCOPED_TRACE("entries " + utostr(NumEntries) + ", encodings " +
+                     utostr(NumEncodings) + ", distance " + utostr(Distance));
+        Model M;
+        for (size_t I = 0; I != NumEntries; ++I) {
+          CompactUnwindEntry E;
+          E.Address = Base + 0x4000 + I * Distance;
+          E.Encoding = ModeFrame | (I % NumEncodings);
+          E.LSDA = Base + 0x100000 + I * 8;
+          E.Personality = Base + 0x8000 + 8 * (I % 3);
+          M.Entries.push_back(E);
+        }
+        M.End = Base + 0x4000 + NumEntries * Distance;
+        for (PageChoice Pages :
+             {PageChoice::MostEntries, PageChoice::FewestBytes,
+              PageChoice::FewestBytesOfFullPages})
+          EXPECT_LE(getSize(M, Pages),
+                    MachOUnwindInfo::getMaxSize(NumEntries, NumEntries));
+      }
+
+  // Ten regular pages that are full, with three personality routines. The
+  // bound has room for 127 encodings that pages share, which regular pages
+  // do not use, for an eleventh page with its entry of the index, and for
+  // the header of a compressed page, which is 4 bytes larger.
+  Model M;
+  const size_t NumEntries = 10 * 511;
+  for (size_t I = 0; I != NumEntries; ++I) {
+    CompactUnwindEntry E;
+    E.Address = Base + 0x4000 + I * 16;
+    E.Encoding = ModeFrame | I;
+    E.LSDA = Base + 0x100000 + I * 8;
+    E.Personality = Base + 0x8000 + 8 * (I % 3);
+    M.Entries.push_back(E);
+  }
+  M.End = Base + 0x4000 + NumEntries * 16;
+  EXPECT_EQ(getSize(M, PageChoice::MostEntries) + 127 * 4 + 24 + 10 * 4,
+            MachOUnwindInfo::getMaxSize(NumEntries, NumEntries));
+}
+
 TEST(MachOUnwindInfo, PagesOfFewestBytes) {
   using PageChoice = MachOUnwindInfo::PageChoice;
   auto getSize = [](const Model &M, PageChoice Pages) -> size_t {

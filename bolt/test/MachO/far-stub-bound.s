@@ -61,6 +61,50 @@
 # COPIES: [[#%x,FIRST:]] s _filler0
 # COPIES: [[#FIRST+0x48000]] s _filler9
 
+## The padding before the new code counts when llvm-bolt decides
+## whether a branch of the new code can need a stub.
+## The new segment of this program starts 16 KiB after the reach of a
+## branch from the first instruction of the program, and the section of
+## functions that are aligned to 32 KiB starts 16 KiB after that. A branch
+## from _tail to _stay, which is skipped and reads the register x16,
+## then needs a stub that changes x16: _tail has to be skipped.
+# RUN: %macho_bolt %t.exe -o %t.room --align-functions=32768 \
+# RUN:   --skip-funcs=_stay -v=2 > %t.room.log 2>&1
+# RUN: FileCheck %s --check-prefix=ROOM < %t.room.log
+## The room for all functions is room for the function that is skipped
+## as well: another link can be one in which no branch needs a stub. Its
+## new code is counted with a landing, two entries of the unwind table for
+## each of two fragments, and an exception table for each.
+# ROOM: BOLT-INFO: bounds of the room for all functions: 2 entries, 1 of them of functions that are skipped because a branch could need a stub; new code of 640 bytes that ends at 0x10804c290; relinking may move the code up to 81944 bytes farther than the requested padding; an unwind table of 792 bytes with 24 entries and 2 exception tables; branch islands of 288 bytes{{$}}
+# ROOM: BOLT-INFO: 1 functions ({{.*}}% of the code) are skipped: branch to code that can read x16, which a long-jump stub changes
+# ROOM: BOLT-INFO: entry redirects: 0 direct, 1 via branch islands, 0 not redirected
+
+## An instrumenting run is not rejected for the function that is
+## skipped for the register, which the pass gave counters: the line above
+## counts it.
+# RUN: %if bolt-runtime-darwin-arm64 %{ %macho_bolt %t.exe -o %t.instr --align-functions=32768 --skip-funcs=_stay -instrument --instrumentation-file=%t.fdata 2>&1 | FileCheck %s --check-prefix=INSTRUMENT --implicit-check-not=incomplete --implicit-check-not=BOLT-ERROR %}
+# INSTRUMENT: BOLT-INSTRUMENTER: Number of function descriptors: 2
+# INSTRUMENT: BOLT-INFO: 1 functions ({{.*}}% of the code) are skipped: branch to code that can read x16, which a long-jump stub changes
+# INSTRUMENT: BOLT-INFO: entry redirects: 0 direct, 1 via branch islands, 0 not redirected
+
+## A call that does not reach its target takes three instructions, which
+## moves the code after it. With 8,192 calls to _stay in its new code,
+## this program is in the reach of a branch from the end of its new code
+## only if none of them does: _tail has to be skipped. The size of the
+## data is in the middle of the 64 KiB for which that is so.
+# RUN: %macho_lld_nopad %t.calls.o -headerpad 0x6000 -o %t.calls.pad
+# RUN: %macho_bolt %t.calls.pad -o %t.calls.pad.out --skip-funcs=_stay \
+# RUN:   | FileCheck %s --check-prefix=PADDED
+# PADDED: BOLT-INFO: 2 out of 4 functions
+# PADDED: BOLT-INFO: 1 functions ({{.*}}% of the code) are skipped: branch to code that can read x16, which a long-jump stub changes
+# PADDED: BOLT-INFO: entry redirects: 2 direct, 0 via branch islands, 0 not redirected
+
+## The addresses that make the case: the code of the input, and the new
+## code of _main more than 128 MiB after it.
+# RUN: llvm-nm -n %t.room | FileCheck %s --check-prefix=LAYOUT
+# LAYOUT: 00000001000063{{[0-9a-f]+}} T _stay
+# LAYOUT: 0000000108008000 {{[a-zA-Z]}} _main
+
   .text
   .globl _stay
   .p2align 2

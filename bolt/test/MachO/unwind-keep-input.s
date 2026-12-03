@@ -13,16 +13,28 @@
 # RUN: %{dump} __TEXT,__unwind_info=%t.new.table %t.opt %t.scratch
 # RUN: cmp %t.old.table %t.new.table
 
+## The estimate still discards _main. The linked startup rows fit exactly
+## enough to instrument _plain with a named code section and the data headers.
+## A run that leaves _main without counters has to be requested.
+# RUN: %{link} -headerpad 0x200 -o %t.raw && %{tighten} %t.raw %t.room
+# RUN: %if bolt-runtime-darwin-arm64 %{ %{bolt} %t.room -instrument --macho-instrument-partial -o %t.instr | FileCheck %s --check-prefixes=LIMIT,DIRECT %}
+# RUN: %if bolt-runtime-darwin-arm64 %{ llvm-objdump --macho --private-headers %t.instr > %t.headers && llvm-objdump --macho --unwind-info %t.instr >> %t.headers && FileCheck %s --check-prefix=STARTUP < %t.headers %}
+
 ## With a smaller pad the startup descriptors do not fit. Neither overwriting
 ## a previous output nor silently omitting startup unwind is an option.
 # RUN: %{link} -headerpad 0x188 -o %t.raw && %{tighten} %t.raw %t.tight
 # RUN: cp %t.opt %t.saved
-# RUN: %if bolt-runtime-darwin-arm64 %{ not %{bolt} %t.tight -instrument -o %t.saved 2>&1 | FileCheck %s --check-prefix=REJECT %}
+# RUN: %if bolt-runtime-darwin-arm64 %{ not %{bolt} %t.tight -instrument --macho-instrument-partial -o %t.saved 2>&1 | FileCheck %s --check-prefix=REJECT %}
 # RUN: cmp %t.opt %t.saved
 
 # LIMIT: the unwind table has room for the new code of 0 out of 1 functions that have unwind information.
 # DIRECT: entry redirects: 1 direct, 0 via branch islands, 0 not redirected
 # REJECT: requires section headers for __BOLT and __BOLT_DATA and room for the unwind table
+## Match the actual LC_MAIN offset, not another frameless routine elsewhere.
+# STARTUP: entryoff [[#ENTRY:]]
+# STARTUP: function offset=0x[[#%.8x,ENTRY]], encoding{{(\[[0-9]+\])?}}=0x02000000{{$}}
+# STARTUP-NEXT: {{.*}}function offset=0x[[#%.8x,ENTRY+4]], encoding{{(\[[0-9]+\])?}}=0x02006000{{$}}
+# STARTUP-NEXT: {{.*}}encoding{{(\[[0-9]+\])?}}=0x04000000{{$}}
 
 ## In a far image a used bank likewise needs a new table. Leave 104 bytes
 ## after the compact original: too little for the zero-candidate estimate but

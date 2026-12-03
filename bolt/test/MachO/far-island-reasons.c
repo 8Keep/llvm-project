@@ -9,7 +9,7 @@
 // RUN:   -fno-asynchronous-unwind-tables -c %s -o %t.notable.o
 
 // An input without an unwind table gets no branch island, whatever its
-// header padding is: no advice.
+// header padding is: BOLT says so and advises no link.
 // RUN: %macho_lld_nopad %t.notable.o -headerpad 0xa0 -o %t.notable
 // RUN: llvm-readobj --sections %t.notable \
 // RUN:   | FileCheck %s --check-prefix=NOTABLE-INPUT
@@ -23,7 +23,7 @@
 // NOTABLE-INPUT-NOT: __unwind_info
 // NOTABLE: BOLT-INFO: entry redirects: 0 direct, 0 via branch islands, 3 not redirected{{$}}
 // NOTABLE-NEXT: BOLT-INFO: 3 entries: no branch island for an input without an unwind table{{$}}
-// NOTABLE-WARNING: BOLT-WARNING: no entry was redirected: the output runs the code of the input{{$}}
+// NOTABLE-WARNING: BOLT-WARNING: no entry was redirected: the output runs the code of the input. No entry of this image gets a branch island: the image has no unwind table, and only an image that has one gets branch islands{{$}}
 
 // 160 bytes of header padding have room for the load command of the new
 // segment and for the header of its section, and none for the header of the
@@ -35,7 +35,7 @@
 // RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.noroom.out %}
 // NOROOM: BOLT-INFO: entry redirects: 0 direct, 0 via branch islands, 3 not redirected{{$}}
 // NOROOM-NEXT: BOLT-INFO: 3 entries: no room in the header padding for a section of branch islands{{$}}
-// ADVICE: BOLT-WARNING: no entry was redirected: the output runs the code of the input; link the input with -Wl,-headerpad,0x120 to make room for all branch islands and the unwind table; branch reach is checked separately{{$}}
+// ADVICE: BOLT-WARNING: no entry was redirected: the output runs the code of the input. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions{{$}}
 
 // New code without a section gets no branch island either. 96 bytes have no
 // room for the header of the section of the new code.
@@ -50,14 +50,16 @@
 
 // Without the option BOLT rejects that input, and advises the same link.
 // RUN: rm -f %t.rejected.out
-// RUN: not %macho_bolt %t.bare -o %t.rejected.out 2>&1 \
-// RUN:   | FileCheck %s --check-prefix=REJECTED
+// RUN: not %macho_bolt %t.bare -o %t.rejected.out > %t.rejected.log 2>&1
+// RUN: FileCheck %s --check-prefix=REJECTED < %t.rejected.log
 // RUN: not ls %t.rejected.out
-// REJECTED: BOLT-ERROR: 'Mach-O layout': no room for the section header of the new code. Link the input with -Wl,-headerpad,0x120, or pass --macho-allow-sectionless
+// REJECTED: BOLT-ERROR: 'Mach-O layout': no room for the section header of the new code. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions, or pass --macho-allow-sectionless
 
-// With the header padding that BOLT advises, every entry gets its branch
-// island.
-// RUN: %macho_lld_nopad %t.o -headerpad 0x120 -o %t.advised
+// With the header padding that BOLT advises, the same in these three runs,
+// every entry gets its branch island.
+// RUN: %python %S/Inputs/headerpad-value.py %t.noroom.err %t.bare.log \
+// RUN:   %t.bare.err %t.rejected.log > %t.pad
+// RUN: %macho_lld_nopad %t.o -headerpad %{readfile:%t.pad} -o %t.advised
 // RUN: %macho_bolt %t.advised -o %t.advised.out 2>&1 | FileCheck %s \
 // RUN:   --check-prefix=ADVISED --implicit-check-not=entries: \
 // RUN:   --implicit-check-not=headerpad

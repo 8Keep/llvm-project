@@ -34,6 +34,7 @@
 #include "bolt/Profile/ProfileReaderBase.h"
 #include "bolt/Rewrite/BinaryPassManager.h"
 #include "bolt/Rewrite/JITLinkLinker.h"
+#include "bolt/Rewrite/MachOUnwindRewriter.h"
 #include "bolt/Rewrite/MachOWriter.h"
 #include "bolt/Rewrite/RewriteInstance.h"
 #include "bolt/RuntimeLibs/RuntimeLibrary.h"
@@ -81,7 +82,7 @@ cl::opt<bool> MachOAllowSectionless(
         "a section or symbols if the load commands have no room for a section "
         "header. llvm-strip, llvm-objcopy and other tools that rebuild a file "
         "from its sections drop such code without a diagnostic. Without this "
-        "option BOLT stops and prints the -Wl,-headerpad value to relink with"),
+        "option BOLT stops and says how to link the input for that room"),
     cl::init(false), cl::cat(BoltCategory));
 
 cl::opt<bool> MachOReuseUnwindEntries(
@@ -188,9 +189,9 @@ StringRef MachORewriteInstance::findOwnOptionOnCommandLine() {
   // Every option that only this rewriter reads. The order decides which
   // of several the caller names.
   const cl::Option *const Options[] = {
-      &opts::MachOAllowSectionless, &opts::MachOIndirectTargetsReadX16,
-      &opts::MachOKeepUUID, &opts::MachONoUnwindFunctions,
-      &opts::MachOReuseUnwindEntries};
+      &opts::MachOInstrumentPartial,      &opts::MachOAllowSectionless,
+      &opts::MachOIndirectTargetsReadX16, &opts::MachOKeepUUID,
+      &opts::MachONoUnwindFunctions,      &opts::MachOReuseUnwindEntries};
   for (const cl::Option *Option : Options)
     if (Option->getNumOccurrences())
       return Option->ArgStr;
@@ -976,41 +977,313 @@ std::string headerPadOption(const MachOWriter::LayoutPlan &Plan) {
   const uint64_t Pad = Plan.RequiredHeaderPad >= 2048
                            ? Plan.RequiredHeaderPad + HeaderReserve
                            : Plan.RequiredHeaderPad;
+  return headerPadOption(Pad);
+}
+
+std::string headerPadOption(uint64_t Pad) {
   return ("-Wl,-headerpad,0x" + Twine::utohexstr(Pad)).str();
 }
 
-/// The error for new code that fits only without a section header. \p Named
-/// is the layout that has one.
-static Error rejectSectionlessCode(const MachOWriter::LayoutPlan &Named) {
-  const std::string Fix =
-      Named.SectionOrdinalsFit
-          ? "Link the input with " + headerPadOption(Named) + ", or pass"
-          : "All 255 Mach-O section ordinals are in use. Pass";
-  return createStringError(
-      errc::no_space_on_device,
-      "no room for the section header of the new code. " + Fix +
-          " --macho-allow-sectionless to emit the code without a section or "
-          "symbols; llvm-strip, llvm-objcopy and other section-based tools "
-          "drop sectionless code without a diagnostic");
-}
-
-/// Only --macho-allow-sectionless lets the optimizer emit code without a
-/// section header.
 static bool allowsSectionlessCode() {
   return opts::MachOAllowSectionless && !opts::Instrument;
+}
+
+std::string
+MachORewriteInstance::RoomAdvice::orElse(const Twine &Alternative) const {
+  const std::string Verb = Alternative.str();
+  // An option that is sufficient is one of two alternatives.
+  if (IsOption && !HasLimit)
+    return Text + ", or " + Verb;
+  std::string Sentence = Verb;
+  Sentence[0] = toUpper(Sentence[0]);
+  return Text.empty() ? Sentence : Text + ". " + Sentence;
+}
+
+std::string MachORewriteInstance::RoomAdvice::asLine() const {
+  std::string Line = Text;
+  if (!Line.empty())
+    Line[0] = toLower(Line[0]);
+  return Line;
+}
+
+MachORewriteInstance::RoomAdvice
+MachORewriteInstance::getAdviceForAll(bool ForTable) const {
+  if (!RoomForAllFunctions)
+    return {};
+  const RoomForAll &Room = *RoomForAllFunctions;
+  if (ForTable && Room.UnwindTableKeepsAddress)
+    return {"The unwind table has to keep its address and cannot use room "
+            "after the load commands",
+            false};
+  if (!Room.HeaderPad) {
+    // The image has the room. What an entry lacks is a branch island, or the
+    // reach of one, unless the routes of the entries say that it is more.
+    if (ForTable || Room.HasNoFunctions || EntriesLackMoreThanReach)
+      return {};
+    if (!Room.NoIslandsReason.empty())
+      return {"No entry of this image gets a branch island: " +
+                  Room.NoIslandsReason,
+              false};
+    return {"The load commands have room for the branch islands of all "
+            "functions: the entries that are not redirected are out of reach "
+            "of the branch islands",
+            false};
+  }
+  RoomAdvice Advice;
+  Advice.IsOption = true;
+  Advice.Text = "Link the input with " + headerPadOption(Room.HeaderPad) +
+                (Room.HasNoFunctions ? " to make room for the new load commands"
+                                     : " to make room for all functions");
+  auto addLimit = [&](const Twine &Limit) {
+    Advice.Text += ("; " + Limit).str();
+    Advice.HasLimit = true;
+  };
+  if (Room.HasNoFunctions)
+    addLimit("even then no function of the input gets new code");
+  if (NumWithoutNewCode)
+    addLimit("even then the functions whose instrumented copies a later pass "
+             "removed get no new code");
+  if (Room.HasNoSectionOrdinal)
+    addLimit("even then the new code gets no section: the image has no section "
+             "ordinal left for it");
+  if (Room.UnwindTableKeepsAddress)
+    addLimit("even then the unwind table gets none of it: it has to keep its "
+             "address");
+  if (!Room.NoIslandsReason.empty())
+    addLimit("even then no entry gets a branch island: " +
+             Room.NoIslandsReason);
+  else if (Room.NumEntriesBeyondIslands)
+    addLimit(
+        Twine(Room.NumEntriesBeyondIslands) +
+        " entries can still be out of reach of the branch islands, more than " +
+        Twine(BC->getRawCodeHandler().getBranchRange().Backward >> 20) +
+        " MiB after the load commands");
+  if (NumEntriesWithoutLandingInReach)
+    addLimit(Twine(NumEntriesWithoutLandingInReach) +
+             " entries still have no landing in reach of their new code or of "
+             "the branch islands");
+  if (NumEntriesWithoutLanding)
+    addLimit(Twine(NumEntriesWithoutLanding) +
+             " entries can still lack a landing");
+  if (Room.CanExceedImageSize)
+    addLimit("the segments of the image can then take more address space "
+             "than llvm-bolt accepts, and less room can be enough");
+  return Advice;
+}
+
+Error MachORewriteInstance::rejectSectionlessCode(const RoomAdvice &Advice) {
+  return createStringError(
+      errc::no_space_on_device,
+      "no room for the section header of the new code. " +
+          Advice.orElse("pass --macho-allow-sectionless to emit the code "
+                        "without a section or symbols; llvm-strip, "
+                        "llvm-objcopy and other section-based tools drop "
+                        "sectionless code without a diagnostic"));
+}
+
+uint64_t getMaxUnwindEntries(uint64_t NumInputEntries, uint64_t NumFragments,
+                             uint64_t NumHooks) {
+  return NumInputEntries + 2 * NumFragments + 8 * (NumHooks + 1);
+}
+
+uint64_t getMaxRelinkShift(uint64_t PageSize, uint64_t NumSegments,
+                           ArrayRef<uint64_t> Alignments) {
+  uint64_t Shift = PageSize * (NumSegments + 1);
+  for (const uint64_t Alignment : Alignments)
+    Shift += Alignment;
+  return Shift;
+}
+
+Error MachORewriteInstance::findRoomForAll() {
+  RoomForAllFunctions.reset();
+  Expected<RoomForAll> Room = planRoomForAll();
+  if (!Room)
+    return Room.takeError();
+  RoomForAllFunctions = std::move(*Room);
+  return Error::success();
+}
+
+Expected<MachORewriteInstance::RoomForAll>
+MachORewriteInstance::planRoomForAll() const {
+  RoomForAll Room;
+  const RawCodeHandler &RawCode = BC->getRawCodeHandler();
+  const auto &UnwindEntries = Unwind.getFunctionEntries();
+
+  // The functions that can get new code in a link with other room: those of
+  // this run, and the ones that are skipped because one of their branches could
+  // need a stub, which is not the case in every link. The most that the unwind
+  // table has for them: an exception table for every fragment of a function
+  // that has one in the input or whose unwind information is no longer known.
+  uint64_t MaxNewCodeSize = 0;
+  uint64_t NumFragments = 0;
+  uint64_t NumExceptionTables = 0;
+  // The entries that are redirected: of the functions, and of the code
+  // that the instrumentation runtime is entered through.
+  SmallVector<uint64_t, 0> Entries;
+  for (const BinaryFunction *F : BC->getOutputBinaryFunctions()) {
+    if (!BC->shouldEmit(*F))
+      continue;
+    MaxNewCodeSize += FarStubSafety::getMaxNewCodeSizeWithStubs(*F);
+    uint64_t NumOwnFragments = 0;
+    for (const FunctionFragment &FF : F->getLayout().fragments())
+      NumOwnFragments += !FF.empty();
+    NumOwnFragments = std::max<uint64_t>(NumOwnFragments, 1);
+    NumFragments += NumOwnFragments;
+    auto It = UnwindEntries.find(F);
+    if (It == UnwindEntries.end() || It->second.LSDA)
+      NumExceptionTables += NumOwnFragments;
+    if (!F->isInjected())
+      Entries.push_back(F->getAddress());
+  }
+  for (const FunctionSkippedForFarStubs &SkippedFunction :
+       FunctionsSkippedForFarStubs) {
+    // Two fragments, and a landing.
+    MaxNewCodeSize += SkippedFunction.MaxNewCodeSize +
+                      RawCode.getRedirectLayout().LandingSize;
+    NumFragments += 2;
+    NumExceptionTables += 2;
+    Entries.push_back(SkippedFunction.Address);
+  }
+  Room.HasNoFunctions = Entries.empty();
+  // The code that the runtime is entered through, and the bank of branch
+  // islands.
+  uint64_t NumHooks = 1;
+  if (opts::Instrument)
+    ++NumHooks;
+
+  // The sections by address, with a bound of how far a link with other
+  // room moves each of them, apart from that room.
+  uint64_t NumSegments = 0;
+  for (const object::MachOObjectFile::LoadCommandInfo &LC :
+       InputFile->load_commands())
+    NumSegments += LC.C.cmd == MachO::LC_SEGMENT_64;
+  std::vector<std::pair<uint64_t, uint64_t>> Sections;
+  for (const BinarySection &Section : BC->allocatableSections())
+    if (Section.hasSectionRef())
+      Sections.emplace_back(Section.getAddress(), Section.getAlignment());
+  llvm::sort(Sections);
+  SmallVector<uint64_t, 0> Alignments;
+  for (auto &[SectionAddress, Alignment] : Sections) {
+    Alignments.push_back(Alignment);
+    Alignment =
+        getMaxRelinkShift(Writer->getPageSize(), NumSegments, Alignments);
+  }
+  const uint64_t MaxShift = alignTo(
+      getMaxRelinkShift(Writer->getPageSize(), NumSegments, Alignments), 4);
+
+  // An entry needs a branch island if a branch does not reach the new code of
+  // its function. No entry needs one if a branch reaches the end of the new
+  // code from the lowest entry. Otherwise the room has a branch island for
+  // every entry, and what the bank keeps free.
+  const bool NeedsIslands =
+      !Entries.empty() &&
+      !RawCode.encodeBranch(*llvm::min_element(Entries),
+                            getMaxNewCodeEnd(MaxNewCodeSize) + MaxShift);
+  uint64_t IslandBytes =
+      NeedsIslands ? RawCode.getRedirectLayout().IslandSize * Entries.size() +
+                         HeaderReserve
+                   : 0;
+
+  // The table with every entry of the input and the entries of the new
+  // code, each as large as an entry can be.
+  uint64_t UnwindInfoSize = 0;
+  uint64_t NumUnwindEntries = 0;
+  if (Unwind.hasInputTable()) {
+    for (const CompactUnwindEntry &Entry : Unwind.getInputTable().entries())
+      NumExceptionTables += Entry.LSDA != 0;
+    NumUnwindEntries = getMaxUnwindEntries(
+        Unwind.getInputTable().entries().size(), NumFragments, NumHooks);
+    UnwindInfoSize =
+        MachOUnwindInfo::getMaxSize(NumUnwindEntries, NumExceptionTables);
+  }
+  if (opts::Verbosity >= 2)
+    BC->outs() << "BOLT-INFO: bounds of the room for all functions: "
+               << Entries.size() << " entries, "
+               << FunctionsSkippedForFarStubs.size()
+               << " of them of functions that are skipped because a "
+                  "branch could need a stub; new code of "
+               << MaxNewCodeSize << " bytes that ends at 0x"
+               << Twine::utohexstr(getMaxNewCodeEnd(MaxNewCodeSize))
+               << "; relinking may move the code up to " << MaxShift
+               << " bytes farther than the requested padding; an unwind "
+                  "table of "
+               << UnwindInfoSize << " bytes with " << NumUnwindEntries
+               << " entries and " << NumExceptionTables
+               << " exception tables; branch islands of " << IslandBytes
+               << " bytes\n";
+  // An image gets no branch islands if it has no unwind table, if it has no
+  // section ordinal for the section of the branch islands, or if no layout with
+  // that section can be planned for it, whether or not the bounds say that
+  // entries need branch islands. Planning a layout with a branch island shows
+  // which.
+  if (!Unwind.hasInputTable()) {
+    Room.NoIslandsReason = "the image has no unwind table, and only an image "
+                           "that has one gets branch islands";
+  } else {
+    Expected<MachOWriter::LayoutPlan> WithIslands = planLayout(
+        1, UnwindInfoSize,
+        IslandBytes ? IslandBytes : RawCode.getRedirectLayout().IslandSize);
+    if (!WithIslands) {
+      consumeError(WithIslands.takeError());
+      Room.NoIslandsReason = "no layout with a section for the branch islands "
+                             "can be planned for this image";
+    } else if (!WithIslands->SectionOrdinalsFit) {
+      Room.NoIslandsReason = "the image has no section ordinal left for the "
+                             "section of the branch islands";
+    }
+  }
+  if (!Room.NoIslandsReason.empty())
+    IslandBytes = 0;
+  Expected<MachOWriter::LayoutPlan> All =
+      planLayout(1, UnwindInfoSize, IslandBytes);
+  if (!All)
+    return All.takeError();
+  // A table that has to stay where it is gets no room after the load
+  // commands.
+  Expected<MachOWriter::LayoutPlan> WithoutTable =
+      planLayout(1, 0, IslandBytes);
+  if (!WithoutTable)
+    return WithoutTable.takeError();
+  Room.UnwindTableKeepsAddress = UnwindInfoSize && All->KeepsUnwindAddress;
+  Room.HasNoSectionOrdinal = !All->SectionOrdinalsFit;
+  const MachOWriter::LayoutPlan &Plan =
+      Room.UnwindTableKeepsAddress ? *WithoutTable : *All;
+  // An image that has this room lacks no room.
+  if (Plan.Fits)
+    return Room;
+  // The plan has no room after the load commands for a table that fits where
+  // the table of the input is or in the padding after it. Another link has
+  // other padding: request the room of the table as well.
+  Room.HeaderPad = Plan.RequiredHeaderPad;
+  if (UnwindInfoSize && !Room.UnwindTableKeepsAddress &&
+      All->RequiredHeaderPad == WithoutTable->RequiredHeaderPad)
+    Room.HeaderPad += alignTo(UnwindInfoSize + 16, 16);
+  const uint64_t MaxPad = Room.HeaderPad + 2 * HeaderReserve;
+  Room.CanExceedImageSize =
+      NewSegmentAddress - ImageBase + MaxPad + MaxShift > MaxImageSize;
+  if (!IslandBytes)
+    return Room;
+  // The branch islands are in that room, and the link moves an entry by it and
+  // by the padding of the sections up to its own: a branch reaches all of the
+  // room from an entry that is closer to the start of the image than its reach
+  // by that much.
+  const uint64_t Reach = RawCode.getBranchRange().Backward;
+  for (const uint64_t Entry : Entries) {
+    auto It = llvm::upper_bound(
+        Sections, Entry,
+        [](uint64_t Address, const std::pair<uint64_t, uint64_t> &Section) {
+          return Address < Section.first;
+        });
+    const uint64_t Shift =
+        MaxPad + (It == Sections.begin() ? MaxShift : std::prev(It)->second);
+    Room.NumEntriesBeyondIslands += Entry - ImageBase + Shift >= Reach;
+  }
+  return Room;
 }
 
 Expected<MachORewriteInstance::CodeSectionPlan>
 MachORewriteInstance::planCodeSections(uint64_t UnwindInfoSize) {
   CodeSectionPlan Plan;
-  const RawCodeHandler &RawCode = BC->getRawCodeHandler();
-  const uint64_t IslandSize = RawCode.getRedirectLayout().IslandSize;
-  for (const BinaryFunction *F : BC->getOutputBinaryFunctions())
-    if (BC->shouldEmit(*F) && !F->isInjected() &&
-        NewSegmentAddress >= F->getAddress() &&
-        NewSegmentAddress - F->getAddress() >=
-            RawCode.getBranchRange().Backward)
-      Plan.IslandBytes += IslandSize;
   if (UnwindInfoSize <= UINT32_MAX)
     Plan.UnwindInfoSize = UnwindInfoSize;
   Expected<MachOWriter::LayoutPlan> NamedOrErr = planLayout(1);
@@ -1039,10 +1312,18 @@ MachORewriteInstance::planCodeSections(uint64_t UnwindInfoSize) {
                           "new segments (maximum 255 sections)"));
   }
   if (!Minimum.Fits) {
-    Expected<MachOWriter::LayoutPlan> All =
-        planLayout(1, Plan.UnwindInfoSize.value_or(0), Plan.IslandBytes);
-    if (!All)
-      return All.takeError();
+    // A file that has no function to instrument is rejected with or without
+    // the room.
+    if (opts::Instrument && llvm::none_of(BC->getOutputBinaryFunctions(),
+                                          [&](const BinaryFunction *Function) {
+                                            return BC->shouldEmit(*Function) &&
+                                                   !Function->isInjected();
+                                          }))
+      return createStringError(
+          errc::not_supported,
+          "no eligible functions for Mach-O instrumentation");
+    if (Error E = findRoomForAll())
+      return std::move(E);
     return createRejection(
         "Mach-O layout",
         createStringError(
@@ -1052,8 +1333,8 @@ MachORewriteInstance::planCodeSections(uint64_t UnwindInfoSize) {
                          "segment commands: ")
                  : Twine("no room for the load command of a new segment: ")) +
                 Twine(Minimum.LoadCommandSpace) + " bytes are free, " +
-                Twine(MinCommands) + " are required. Link the input with " +
-                headerPadOption(*All)));
+                Twine(MinCommands) + " are required" +
+                getAdviceForAll(/*ForTable=*/false).asNextSentence()));
   }
   // The new code gets a section if the load commands have room for its
   // header. Only --macho-allow-sectionless lets the optimizer do without
@@ -1075,33 +1356,20 @@ Error MachORewriteInstance::requireCodeSection(
                     }))
     return Error::success();
   Expected<MachOWriter::LayoutPlan> Named =
-      planLayout(1, Plan.UnwindInfoSize.value_or(0), Plan.IslandBytes);
+      planLayout(1, Plan.UnwindInfoSize.value_or(0));
   if (!Named)
     return Named.takeError();
-  return createRejection("Mach-O layout", rejectSectionlessCode(*Named));
-}
-
-uint64_t MachORewriteInstance::getMaxFrontBytes() const {
-  return BC->getRawCodeHandler().getRedirectLayout().LandingSize *
-             (BC->getOutputBinaryFunctions().size() + 1) +
-         (opts::Instrument ? reservedHookBytes() : 0) + BC->AlignText;
+  return createRejection(
+      "Mach-O layout",
+      rejectSectionlessCode(
+          Named->SectionOrdinalsFit
+              ? getAdviceForAll(/*ForTable=*/false)
+              : RoomAdvice{"All 255 Mach-O section ordinals are in use",
+                           false}));
 }
 
 bool MachORewriteInstance::canEmitCode() const {
   return CodeSections || allowsSectionlessCode();
-}
-
-Expected<std::optional<std::string>>
-MachORewriteInstance::getHeaderPadForAll(const CodeSectionPlan &Plan) const {
-  if (!Plan.UnwindInfoSize)
-    return std::nullopt;
-  Expected<MachOWriter::LayoutPlan> All =
-      planLayout(CodeSections, *Plan.UnwindInfoSize, Plan.IslandBytes);
-  if (!All)
-    return All.takeError();
-  if (!All->SectionOrdinalsFit)
-    return std::nullopt;
-  return headerPadOption(*All);
 }
 
 class MachORewriteInstance::SelectOutputFunctions final
@@ -1127,9 +1395,6 @@ public:
 };
 
 Error MachORewriteInstance::runOptimizationPasses() {
-  if (opts::Instrument)
-    for (const auto &BFI : BC->getBinaryFunctions())
-      NumFunctionsToInstrument += BC->shouldEmit(BFI.second);
   // An error of a pass that is not fatal is printed, and the run continues.
   return handleErrors(BinaryFunctionPassManager::runAllPasses(
                           *BC, std::make_unique<SelectOutputFunctions>(*this),
@@ -1141,6 +1406,22 @@ Error MachORewriteInstance::runOptimizationPasses() {
                           E->log(BC->errs());
                         return Error::success();
                       });
+}
+
+uint64_t MachORewriteInstance::getMaxFrontBytes() const {
+  return BC->getRawCodeHandler().getRedirectLayout().LandingSize *
+             (BC->getOutputBinaryFunctions().size() + 1) +
+         (opts::Instrument ? reservedHookBytes() : 0) + BC->AlignText;
+}
+
+uint64_t MachORewriteInstance::getMaxNewCodeEnd(uint64_t MaxNewCodeSize) const {
+  // The new code has a few sections, each aligned to at most two pages. The
+  // code of the runtime library is bounded by the sizes and the alignments of
+  // the code sections of its members.
+  return alignTo(NewSegmentAddress + getMaxFrontBytes() + RuntimeLibrarySize +
+                     16 * Writer->getPageSize(),
+                 4) +
+         MaxNewCodeSize;
 }
 
 /// Return true if \p Section is a note for the tools that read an ELF file.
@@ -1363,60 +1644,63 @@ Error MachORewriteInstance::chooseCodeSections(uint64_t NumEmitted,
     return createStringError(
         errc::not_supported,
         "not enough Mach-O section ordinals for the instrumentation segments");
-  // Linked addresses can exceed the estimates used to select input rows for
-  // reuse. A shared row was budgeted away only if every function it covers
-  // was expected to be dead. Prefer an allowed layout that keeps the row.
-  if (NumEmitted && !HasSymbols && Unwind.reusesDeadEntries()) {
-    Expected<MachOWriter::LayoutPlan> WithoutTable = planLayout(1);
-    if (!WithoutTable)
-      return WithoutTable.takeError();
-    bool HasTableRoom = !WithoutTable->Fits;
-    if (!HasTableRoom && allowsSectionlessCode()) {
-      Expected<MachOWriter::LayoutPlan> Bare = planLayout(0, UnwindInfoSize);
-      if (!Bare)
-        return Bare.takeError();
-      HasTableRoom = Bare->Fits;
-    }
-    if (!HasTableRoom)
-      if (const uint64_t NumFunctions = Unwind.countLiveCodeWithoutEntry())
-        return createRejection(
-            "the new code is larger than the bound that the unwind table was "
-            "planned with: no direct branch reaches the new code of " +
-            Twine(NumFunctions) +
-            " functions from their entries, and the table has no room for "
-            "the entries of their original code, which it was to reuse. "
-            "Link the input with " +
-            headerPadOption(Named) +
-            " for the linked table, or pass --macho-reuse-unwind-entries=0 "
-            "for a table that keeps the entries of all original code and "
-            "has room for the new code of fewer functions");
+  if (HasSymbols || (!NumEmitted && !opts::Instrument))
+    return Error::success();
+
+  // The image lacks room for the header of the section, or for the table,
+  // which can need more room than its estimate did.
+  Expected<MachOWriter::LayoutPlan> WithoutTable = planLayout(1);
+  if (!WithoutTable)
+    return WithoutTable.takeError();
+  const bool LacksTableRoom = WithoutTable->Fits;
+  const RoomAdvice Advice =
+      Named.SectionOrdinalsFit
+          ? getAdviceForAll(/*ForTable=*/LacksTableRoom)
+          : RoomAdvice{"All 255 Mach-O section ordinals are in use", false};
+
+  // The unwind table was planned without the entries of the code that a
+  // branch to the new code replaces, with a bound of the address of the
+  // new code. New code that is farther than its bound leaves that code in
+  // use, and its entries in the table.
+  bool HasTableRoom = !LacksTableRoom;
+  if (!HasTableRoom && allowsSectionlessCode()) {
+    Expected<MachOWriter::LayoutPlan> Bare = planLayout(0, UnwindInfoSize);
+    if (!Bare)
+      return Bare.takeError();
+    HasTableRoom = Bare->Fits;
   }
-  if (opts::Instrument && !HasSymbols)
+  if (!HasTableRoom)
+    if (const uint64_t NumFunctions = Unwind.countLiveCodeWithoutEntry())
+      return createRejection(
+          "the new code is larger than the bound that the unwind table was "
+          "planned with: no direct branch reaches the new code of " +
+          Twine(NumFunctions) +
+          " functions from their entries, and the table has no room for "
+          "the entries of their original code, which it was to reuse. " +
+          Advice.orElse("pass --macho-reuse-unwind-entries=0 for a table "
+                        "that keeps the entries of all original code and "
+                        "has room for the new code of fewer functions"));
+
+  if (opts::Instrument)
     return createStringError(
         errc::no_space_on_device,
         "Mach-O instrumentation requires section headers for __BOLT and "
-        "__BOLT_DATA and room for the unwind table. Link the input with " +
-            headerPadOption(Named));
+        "__BOLT_DATA and room for the unwind table" +
+            Advice.asNextSentence());
   // Beyond these cases, the estimate of the table has the entries of the
   // table: the same functions in the same order. No input is known for
   // which the table then needs more room than its estimate; none has a
   // test.
-  if (NumEmitted && !HasSymbols && !opts::MachOAllowSectionless)
+  if (!opts::MachOAllowSectionless)
     return createStringError(
         errc::invalid_argument,
         "internal error: the unwind table of the new code has " +
             Twine(UnwindInfoSize) + " bytes, and its estimate fit into " +
             Twine(Named.UnwindCapacity));
-  if (!HasSymbols && NumEmitted) {
-    BC->outs() << "BOLT-INFO: the new code has no section or symbols. ";
-    if (Named.SectionOrdinalsFit)
-      BC->outs() << "Link the input with " << headerPadOption(Named)
-                 << " to fit a code section. ";
-    else
-      BC->outs() << "All 255 Mach-O section ordinals are in use. ";
-    BC->outs() << "Section-based strip and edit tools cannot preserve "
-                  "sectionless code\n";
-  }
+  BC->outs() << "BOLT-INFO: the new code has no section or symbols"
+             << Advice.asNextSentence()
+             << ". Section-based strip and edit tools cannot preserve "
+                "sectionless code\n";
   return Error::success();
 }
 
@@ -1660,10 +1944,14 @@ Error MachORewriteInstance::runSteps() {
 
   if (opts::OutputFilename == "/dev/null") {
     BC->outs() << "BOLT-INFO: skipping writing final binary to disk\n";
+    warnAboutPartialProfile();
     return Error::success();
   }
 
-  return rewriteFile();
+  if (Error E = rewriteFile())
+    return E;
+  warnAboutPartialProfile();
+  return Error::success();
 }
 
 } // namespace bolt

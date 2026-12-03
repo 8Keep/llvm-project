@@ -290,6 +290,18 @@ const CompactUnwindEntry *MachOUnwindInfo::getEntryFor(uint64_t Address) const {
   return &*std::prev(It);
 }
 
+uint64_t MachOUnwindInfo::getMaxSize(uint64_t NumEntries,
+                                     uint64_t NumExceptionTables) {
+  // A page that is not the last one has as many entries as a regular page
+  // has room for, or more. An entry takes the room of an entry of a
+  // regular page at most: in a compressed page, an entry and an encoding
+  // of its own.
+  const uint64_t NumPages = NumEntries / MaxRegularEntries + 1;
+  return HeaderSize + (MaxCommonEncodings + MaxPersonalities) * 4 +
+         (NumPages + 1) * IndexEntrySize + NumPages * CompressedPageHeaderSize +
+         NumEntries * RegularEntrySize + NumExceptionTables * LSDAEntrySize;
+}
+
 Expected<std::string>
 MachOUnwindInfo::build(ArrayRef<CompactUnwindEntry> Entries,
                        uint64_t EndAddress, uint64_t ImageBase,

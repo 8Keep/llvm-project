@@ -23,6 +23,7 @@ add_bolt_unittest_with_input_files(RewriteTests
   ${linker_tests}
   MachODyldInfoTest.cpp
   MachOFDEsTest.cpp
+  MachORoomTest.cpp
   MachOTestUtils.cpp
   MachOUnsupportedOptionsTest.cpp
   MachOWriter.cpp

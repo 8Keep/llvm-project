@@ -20,8 +20,10 @@
 #include "bolt/Core/NoReturnAnalysis.h"
 #include "bolt/Core/RawCodeHandler.h"
 #include "bolt/Rewrite/MachORewriteInstance.h"
+#include "bolt/RuntimeLibs/InstrumentationRuntimeLibrary.h"
 #include "llvm/Object/MachO.h"
 #include "llvm/Support/Endian.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/LEB128.h"
 #include <optional>
 #include <string>
@@ -334,7 +336,88 @@ MachORewriteInstance::findFunctionsEnteredInside() const {
   return Functions;
 }
 
+/// Return the percentage that \p Size bytes are of \p CodeSize bytes of
+/// code, as the lines about the functions that are skipped print it.
+static std::string getShareOfCode(uint64_t Size, uint64_t CodeSize) {
+  std::string Share;
+  raw_string_ostream(Share)
+      << format("%.1f", 100.0 * Size / std::max<uint64_t>(CodeSize, 1));
+  return Share;
+}
+
+void MachORewriteInstance::findInstrumentedFunctions() {
+  if (!opts::Instrument)
+    return;
+  const InstrumentationSummary *Summary =
+      InstrumentationRuntimeLibrary::get(*BC).getSummary();
+  if (!Summary)
+    return;
+  // The pass prepares a description for every function. The new code of a
+  // function counts something if it has a counter.
+  constexpr uint32_t NoCounter = 0xffffffff;
+  for (const FunctionDescription &Description : Summary->FunctionDescriptions) {
+    const BinaryFunction &Function = *Description.Function;
+    bool Counts =
+        !Description.LeafNodes.empty() ||
+        llvm::any_of(Description.Edges,
+                     [&](const EdgeDescription &Edge) {
+                       return Edge.Counter != NoCounter;
+                     }) ||
+        llvm::any_of(Description.Calls, [&](const CallDescription &Call) {
+          return Call.Counter != NoCounter;
+        });
+    if (Counts)
+      InstrumentedFunctions.insert(&Function);
+  }
+}
+
+MachORewriteInstance::InstrumentedCount
+MachORewriteInstance::countInstrumentedFunctions(
+    function_ref<bool(const BinaryFunction &)> IsInOutput) const {
+  DenseSet<uint64_t> SkippedForFarStubs;
+  for (const FunctionSkippedForFarStubs &SkippedFunction :
+       FunctionsSkippedForFarStubs)
+    SkippedForFarStubs.insert(SkippedFunction.Address);
+  InstrumentedCount Count;
+  for (const BinaryFunction *Function : InstrumentedFunctions) {
+    if (SkippedForFarStubs.count(Function->getAddress()))
+      continue;
+    ++Count.NumWithCounters;
+    Count.NumNotInOutput += !IsInOutput(*Function);
+  }
+  return Count;
+}
+
+Error MachORewriteInstance::rejectFunctionsWithoutNewCode(
+    uint64_t NumWithoutNewCode, uint64_t NumWithCounters) {
+  return createRejection(
+      "Mach-O instrumentation: " + Twine(NumWithoutNewCode) + " out of " +
+      Twine(NumWithCounters) +
+      " functions with counters get no new code: a later pass removed their "
+      "instrumented copies, see the lines about skipped functions. Execution "
+      "of those functions would not be counted. "
+      "The lines of the instrumentation pass above count the functions and "
+      "the counters that it prepared. Pass --macho-instrument-partial for a "
+      "profile of a part of the program");
+}
+
 Error MachORewriteInstance::limitUnwindInfo() {
+  // A pass can have removed functions from the output to which the
+  // instrumentation pass added counters. More room does not bring them back:
+  // reject the file before the messages about room, which say so if the file is
+  // accepted.
+  findInstrumentedFunctions();
+  if (opts::Instrument) {
+    const InstrumentedCount Count =
+        countInstrumentedFunctions([&](const BinaryFunction &Function) {
+          return BC->shouldEmit(Function);
+        });
+    NumWithoutNewCode = Count.NumNotInOutput;
+    if (NumWithoutNewCode && !opts::MachOInstrumentPartial)
+      return rejectFunctionsWithoutNewCode(NumWithoutNewCode,
+                                           Count.NumWithCounters);
+  }
+
   // An input without an unwind section still needs a legal segment layout.
   // It has no table capacity to budget, and its ordinary copies need none.
 
@@ -348,8 +431,18 @@ Error MachORewriteInstance::limitUnwindInfo() {
     return PlanOrErr.takeError();
   const CodeSectionPlan &Plan = *PlanOrErr;
   const uint64_t Capacity = Plan.UnwindCapacity;
-  if (Size <= Capacity)
+
+  // The messages that say how to link the input name the room for all
+  // functions. A run whose table has room for all of them needs it for the
+  // messages about their entries, if there are any.
+  if (Size <= Capacity) {
+    // A run whose table has the room is not rejected for the lack of this
+    // plan: its messages then name no room.
+    consumeError(findRoomForAll());
     return requireCodeSection(Plan);
+  }
+  if (Error E = findRoomForAll())
+    return E;
 
   size_t NumFit = 0;
   if (Budget.getSize(0) > Capacity) {
@@ -374,9 +467,6 @@ Error MachORewriteInstance::limitUnwindInfo() {
   if (opts::MachOReuseUnwindEntries) {
     MachOUnwindRewriter::DeadCode Dead;
     Dead.EnteredInside = findFunctionsEnteredInside();
-    // The bytes before the new code of the functions: a landing for each
-    // of them at most, the code that calls the instrumentation runtime, and
-    // the padding before the section.
     Dead.MaxFrontBytes = getMaxFrontBytes();
     ReuseBudget.emplace(Unwind, NewSegmentAddress, &Dead);
     size_t NumReuseFit = NumFunctions;
@@ -404,16 +494,20 @@ Error MachORewriteInstance::limitUnwindInfo() {
     }
   }
 
+  // The functions with counters that the table has no room for.
+  for (const BinaryFunction *Function : Functions.drop_front(NumFit)) {
+    if (!InstrumentedFunctions.count(Function))
+      continue;
+    ++NumWithoutTableRoom;
+    SizeWithoutTableRoom += Function->getSize();
+  }
+  const RoomAdvice Advice = getAdviceForAll(/*ForTable=*/true);
   if (NumFit < NumFunctions) {
     BC->outs() << "BOLT-INFO: the unwind table has room for the new code of "
                << NumFit << " out of " << NumFunctions
                << " functions that have unwind information";
-    Expected<std::optional<std::string>> Option = getHeaderPadForAll(Plan);
-    if (!Option)
-      return Option.takeError();
-    if (*Option)
-      BC->outs() << ". Link the input with " << **Option
-                 << " for a table that describes all of them";
+    if (!Advice.Text.empty())
+      BC->outs() << ". " << Advice.Text;
     BC->outs() << '\n';
   }
   if (opts::MachOReuseUnwindEntries &&
@@ -434,12 +528,79 @@ Error MachORewriteInstance::limitUnwindInfo() {
                   "functions, but the load commands have no room for the "
                   "section of the new code. --macho-allow-sectionless emits "
                   "it without a section\n";
+  // A function without new code has no counters.
+  if (NumWithoutTableRoom && !opts::MachOInstrumentPartial) {
+    uint64_t NumCandidates = 0;
+    for (const BinaryFunction *Function : BC->getOutputBinaryFunctions())
+      NumCandidates +=
+          BC->shouldEmit(*Function) && InstrumentedFunctions.count(Function);
+    uint64_t CodeSize = 0;
+    for (const auto &BFI : BC->getBinaryFunctions())
+      CodeSize += BFI.second.getSize();
+    return createRejection(
+        "Mach-O instrumentation: the unwind table has no room for the new "
+        "code of " +
+        Twine(NumWithoutTableRoom) + " functions with counters (" +
+        getShareOfCode(SizeWithoutTableRoom, CodeSize) +
+        "% of the code): " + Twine(NumCandidates - NumWithoutTableRoom) +
+        " out of " + Twine(NumCandidates) +
+        " functions would get counters, and execution of the other functions "
+        "would not be counted. The lines of the instrumentation pass above "
+        "count the "
+        "functions and the counters that it prepared, not the ones that get "
+        "new code. " +
+        Advice.orElse("pass --macho-instrument-partial for a profile of a "
+                      "part of the program"));
+  }
   for (const BinaryFunction *Function : Functions.drop_front(NumFit))
     skipFunction(const_cast<BinaryFunction &>(*Function),
                  SkipReason::NoRoomInUnwindTable);
 
   removeSkippedFromOutput();
   return requireCodeSection(Plan);
+}
+
+void MachORewriteInstance::warnAboutPartialProfile() const {
+  if (!NumWithoutTableRoom && !NumWithoutNewCode && !NumEntriesNotRedirected)
+    return;
+  uint64_t NumWithCounters = 0;
+  uint64_t CodeSize = 0;
+  for (const auto &BFI : BC->getBinaryFunctions()) {
+    NumWithCounters +=
+        BFI.second.isEmitted() && InstrumentedFunctions.count(&BFI.second);
+    CodeSize += BFI.second.getSize();
+  }
+  raw_ostream &OS = BC->errs();
+  OS << "BOLT-WARNING: incomplete Mach-O instrumentation profile: "
+     << NumWithCounters << " out of "
+     << NumWithCounters + NumWithoutTableRoom + NumWithoutNewCode
+     << " functions have counters";
+  if (NumWithoutTableRoom)
+    OS << ". The unwind table has no room for the new code of "
+       << (NumWithoutNewCode ? "" : "the other ") << NumWithoutTableRoom << " ("
+       << getShareOfCode(SizeWithoutTableRoom, CodeSize) << "% of the code)";
+  if (NumWithoutNewCode)
+    OS << ". A later pass removed the instrumented copies of "
+       << NumWithoutNewCode
+       << " functions, see "
+          "the lines about skipped functions; room does not "
+          "bring them back";
+  if (NumEntriesNotRedirected)
+    OS << ". Calls through the original entries of " << NumEntriesNotRedirected
+       << " functions with counters run the original code, which has no "
+          "counters: the entries cannot be redirected to the new code. An "
+          "instrumented caller still counts such a call";
+  OS << ". Execution of code without counters is missing from the profile. The "
+        "lines "
+        "of the instrumentation pass above count the functions and the "
+        "counters that it prepared";
+  // What more room achieves, if the profile lacks something for the lack of it.
+  RoomAdvice Advice;
+  if (NumWithoutTableRoom || NumEntriesNotRedirected)
+    Advice = getAdviceForAll(/*ForTable=*/NumWithoutTableRoom != 0);
+  if (!Advice.Text.empty())
+    OS << ". " << Advice.Text;
+  OS << '\n';
 }
 
 Expected<std::string>

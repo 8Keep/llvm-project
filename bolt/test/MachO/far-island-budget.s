@@ -48,23 +48,42 @@
 # RUN: cmp %t.original %t.none
 # RUN: %python -c "import os, sys; sys.exit(os.path.lexists(sys.argv[1]))" %t.instr
 
-## The header padding that these runs advise has room for all 25 branch
-## islands.
+## An instrumented program does not count the calls through an original
+## entry that has no room for an island. llvm-bolt rejects such a file and
+## writes no output; with --macho-instrument-partial it instruments the file
+## and says what the profile lacks. Link the same input with the room that
+## the error names: all 25 entries must then be covered.
+# DEFINE: %{instr} = %macho_bolt -instrument --instrumentation-file=%t.i.fdata
+# RUN: rm -f %t.isix.none
+# RUN: %if bolt-runtime-darwin-arm64 %{ %{link} -headerpad 0x230 -o %t.isix && not %{instr} %t.isix -o %t.isix.none > %t.isix.stdout 2> %t.isix.stderr && FileCheck %s --check-prefix=IREJECTED < %t.isix.stderr && not ls %t.isix.none %}
+# RUN: %if bolt-runtime-darwin-arm64 %{ %{instr} %t.isix --macho-instrument-partial -o %t.isix.out > %t.isix.log 2>&1 && FileCheck %s --check-prefix=IPART < %t.isix.log %}
+# RUN: %if bolt-runtime-darwin-arm64 %{ %python %S/Inputs/headerpad-value.py %t.isix.stdout %t.isix.stderr %t.isix.log > %t.isix.pad %}
+# RUN: %if bolt-runtime-darwin-arm64 %{ %{link} -headerpad %{readfile:%t.isix.pad} -o %t.iall && %{instr} %t.iall -o %t.iall.out > %t.iall.log 2>&1 && FileCheck %s --check-prefix=IFULL --implicit-check-not='incomplete Mach-O instrumentation profile' < %t.iall.log && %python %S/Inputs/headerpad-value.py --none %t.iall.log %}
+# RUN: %if bolt-runtime-darwin-arm64 && system-darwin && host={{(aarch64|arm64)-.*}} %{ %python %S/Inputs/instrument-verify.py %t.isix.out %t.iall.out && %t.isix.out && %t.iall.out %}
+# IREJECTED:     {{^}}BOLT-ERROR: Mach-O instrumentation: 19 out of 25 functions with counters cannot have their original entry redirected to the new code: calls through these entries would run the original code, which has no counters. The lines of the instrumentation pass above count the functions and the counters that it prepared. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions, or pass --macho-instrument-partial for a profile without the execution of that code{{$}}
+# IREJECTED-NOT: BOLT-
+# IPART:      entry redirects: 0 direct, 6 via branch islands, 19 not redirected
+# IPART:      {{^}}BOLT-WARNING: incomplete Mach-O instrumentation profile: 25 out of 25 functions have counters. Calls through the original entries of 19 functions with counters run the original code, which has no counters: the entries cannot be redirected to the new code. An instrumented caller still counts such a call. Execution of code without counters is missing from the profile. The lines of the instrumentation pass above count the functions and the counters that it prepared. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions{{$}}
+# IPART-NOT:  BOLT-
+# IFULL: entry redirects: 0 direct, 25 via branch islands, 0 not redirected
+
+## The header padding that BOLT advises has room for all 25 branch islands.
+# RUN: %python %S/Inputs/headerpad-value.py %t.log %t.zero.err > %t.all.pad
 # REDEFINE: %{input} = %t.all
-# RUN: %{link} -headerpad 0x280 -o %{input}
+# RUN: %{link} -headerpad %{readfile:%t.all.pad} -o %{input}
 # RUN: %{run-opt}
 # RUN: FileCheck %s --check-prefix=ALL --implicit-check-not=entries: --implicit-check-not=headerpad < %t.log
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{native} %}
 
 # SIX: BOLT-INFO: entry redirects: 0 direct, 6 via branch islands, 19 not redirected{{$}}
 # SIX-NEXT: BOLT-INFO: 19 entries: no room for a branch island{{$}}
-# SIX-NEXT: BOLT-INFO: link the input with -Wl,-headerpad,0x280 to make room for all branch islands and the unwind table; branch reach is checked separately{{$}}
+# SIX-NEXT: BOLT-INFO: link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions{{$}}
 # ONE: BOLT-INFO: entry redirects: 0 direct, 1 via branch islands, 24 not redirected{{$}}
 # ONE-NEXT: BOLT-INFO: 24 entries: no room for a branch island{{$}}
-# ONE-NEXT: BOLT-INFO: link the input with -Wl,-headerpad,0x280 to make room for all branch islands and the unwind table; branch reach is checked separately{{$}}
+# ONE-NEXT: BOLT-INFO: link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions{{$}}
 # ZERO: BOLT-INFO: entry redirects: 0 direct, 0 via branch islands, 25 not redirected{{$}}
 # ZERO-NEXT: BOLT-INFO: 25 entries: no branch island for new code without a section{{$}}
-# WARNING: BOLT-WARNING: no entry was redirected: the output runs the code of the input; link the input with -Wl,-headerpad,0x280 to make room for all branch islands and the unwind table; branch reach is checked separately{{$}}
+# WARNING: BOLT-WARNING: no entry was redirected: the output runs the code of the input. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions{{$}}
 # ALL: BOLT-INFO: entry redirects: 0 direct, 25 via branch islands, 0 not redirected{{$}}
 # NONE-DAG: BOLT-INFO: entry redirects: 0 direct, 0 via branch islands, 25 not redirected{{$}}
 # NONE-DAG: no instrumented function is reachable

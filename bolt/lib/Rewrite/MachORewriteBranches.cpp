@@ -21,6 +21,7 @@
 #include "bolt/Passes/FarStubSafety.h"
 #include "bolt/Rewrite/MachORewriteInstance.h"
 #include "bolt/Rewrite/MachOWriter.h"
+#include "bolt/RuntimeLibs/InstrumentationRuntimeLibrary.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/Errc.h"
@@ -141,21 +142,32 @@ void MachORewriteInstance::checkFarBranches() {
   FarStubSafety Safety(*BC, opts::MachOIndirectTargetsReadX16,
                        getSystemCallNumberReg());
   FarStubsAreSafe = false;
-  // Allow for the alignment of the new text and the padding between its
-  // sections, the landings that can precede the copies, and the instructions
-  // that relaxation can add.
-  uint64_t MaxNewCodeSize = getMaxFrontBytes() + 16 * Writer->getPageSize();
+  // The code of the instrumentation runtime library is linked later. The
+  // bound is 0 for a library that is missing: such a run ends when the
+  // library is linked.
+  if (opts::Instrument)
+    RuntimeLibrarySize =
+        InstrumentationRuntimeLibrary::get(*BC).getRuntimeSizeBound(ToolPath);
+  // No branch needs a stub if a branch reaches the code of the input from
+  // the end of the new code, however large the stubs of its own make it.
+  uint64_t MaxNewCodeSize = 0;
   for (const BinaryFunction *Function : BC->getOutputBinaryFunctions())
     if (BC->shouldEmit(*Function))
       MaxNewCodeSize += FarStubSafety::getMaxNewCodeSizeWithStubs(*Function);
-  if (!Safety.mayNeedFarStubs(NewSegmentAddress, MaxNewCodeSize))
+  if (!Safety.mayNeedFarStubs(NewSegmentAddress,
+                              getMaxNewCodeEnd(MaxNewCodeSize) -
+                                  NewSegmentAddress))
     return;
 
   const std::vector<
       std::pair<BinaryFunction *, FarStubSafety::ScratchRegReader>>
       Functions = Safety.findUnsafeFarBranches();
-  for (const auto &[Function, Reader] : Functions)
+  for (const auto &[Function, Reader] : Functions) {
+    FunctionsSkippedForFarStubs.push_back(
+        {Function->getAddress(),
+         FarStubSafety::getMaxNewCodeSizeWithStubs(*Function)});
     skipFunction(*Function, getSkipReason(Reader));
+  }
   FarStubsAreSafe = true;
   if (Functions.empty())
     return;
@@ -168,8 +180,9 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
                                             uint64_t &NumRedirected) {
   using namespace EntryRedirect;
   const RawCodeHandler &RawCode = BC->getRawCodeHandler();
-  const uint64_t IslandSize = RawCode.getRedirectLayout().IslandSize;
   std::vector<Entry> Entries;
+  // The functions of the entries that have counters, in their order.
+  std::vector<bool> HasCounters;
   bool NeedsIslands = false;
   for (const auto &BFI : BC->getBinaryFunctions()) {
     const BinaryFunction &F = BFI.second;
@@ -177,18 +190,35 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
       continue;
     Entries.push_back(
         {F.getAddress(), F.getOutputAddress(), F.getKnownExecutionCount()});
+    HasCounters.push_back(InstrumentedFunctions.count(&F));
     NeedsIslands |=
         !RawCode.encodeBranch(F.getAddress(), F.getOutputAddress()).has_value();
   }
-  // A function that was to get counters and has no new code runs without
-  // them.
-  if (opts::Instrument && Entries.size() < NumFunctionsToInstrument)
-    return createRejection(
-        "Mach-O instrumentation: " +
-        Twine(NumFunctionsToInstrument - Entries.size()) + " out of " +
-        Twine(NumFunctionsToInstrument) +
-        " functions get no new code, see the lines about skipped functions. "
-        "The profile would lack what they do");
+  // The functions are emitted, after every pass: look once more for
+  // functions with counters that are not among them.
+  if (opts::Instrument) {
+    const InstrumentedCount Count = countInstrumentedFunctions(
+        [](const BinaryFunction &Function) { return Function.isEmitted(); });
+    if (Count.NumWithCounters && Count.NumNotInOutput == Count.NumWithCounters)
+      return createStringError(
+          errc::not_supported,
+          "no eligible functions for Mach-O instrumentation: none of the " +
+              Twine(Count.NumWithCounters) +
+              " functions with counters gets new code" +
+              (NumWithoutTableRoom
+                   ? ". The unwind table has no room for the new code of " +
+                         Twine(NumWithoutTableRoom) + " of them" +
+                         getAdviceForAll(/*ForTable=*/true).asNextSentence()
+                   : Twine()));
+    // With --macho-instrument-partial the functions that the unwind table
+    // has no room for are not emitted either. limitUnwindInfo() has counted
+    // them.
+    NumWithoutNewCode = Count.NumNotInOutput -
+                        std::min(Count.NumNotInOutput, NumWithoutTableRoom);
+    if (NumWithoutNewCode && !opts::MachOInstrumentPartial)
+      return rejectFunctionsWithoutNewCode(NumWithoutNewCode,
+                                           Count.NumWithCounters);
+  }
   if (Entries.empty() && opts::Instrument)
     return createStringError(
         errc::not_supported,
@@ -205,7 +235,7 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
         errc::no_space_on_device,
         "the unwind table for the new code needs " + Twine(BaseTable.size()) +
             " bytes in the __TEXT segment, " + Twine(Layout.UnwindCapacity) +
-            " are free. Link the input with " + headerPadOption(Layout));
+            " are free" + getAdviceForAll(/*ForTable=*/true).asNextSentence());
 
   const SmallVector<Bank, 2> Landings =
       getLandingBanks(LandingAreas, BC->LayoutStartAddress);
@@ -266,18 +296,24 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
     if (Header.Begin >= Header.End)
       Header = {};
     if (Attempt >= 4 && Header.Begin < Header.End) {
-      Expected<MachOWriter::LayoutPlan> All = planLayout(
-          CodeSections, Table.size(), Routes.getNumFar() * IslandSize);
-      if (!All)
-        return All.takeError();
-      return createStringError(errc::no_space_on_device,
-                               "branch island and unwind table layout did not "
-                               "converge. Link the input "
-                               "with " +
-                                   headerPadOption(*All));
+      return createStringError(
+          errc::no_space_on_device,
+          "branch island and unwind table layout did not converge" +
+              getAdviceForAll(/*ForTable=*/false).asNextSentence());
     }
   }
 
+  // What the routes say about the entries that are not redirected, for the
+  // messages from here on. More room does not help an entry without a landing
+  // in reach. A reason that is given alone, for an image that has the room, is
+  // about the reach of the islands: it is not the reason for entries that still
+  // lack room or that have no landing in reach.
+  NumEntriesWithoutLandingInReach = Routes.count(RouteKind::LandingReach) +
+                                    Routes.count(RouteKind::AdrpReach);
+  NumEntriesWithoutLanding = Routes.count(RouteKind::LandingCapacity);
+  EntriesLackMoreThanReach = Routes.count(RouteKind::IslandCapacity) ||
+                             NumEntriesWithoutLanding ||
+                             NumEntriesWithoutLandingInReach;
   for (auto [I, R] : enumerate(Routes.Routes)) {
     if (!R.isRedirected())
       continue;
@@ -320,9 +356,6 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
              << Routes.count(RouteKind::Island) << " via branch islands, "
              << Missed << " not redirected\n";
   if (Missed) {
-    Expected<MachOWriter::LayoutPlan> All =
-        planLayout(std::max(1u, CodeSections), Table.size(),
-                   Routes.getNumFar() * IslandSize);
     // An image without a bank of branch islands lacks what a bank needs, and
     // none of its entries is out of reach of a branch island. Report what it
     // lacks.
@@ -335,7 +368,8 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
       else if (TableLacksRoom)
         NoBank = "no room in the unwind table for the entries of the branch "
                  "islands";
-      else if (All && All->SectionOrdinalsFit)
+      else if (RoomForAllFunctions && RoomForAllFunctions->HeaderPad &&
+               RoomForAllFunctions->NoIslandsReason.empty())
         NoBank = "no room in the header padding for a section of branch "
                  "islands";
     }
@@ -348,50 +382,48 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
                            ? NoBank
                            : getRouteKindName(K))
                    << '\n';
-    std::string Hint;
-    if (!All) {
-      // The branch islands are optional. An image for which no layout with
-      // all of them can be planned keeps the redirects that it has.
-      consumeError(All.takeError());
-      Hint = "no entry of this image gets a branch island: no layout with a "
-             "section for the branch islands can be planned for this image";
-    } else if (!All->SectionOrdinalsFit) {
-      Hint = "no section ordinal is available for the bank of branch islands";
-    } else if (Unwind.hasInputTable() &&
-               (!All->Fits || Routes.count(RouteKind::IslandCapacity))) {
-      // More header padding gives branch islands only to an input that has
-      // an unwind table and lacks room for them: the layout with the branch
-      // islands of all entries does not fit, or an entry found the bank
-      // full. An entry that is out of reach of the bank stays so.
-      Hint = "link the input with " + headerPadOption(*All) +
-             " to make room for all branch islands and the unwind table; "
-             "branch reach is checked separately";
+    // What makes room for the islands of all entries, if anything does.
+    const RoomAdvice Advice = getAdviceForAll(/*ForTable=*/false);
+    // The calls through an entry that is not redirected run the code of the
+    // input, which has no counters. The new code of a function that the
+    // instrumentation pass left as it was has none either.
+    uint64_t NumWithCounters = 0;
+    uint64_t NumMissedWithCounters = 0;
+    for (size_t I = 0; I < NumFunctions; ++I) {
+      NumWithCounters += HasCounters[I];
+      NumMissedWithCounters +=
+          HasCounters[I] && !Routes.Routes[I].isRedirected();
     }
     if (opts::Instrument && NumRedirected) {
-      // The calls through an entry that is not redirected run the code of the
-      // input, which has no counters.
-      return createRejection(
-          "Mach-O instrumentation: " + Twine(Missed) + " out of " +
-          Twine(NumFunctions) +
-          " functions cannot have their original entry redirected to the new "
-          "code: calls through these entries would run the original code, "
-          "which has no counters");
-    }
-    if (!opts::Instrument && !NumRedirected) {
+      if (NumMissedWithCounters && !opts::MachOInstrumentPartial) {
+        return createRejection(
+            "Mach-O instrumentation: " + Twine(NumMissedWithCounters) +
+            " out of " + Twine(NumWithCounters) +
+            " functions with counters cannot have their original entry "
+            "redirected to the new code: calls through these entries would "
+            "run the original code, which has no counters. The lines of the "
+            "instrumentation pass above count the functions and the "
+            "counters that it prepared. " +
+            Advice.orElse("pass --macho-instrument-partial for a profile "
+                          "without the execution of that code"));
+      }
+      // warnAboutPartialProfile() reports them at the end of the run.
+      NumEntriesNotRedirected = NumMissedWithCounters;
+    } else if (!opts::Instrument && !NumRedirected) {
       BC->errs() << "BOLT-WARNING: no entry was redirected: the output runs "
                     "the code of the input";
-      if (!Hint.empty())
-        BC->errs() << "; " << Hint;
+      if (!Advice.Text.empty())
+        BC->errs() << ". " << Advice.Text;
       BC->errs() << '\n';
-    } else if (!Hint.empty()) {
-      BC->outs() << "BOLT-INFO: " << Hint << '\n';
+    } else if (!opts::Instrument && !Advice.Text.empty()) {
+      BC->outs() << "BOLT-INFO: " << Advice.asLine() << '\n';
     }
     if (opts::Instrument && !NumRedirected)
       return createStringError(
           errc::not_supported,
           "no instrumented function is reachable through a direct branch or "
           "branch island" +
-              (Hint.empty() ? std::string() : "; " + Hint));
+              (Advice.Text.empty() ? std::string() : ". " + Advice.Text));
   }
   if (opts::Instrument)
     printInstrumentationRedirects();

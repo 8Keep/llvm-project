@@ -53,15 +53,17 @@
 // 112. BOLT advises a link with more header padding, and with that link
 // every entry gets its branch island.
 // RUN: %macho_bolt %t.reserve '--skip-funcs=_f2.*,_f13[23].' \
-// RUN:   -o %t.fewer.out | FileCheck %s --check-prefix=FEWER
-// RUN: %macho_lld_nopad %t.o -headerpad 0x980 -o %t.advised
+// RUN:   -o %t.fewer.out > %t.fewer.log
+// RUN: FileCheck %s --check-prefix=FEWER < %t.fewer.log
+// RUN: %python %S/Inputs/headerpad-value.py %t.fewer.log > %t.fewer.pad
+// RUN: %macho_lld_nopad %t.o -headerpad %{readfile:%t.fewer.pad} -o %t.advised
 // RUN: %macho_bolt %t.advised '--skip-funcs=_f2.*,_f13[23].' \
 // RUN:   -o %t.advised.out | FileCheck %s --check-prefix=ADVISED \
 // RUN:   --implicit-check-not=entries: --implicit-check-not=headerpad
 // RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.fewer.out && %t.advised.out %}
 // FEWER: BOLT-INFO: entry redirects: 0 direct, 112 via branch islands, 9 not redirected{{$}}
 // FEWER-NEXT: BOLT-INFO: 9 entries: no room for a branch island{{$}}
-// FEWER-NEXT: BOLT-INFO: link the input with -Wl,-headerpad,0x980 to make room for all branch islands and the unwind table; branch reach is checked separately{{$}}
+// FEWER-NEXT: BOLT-INFO: link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions{{$}}
 // ADVISED: BOLT-INFO: entry redirects: 0 direct, 121 via branch islands, 0 not redirected{{$}}
 
 #define FUNCTION(N)                                                            \

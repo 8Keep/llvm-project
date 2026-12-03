@@ -1,7 +1,7 @@
 // The original code of late() is more than 128 MiB after the load commands:
 // a branch from its entry reaches no branch island in the header padding,
 // however much of it the input has. Check that BOLT reports the entry and
-// does not advise a link with more header padding.
+// says that header padding is not what it lacks.
 //
 // The 4,112 functions before late() are 32 KiB apart.
 
@@ -15,7 +15,7 @@
 
 // CHECK: BOLT-INFO: entry redirects: 0 direct, 0 via branch islands, 1 not redirected{{$}}
 // CHECK-NEXT: BOLT-INFO: 1 entries: no branch island in reach of the original code{{$}}
-// WARNING: BOLT-WARNING: no entry was redirected: the output runs the code of the input{{$}}
+// WARNING: BOLT-WARNING: no entry was redirected: the output runs the code of the input. The load commands have room for the branch islands of all functions: the entries that are not redirected are out of reach of the branch islands{{$}}
 
 #define FUNCTION(N)                                                            \
   __attribute__((noinline, aligned(32768))) int f##N(int x) {                  \

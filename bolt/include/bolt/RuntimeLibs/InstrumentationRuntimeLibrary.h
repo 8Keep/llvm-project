@@ -55,6 +55,10 @@ public:
     Summary.swap(S);
   }
 
+  /// Return the summary that the instrumentation pass prepared, once it has
+  /// run.
+  const InstrumentationSummary *getSummary() const { return Summary.get(); }
+
   void addRuntimeLibSections(std::vector<std::string> &SecNames) const final {
     SecNames.push_back(".bolt.instr.counters");
   }
@@ -71,6 +75,11 @@ public:
 
   /// Return the file name under which that archive is searched for.
   StringRef getRuntimeFileName() const;
+
+  /// Return an upper bound of the size of the code of that archive: the
+  /// size of the code sections of its members, as the linker reads them. 0
+  /// for a file that link() does not find or cannot read.
+  uint64_t getRuntimeSizeBound(StringRef ToolPath) const;
 
 private:
   void resolveEntryHooks(StringRef LibPath, BOLTLinker &Linker);
