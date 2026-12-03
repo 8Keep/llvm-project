@@ -310,6 +310,10 @@ class Writer final : public MachOWriter {
   std::vector<uint64_t> NewStarts;
   // The table of setUnwindInfo().
   std::optional<std::string> UnwindBytes;
+  // The address and the bytes of setHeaderPaddingBytes(); no bytes if no
+  // islands are requested.
+  uint64_t BankAddress = 0;
+  std::string BankBytes;
   bool KeepUUID = false;
   bool MatchImageOffset = false;
   // The file name that setOutputName() was given.
@@ -374,8 +378,9 @@ class Writer final : public MachOWriter {
     std::optional<Range> Table;
   };
   Expected<std::vector<Edit>> collectEdits(uint64_t CmdEnd) const;
-  Expected<Placement> layout(const LayoutRequest &Request,
-                             SplitInfoPolicy Policy) const;
+  Expected<Placement>
+  layout(const LayoutRequest &Request, SplitInfoPolicy Policy,
+         std::optional<uint64_t> FixedBank = std::nullopt) const;
   Error makeSegments(std::vector<Command> &Out, uint64_t &VA,
                      uint64_t &FO) const;
   Error makeSymbols(std::string &Nlist, std::string &Strings,
@@ -398,6 +403,10 @@ public:
   uint64_t getPageSize() const override { return PageSize; }
   uint64_t getNewSegmentAddress() const override { return linkedit().VMAddr; }
   Expected<LayoutPlan> planLayout(const LayoutRequest &Request) const override;
+  void setHeaderPaddingBytes(uint64_t Address, std::string Bytes) override {
+    BankAddress = Address;
+    BankBytes = std::move(Bytes);
+  }
   void addSegment(Segment S) override { NewSegments.push_back(std::move(S)); }
   void addPatch(uint64_t VA, ArrayRef<uint8_t> Bytes) override {
     Patches.push_back({fileOffset(VA, Bytes.size()), toStringRef(Bytes).str()});
@@ -1228,7 +1237,7 @@ Error Writer::makeSymbols(std::string &Nlist, std::string &Strings,
     if (Sym.Name.empty() || Sym.Name.find('\0') != std::string::npos ||
         !fits(Strings.size(), Sym.Name.size() + 1, UINT32_MAX - 7))
       return error("invalid symbol name or string table overflow");
-    unsigned Ordinal = Sections.size();
+    unsigned Ordinal = Sections.size() + !BankBytes.empty();
     nlist_64 N{};
     for (const Segment &S : NewSegments) {
       for (const Section &Sec : S.Sections) {
@@ -1290,15 +1299,31 @@ Expected<std::vector<Edit>> Writer::collectEdits(uint64_t CmdEnd) const {
   return Edits;
 }
 
-Expected<Writer::Placement> Writer::layout(const LayoutRequest &R,
-                                           SplitInfoPolicy Policy) const {
-  if (R.SegmentCommandBytes > UINT32_MAX || R.UnwindSize > UINT32_MAX)
+Expected<Writer::Placement>
+Writer::layout(const LayoutRequest &R, SplitInfoPolicy Policy,
+               std::optional<uint64_t> FixedBank) const {
+  if (R.SegmentCommandBytes > UINT32_MAX || R.UnwindSize > UINT32_MAX ||
+      R.IslandBytes > UINT32_MAX)
     return error(
         "requested layout exceeds the Mach-O writer's 32-bit file limit");
+  const uint64_t CodeAlign = 4;
+  if (R.IslandBytes % CodeAlign ||
+      (R.IslandBytes && FixedBank && *FixedBank % CodeAlign))
+    return error(
+        "header padding bank address and size must be instruction aligned");
   Placement Out;
   LayoutPlan &P = Out.Plan;
-  const uint64_t Added = R.SegmentCommandBytes + requiredCommands(R.AddSymbols);
-  Out.CmdEnd = compactCommands(HeaderEnd + Added, Policy);
+  const uint64_t BaseAdded =
+      R.SegmentCommandBytes + requiredCommands(R.AddSymbols);
+  // A real branch island section needs its own record in the original __TEXT
+  // LC. Even a speculative bank offer must pay for it, but a table-only request
+  // must not. Compaction can make the two command ends differ by less than
+  // sizeof(section_64), or even put the larger plan's end before the smaller.
+  const uint64_t BankCmdEnd =
+      compactCommands(HeaderEnd + BaseAdded + sizeof(section_64), Policy);
+  const uint64_t Added = BaseAdded + (R.IslandBytes ? sizeof(section_64) : 0);
+  Out.CmdEnd =
+      R.IslandBytes ? BankCmdEnd : compactCommands(HeaderEnd + Added, Policy);
   const uint64_t Metadata = Added - R.SegmentCommandBytes;
   const uint64_t Space = originalSpace();
   P.LoadCommandSpace = Space - std::min(Space, Metadata);
@@ -1306,7 +1331,16 @@ Expected<Writer::Placement> Writer::layout(const LayoutRequest &R,
   for (const Segment &S : NewSegments)
     QueuedSections += S.Sections.size();
   uint64_t NewSections = std::max(QueuedSections, R.NewSectionCount);
-  P.SectionOrdinalsFit = fits(Sections.size(), NewSections, UINT8_MAX);
+  const bool OrdinaryFit = fits(Sections.size(), NewSections, UINT8_MAX);
+  const bool HasOrdinal =
+      OrdinaryFit && Sections.size() + NewSections < UINT8_MAX;
+  P.SectionOrdinalsFit = OrdinaryFit && (!R.IslandBytes || HasOrdinal);
+  const bool HasName = llvm::none_of(Sections, [&](const InputSection &S) {
+    return S.SegIndex == TextIndex &&
+           name(S.Header.sectname) == "__bolt_islands";
+  });
+  if (R.IslandBytes && !HasName)
+    return error("__TEXT already has a __bolt_islands section");
   if (R.UnwindSize && !Unwind)
     return error("missing __TEXT,__unwind_info section");
   const uint64_t Align =
@@ -1338,7 +1372,7 @@ Expected<Writer::Placement> Writer::layout(const LayoutRequest &R,
       Replaceable = false;
     }
   }
-  // Prefer in-place then tail placement. A patch
+  // Prefer in-place then tail placement, with or without a bank. A patch
   // truncates the capacity at a fixed start.
   if (Replaceable) {
     for (Range Free : FixedUnwindRanges) {
@@ -1352,7 +1386,7 @@ Expected<Writer::Placement> Writer::layout(const LayoutRequest &R,
   }
   // A total for a fresh link, not a deficit. Do not depend on the linker
   // emitting reclaimable commands or reproducing the input alignment phase.
-  uint64_t Hint = Added;
+  uint64_t Hint = Added + R.IslandBytes + (R.IslandBytes ? CodeAlign - 1 : 0);
   if (R.UnwindSize && !Out.Table)
     Hint += R.UnwindSize + Align - 1;
   P.RequiredHeaderPad = alignTo<16>(Hint);
@@ -1360,7 +1394,17 @@ Expected<Writer::Placement> Writer::layout(const LayoutRequest &R,
     P.UnwindCapacity = 0;
     return Out;
   }
+  const auto &T = SegHeaders[TextIndex];
+  constexpr unsigned RX = VM_PROT_READ | VM_PROT_EXECUTE;
+  // For the hypothetical bank case a larger LC can run into an ordinary
+  // patch that was valid for the table-only request. Do not offer that bank.
+  bool CanHostIslands =
+      HasOrdinal && HasName && T.initprot == RX && T.maxprot == RX &&
+      BankCmdEnd <= HeaderLimit &&
+      (Out.Edits.empty() || BankCmdEnd <= Out.Edits.front().FileRange.Begin);
   bool NeedsHeaderTable = R.UnwindSize && !Out.Table;
+  bool BankFits = false;
+  std::optional<Range> PairedTable;
   auto gaps = [&](uint64_t CmdEnd, function_ref<void(Range)> Visit) {
     uint64_t Begin = CmdEnd, End = unoccupiedEnd(CmdEnd, HeaderLimit);
     for (const Edit &E : Out.Edits) {
@@ -1387,14 +1431,43 @@ Expected<Writer::Placement> Writer::layout(const LayoutRequest &R,
       if (NeedsHeaderTable && R.UnwindSize <= G.End - Start)
         Out.Table = packTable(G.End);
     });
-  P.Fits = !R.UnwindSize || Out.Table;
+  if (CanHostIslands && !(NeedsHeaderTable && KeepUnwindAddress))
+    gaps(BankCmdEnd, [&](Range G) {
+      // With no table, or with a table located outside the header, the
+      // bank's own section is the first obstacle to external LC growth.
+      uint64_t First = G.Begin;
+      if (NeedsHeaderTable)
+        First = alignToPowerOf2(First, Align) + R.UnwindSize;
+      First = alignToPowerOf2(std::max(First, HeaderEnd), CodeAlign);
+      G.End = alignDown(G.End, CodeAlign);
+      if (First >= G.End)
+        return;
+      uint64_t Size = G.End - First;
+      if (P.Islands.Size <= Size)
+        P.Islands = {getImageBase() + First, Size};
+      if (!R.IslandBytes || R.IslandBytes > Size)
+        return;
+      uint64_t Bank = G.End - R.IslandBytes;
+      if (FixedBank) {
+        if (*FixedBank < getImageBase() + First ||
+            !fits(*FixedBank - getImageBase(), R.IslandBytes, G.End))
+          return;
+        Bank = *FixedBank - getImageBase();
+      }
+      BankFits = true;
+      if (NeedsHeaderTable)
+        PairedTable = packTable(Bank);
+    });
+  if (R.IslandBytes && NeedsHeaderTable)
+    Out.Table = PairedTable;
+  P.Fits = (!R.UnwindSize || Out.Table) && (!R.IslandBytes || BankFits);
   return Out;
 }
 
 Expected<MachOWriter::LayoutPlan>
 Writer::planLayout(const LayoutRequest &R) const {
   // Report the maximum capacity: optional split info can also make room for
-  // an unwind table, even when the commands themselves fit.
+  // an unwind table or island bank, even when the commands themselves fit.
   auto Out = layout(R, canDropSplitInfo() ? SplitInfoPolicy::DropLast
                                           : SplitInfoPolicy::Keep);
   if (!Out)
@@ -1408,7 +1481,7 @@ Error Writer::applyEdits(std::string &Output, std::vector<Command> &Cmds,
   uint64_t CmdEnd = Placed.CmdEnd - unsignedSignatureRoom();
   const std::optional<Range> &UnwindOut = Placed.Table;
   std::string &Bytes = Cmds[TextCommand].Bytes;
-  bool SortText = false;
+  bool SortText = !BankBytes.empty();
   if (UnwindOut) {
     section_64 H = Unwind->Header;
     H.offset = UnwindOut->Begin;
@@ -1419,25 +1492,46 @@ Error Writer::applyEdits(std::string &Output, std::vector<Command> &Cmds,
   }
   if (SortText) {
     // __TEXT sections are emitted in VA order. Carry every old section's
-    // global ordinal, including sections of the following segments.
+    // global ordinal, including sections of the following segments. The
+    // island has no input ordinal; zero is never a section ordinal.
     SmallVector<std::pair<section_64, unsigned>> Sorted;
     OrdinalMap.resize(Sections.size() + 1);
     unsigned First = 1;
     for (auto [I, Sec] : enumerate(Sections)) {
       if (Sec.SegIndex < TextIndex)
         ++First;
-      OrdinalMap[I + 1] = I + 1;
+      OrdinalMap[I + 1] =
+          I + 1 + (!BankBytes.empty() && Sec.SegIndex > TextIndex);
       if (Sec.SegIndex == TextIndex)
         Sorted.emplace_back(get<section_64>(Bytes, Sec.CmdOffset), I + 1);
+    }
+    if (!BankBytes.empty()) {
+      section_64 Bank{};
+      memcpy(Bank.segname, "__TEXT", sizeof("__TEXT"));
+      memcpy(Bank.sectname, "__bolt_islands", sizeof("__bolt_islands"));
+      Bank.addr = BankAddress;
+      Bank.offset = BankAddress - getImageBase();
+      Bank.size = BankBytes.size();
+      Bank.align = 2;
+      Bank.flags =
+          S_REGULAR | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS;
+      Sorted.emplace_back(Bank, 0);
+      auto H = SegHeaders[TextIndex];
+      ++H.nsects;
+      H.cmdsize = getSegmentCommandSize(H.nsects);
+      Bytes.resize(H.cmdsize);
+      put(Bytes, 0, H);
     }
     llvm::stable_sort(Sorted, [](const auto &A, const auto &B) {
       return A.first.addr < B.first.addr;
     });
-    bool Changed = false;
+    bool Changed = !BankBytes.empty();
     for (auto [I, Item] : enumerate(Sorted)) {
       auto &[Section, OldOrdinal] = Item;
-      OrdinalMap[OldOrdinal] = First + I;
-      Changed |= OldOrdinal != First + I;
+      if (OldOrdinal) {
+        OrdinalMap[OldOrdinal] = First + I;
+        Changed |= OldOrdinal != First + I;
+      }
       put(Bytes, sizeof(segment_command_64) + I * sizeof(section_64), Section);
     }
     if (!Changed)
@@ -1449,6 +1543,9 @@ Error Writer::applyEdits(std::string &Output, std::vector<Command> &Cmds,
     memset(Output.data() + CmdEnd, 0, HeaderEnd - CmdEnd);
   for (const auto &[R, B] : Placed.Edits)
     memcpy(Output.data() + R.Begin, B.data(), B.size());
+  if (!BankBytes.empty())
+    memcpy(Output.data() + (BankAddress - getImageBase()), BankBytes.data(),
+           BankBytes.size());
   if (UnwindOut) {
     Range Old = Unwind->fileRange();
     memset(Output.data() + Old.Begin, 0, Old.size());
@@ -1620,39 +1717,50 @@ Error Writer::build(std::string &Output, std::vector<std::string> &Messages,
     Request.SegmentCommandBytes += C.Bytes.size();
   Request.AddSymbols = !Symbols.empty();
   Request.UnwindSize = UnwindBytes ? UnwindBytes->size() : 0;
+  Request.IslandBytes = BankBytes.size();
   SplitInfoPolicy Policy = SplitInfoPolicy::Keep;
-  auto Placed = layout(Request, Policy);
+  auto Placed = layout(Request, Policy, BankAddress);
   if (!Placed)
     return Placed.takeError();
   // Once split info has to go, try using its space before removing any
-  // other metadata. Dropping it last may leave more room for the table
-  // or patches after the commands, as advertised by planLayout().
+  // other metadata. Dropping it last may leave more room for the table,
+  // bank or patches after the commands, as advertised by planLayout().
   for (SplitInfoPolicy Retry :
        {SplitInfoPolicy::DropFirst, SplitInfoPolicy::DropLast}) {
-    if (Placed->Plan.Fits || !canDropSplitInfo())
+    if (Placed->Plan.Fits || !Placed->Plan.SectionOrdinalsFit ||
+        !canDropSplitInfo())
       break;
     Policy = Retry;
-    Placed = layout(Request, Policy);
+    Placed = layout(Request, Policy, BankAddress);
     if (!Placed)
       return Placed.takeError();
   }
   if (!Placed->Plan.Fits) {
     const LayoutPlan &P = Placed->Plan;
+    if (!P.SectionOrdinalsFit)
+      return error("no Mach-O section ordinal available for __bolt_islands "
+                   "(255 section limit)");
     std::string Hint = ("; relink with -Wl,-headerpad,0x" +
                         Twine::utohexstr(P.RequiredHeaderPad))
                            .str();
     if (Placed->CmdEnd > HeaderLimit)
       return error("load commands need " + Twine(Placed->CmdEnd - HeaderLimit) +
                    " more bytes" + Hint);
-    if (KeepUnwindAddress)
+    if (KeepUnwindAddress && Request.UnwindSize > P.UnwindCapacity)
       return error("__TEXT,__unwind_info must fit at its original address: "
                    "a rebase targets its shared boundary with the preceding "
                    "section");
-    return error(
-        "__TEXT,__unwind_info does not fit in unreferenced __TEXT padding" +
-        Hint);
+    if (Request.UnwindSize > P.UnwindCapacity)
+      return error(
+          "__TEXT,__unwind_info does not fit in unreferenced __TEXT padding" +
+          Hint);
+    if (P.Islands.Size >= Request.IslandBytes)
+      return error(
+          "header padding bank address conflicts with the final layout");
+    return error("header padding bank does not fit in a free RX gap" + Hint);
   }
-  uint64_t CmdEnd = HeaderEnd + Request.SegmentCommandBytes;
+  uint64_t CmdEnd = HeaderEnd + Request.SegmentCommandBytes +
+                    (Request.IslandBytes ? sizeof(section_64) : 0);
   auto addCommand = [&](uint32_t Type, uint32_t Size) {
     CmdEnd += Size;
     Cmds.push_back({Type, std::string(Size, 0)});

@@ -49,7 +49,10 @@ public:
     uint64_t Address;
     uint64_t EndAddress;
     CompactUnwindEntry Entry;
+    bool IsBank = false;
   };
+
+  using BankRanges = ArrayRef<std::pair<uint64_t, uint64_t>>;
 
   MachOUnwindRewriter();
   ~MachOUnwindRewriter();
@@ -110,8 +113,11 @@ public:
   bool isLSDASupported(const BinaryFunction &Function,
                        SmallVectorImpl<uint64_t> &CodeOffsets) const;
 
-  /// Return the unwind table for the input and the new code in \p Ranges.
-  Expected<std::string> buildUnwindInfo(std::vector<UnwindRange> Ranges) const;
+  /// Return the unwind table for the input and the new code in \p Ranges,
+  /// which is in a segment at \p NewSegmentAddress.
+  Expected<std::string> buildUnwindInfo(std::vector<UnwindRange> Ranges,
+                                        uint64_t NewSegmentAddress,
+                                        BankRanges Banks = {}) const;
 
   /// Return the size of the unwind table for the input and the new code of
   /// the functions for which \p IsEmitted returns true, before the addresses
@@ -175,7 +181,9 @@ public:
 
   /// Return the unwind table for the input and for the new code of the
   /// functions that were emitted, whose exception tables \p Linker placed.
-  Expected<std::string> buildLinkedUnwindInfo(const BOLTLinker &Linker) const;
+  Expected<std::string> buildLinkedUnwindInfo(const BOLTLinker &Linker,
+                                              uint64_t NewSegmentAddress,
+                                              BankRanges Banks = {}) const;
 
   /// Collect what the FDEs of \p EHFrame describe: in \p Ranges the start
   /// and the end of the code, with ranges that overlap joined, because the

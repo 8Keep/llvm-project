@@ -1,0 +1,27 @@
+# Link the same sources with LLD on any host. Only macOS on arm64 also links
+# them with Apple's ld, rewrites and checks that link, and runs the code.
+# RUN: %clang %macho_cflags -O2 -fno-optimize-sibling-calls -c %S/Inputs/far-island-main.cpp -o %t.main.o
+# RUN: %clang %macho_cflags -c %S/Inputs/far-island-probe.s -o %t.probe.o
+# DEFINE: %{objects} = %t.probe.o %t.main.o
+# DEFINE: %{check} = %python %S/Inputs/far-island-check.py llvm-objdump
+# DEFINE: %{verify} = %python %S/Inputs/instrument-verify.py
+# DEFINE: %{args} = -headerpad 0x800 -fixup_chains %{objects}
+# RUN: %macho_lld_nopad %{args} -lc++abi -o %t.lld
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ xcrun --sdk macosx c++ -arch arm64 -mmacosx-version-min=13.0 \
+# RUN:   -Wl,-headerpad,0x800,-fixup_chains %{objects} -o %t.apple %}
+
+# DEFINE: %{input} = %t.lld
+# DEFINE: %{report} = FileCheck %s --check-prefix=ALL < %t.log
+# DEFINE: %{opt} = %macho_bolt %{input} -skip-funcs=_far_seed -o %{input}.opt > %t.log && %{report} && \
+# DEFINE:   %{check} %{input} %{input}.opt %t.log
+# DEFINE: %{native} = %{verify} %{input} %{input}.opt && %{input} && %{input}.opt && \
+# DEFINE:   %{check} --rpath %{input}.opt && %{verify} %{input}.opt.rpath && %{input}.opt.rpath
+
+# RUN: %{opt}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{native} %}
+# REDEFINE: %{input} = %t.apple
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{opt} %}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{native} %}
+
+# The verifier derives this same row independently from the encoded branches.
+# ALL: BOLT-INFO: entry redirects: 0 direct, 4 via branch islands, 0 not redirected{{$}}

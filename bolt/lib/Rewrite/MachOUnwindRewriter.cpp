@@ -499,7 +499,8 @@ uint64_t MachOUnwindRewriter::estimateUnwindInfoSize(
     Address += Size;
   }
 
-  Expected<std::string> Table = buildUnwindInfo(std::move(EmittedRanges));
+  Expected<std::string> Table =
+      buildUnwindInfo(std::move(EmittedRanges), NewSegmentAddress);
   if (!Table) {
     consumeError(Table.takeError());
     return UINT64_MAX;
@@ -510,11 +511,49 @@ uint64_t MachOUnwindRewriter::estimateUnwindInfoSize(
 }
 
 Expected<std::string>
-MachOUnwindRewriter::buildUnwindInfo(std::vector<UnwindRange> Ranges) const {
+MachOUnwindRewriter::buildUnwindInfo(std::vector<UnwindRange> Ranges,
+                                     uint64_t NewSegmentAddress,
+                                     BankRanges Banks) const {
   std::vector<CompactUnwindEntry> Entries(UnwindInfo.entries());
   const uint64_t InputEnd = std::max(ImageBase, UnwindInfo.getEndAddress());
   uint64_t LastEndAddress = InputEnd;
 
+  // The code of a bank makes no calls. Its compact encoding describes the last
+  // three instructions of a branch island and the first one of a landing: no
+  // frame, a stack of the bytes that a branch island subtracts from sp, in
+  // units of 16 bytes, and the return address in x30. An asynchronous sample
+  // can see the other state at a branch island's initial STP or at the B after
+  // a landing's LDP.
+  uint32_t BankEncoding = 0;
+  if (!Banks.empty()) {
+    const uint64_t StackAdjustment =
+        BC->getRawCodeHandler().getRedirectLayout().StackAdjustment;
+    assert(StackAdjustment % 16 == 0 && StackAdjustment / 16 < 0x1000 &&
+           "the stack adjustment of a branch island has no compact encoding");
+    BankEncoding = UnwindARM64ModeFrameless |
+                   static_cast<uint32_t>(StackAdjustment / 16) << 12;
+  }
+  for (auto [Begin, End] : Banks) {
+    if (Begin >= End)
+      return createStringError(errc::invalid_argument,
+                               "internal error: empty or reversed bank range");
+    if (Begin >= NewSegmentAddress) {
+      Ranges.push_back({Begin, End, {Begin, BankEncoding, 0, 0}, true});
+      continue;
+    }
+    if (End > NewSegmentAddress ||
+        (!Entries.empty() && End > Entries.front().Address))
+      return createStringError(
+          errc::invalid_argument,
+          "internal error: the bank of branch islands in the header padding "
+          "overlaps the original unwind ranges");
+    if (Entries.empty() || End < Entries.front().Address)
+      Entries.insert(Entries.begin(), {End, 0, 0, 0});
+    Entries.insert(Entries.begin(), {Begin, BankEncoding, 0, 0});
+    LastEndAddress = std::max(LastEndAddress, End);
+  }
+
+  bool LastWasBank = false;
   llvm::sort(Ranges, [](const UnwindRange &A, const UnwindRange &B) {
     return A.Address < B.Address;
   });
@@ -528,14 +567,19 @@ MachOUnwindRewriter::buildUnwindInfo(std::vector<UnwindRange> Ranges) const {
           errc::invalid_argument,
           "internal error: overlapping output unwind ranges");
     }
-    if (Range.Address - LastEndAddress >= opts::AlignFunctions &&
-        (Entries.empty() || Entries.back().Encoding != 0 ||
-         Entries.back().Address < UnwindInfo.getEndAddress()))
+    // A bank must end at its actual end, even before a small alignment gap.
+    // Ordinary padding and explicit no-unwind rows follow the input rules.
+    if ((LastWasBank && Range.Address > LastEndAddress) ||
+        (Range.Address - LastEndAddress >= opts::AlignFunctions &&
+         (Entries.empty() || Entries.back().Encoding != 0 ||
+          Entries.back().Address < UnwindInfo.getEndAddress())))
       Entries.push_back({LastEndAddress, 0, 0, 0});
     LastEndAddress = Range.EndAddress;
+    const bool CanMerge = !Range.IsBank && !LastWasBank;
+    LastWasBank = Range.IsBank;
     CompactUnwindEntry Entry = Range.Entry;
     Entry.Address = Range.Address;
-    if (!Entries.empty() && canShareEntry(Entries.back(), Entry) &&
+    if (CanMerge && !Entries.empty() && canShareEntry(Entries.back(), Entry) &&
         Entries.back().Address >= UnwindInfo.getEndAddress())
       continue;
     Entries.push_back(Entry);
@@ -708,7 +752,9 @@ size_t MachOUnwindRewriter::TableBudget::fit(uint64_t Capacity) {
 }
 
 Expected<std::string>
-MachOUnwindRewriter::buildLinkedUnwindInfo(const BOLTLinker &Linker) const {
+MachOUnwindRewriter::buildLinkedUnwindInfo(const BOLTLinker &Linker,
+                                           uint64_t NewSegmentAddress,
+                                           BankRanges Banks) const {
   std::vector<UnwindRange> Ranges;
   for (const auto &[Function, FunctionEntry] : FunctionUnwindInfo) {
     if (!Function->isEmitted())
@@ -742,7 +788,7 @@ MachOUnwindRewriter::buildLinkedUnwindInfo(const BOLTLinker &Linker) const {
       Ranges.push_back({Address, Address + Size, Entry});
     }
   }
-  return buildUnwindInfo(std::move(Ranges));
+  return buildUnwindInfo(std::move(Ranges), NewSegmentAddress, Banks);
 }
 
 } // namespace bolt

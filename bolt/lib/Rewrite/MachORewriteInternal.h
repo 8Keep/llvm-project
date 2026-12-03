@@ -15,8 +15,11 @@
 #ifndef BOLT_LIB_REWRITE_MACHOREWRITEINTERNAL_H
 #define BOLT_LIB_REWRITE_MACHOREWRITEINTERNAL_H
 
+#include "bolt/Passes/EntryRedirect.h"
+#include "bolt/Rewrite/MachOWriter.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/CommandLine.h"
@@ -25,6 +28,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <utility>
 
 namespace opts {
 
@@ -52,8 +56,8 @@ enum : uint32_t {
   UnwindARM64DwarfSectionOffset = 0x00FFFFFF,
 };
 
-/// The bytes that the -headerpad value for a large header has for load
-/// commands that another tool adds.
+/// The bytes after the load commands that the branch islands of a large header
+/// leave free.
 constexpr uint64_t HeaderReserve = 256;
 
 /// The address space that the segments of an image can take. The new code
@@ -95,6 +99,30 @@ struct UnsupportedOption {
 /// Return the rejection for the first of \p Rules that the command line
 /// requests: "-<name> <reason>", or the reason alone for a rule without a name.
 Error rejectUnsupportedOptions(ArrayRef<UnsupportedOption> Rules);
+
+std::string headerPadOption(const MachOWriter::LayoutPlan &Plan);
+
+/// Return the size in bytes of the bank of landings that the rewriter
+/// reserves at the start of the new segment, before the copies; 0 if it
+/// reserves none. \p NumFunctions functions with \p CodeSize bytes of
+/// original code get a copy, and the header padding has room for
+/// \p IslandRoom bytes of branch islands. The copies of that many functions
+/// or of that much code can be larger than the reach of a branch, and a
+/// landing after them is then out of reach of a branch to the first ones:
+/// the bank is reserved for at least half of the reach of a branch in bytes
+/// of code, or for one function for each 1024 bytes of that reach. It has a
+/// landing for each function, and not more than there is room for islands.
+uint64_t getLeadingLandingsSize(uint64_t NumFunctions, uint64_t CodeSize,
+                                uint64_t IslandRoom,
+                                const RawCodeHandler &RawCode);
+
+/// Return the banks of landings for \p LandingAreas, the address and the
+/// size of each. The copies start at \p LayoutStartAddress. The slots of the
+/// bank that ends there are used from its high end, next to the copies; the
+/// slots of a bank after the copies are used from its low end.
+SmallVector<EntryRedirect::Bank, 2>
+getLandingBanks(ArrayRef<std::pair<uint64_t, uint64_t>> LandingAreas,
+                uint64_t LayoutStartAddress);
 
 } // namespace bolt
 } // namespace llvm

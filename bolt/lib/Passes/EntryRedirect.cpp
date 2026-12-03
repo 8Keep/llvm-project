@@ -10,6 +10,7 @@
 #include "bolt/Core/RawCodeHandler.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/Errc.h"
 #include <algorithm>
 #include <tuple>
@@ -116,6 +117,14 @@ Error checkBank(const Bank &B, const Twine &Name) {
   return Error::success();
 }
 
+void write(BankUse &Use, uint64_t Address, ArrayRef<uint32_t> Instructions) {
+  uint8_t *To = Use.Code.data() + (Address - Use.Begin);
+  for (uint32_t Instruction : Instructions) {
+    support::endian::write32le(To, Instruction);
+    To += 4;
+  }
+}
+
 } // namespace
 
 StringRef EntryRedirect::getRouteKindName(RouteKind Kind) {
@@ -212,8 +221,10 @@ Expected<Plan> EntryRedirect::planRoutes(ArrayRef<Entry> Entries,
     if (I && Entries[Valid[I - 1]].OldAddress == E.OldAddress)
       continue;
     Route &R = P.Routes[Valid[I]];
-    if (RawCode.encodeBranch(E.OldAddress, E.CopyAddress)) {
+    if (std::optional<uint32_t> Direct =
+            RawCode.encodeBranch(E.OldAddress, E.CopyAddress)) {
       R.Kind = RouteKind::Direct;
+      R.Branch = *Direct;
     } else {
       // Until it has an island.
       R.Kind = RouteKind::IslandReach;
@@ -364,6 +375,7 @@ Expected<Plan> EntryRedirect::planRoutes(ArrayRef<Entry> Entries,
   };
   auto SetUse = [](BankUse &Use, const Slots &S, uint64_t N) {
     std::tie(Use.Begin, Use.End) = S.extent(N);
+    Use.Code.resize(N * S.Size);
   };
 
   std::vector<const Assigned *> Users;
@@ -389,6 +401,27 @@ Expected<Plan> EntryRedirect::planRoutes(ArrayRef<Entry> Entries,
       Route &R = P.Routes[Users[I]->Index];
       R.Landing = Landings[B].address(I);
     }
+  }
+
+  // Encode with the final addresses. This checks every displacement again.
+  for (const Assigned &A : Chosen) {
+    const Entry &E = Entries[A.Index];
+    Route &R = P.Routes[A.Index];
+    const std::optional<uint32_t> ToIsland =
+        RawCode.encodeBranch(E.OldAddress, R.Island);
+    const auto Island = RawCode.encodeIsland(R.Island, R.Landing);
+    const auto Landing = RawCode.encodeLanding(R.Landing, E.CopyAddress);
+    if (!ToIsland || !Island || !Landing)
+      return createStringError(errc::invalid_argument,
+                               "internal error: a branch island for 0x" +
+                                   Twine::utohexstr(E.OldAddress) +
+                                   " is out of reach");
+    assert(4 * Island->size() == IslandSize &&
+           4 * Landing->size() == LandingSize &&
+           "unexpected size of a branch island or of a landing");
+    R.Branch = *ToIsland;
+    write(P.IslandUse, R.Island, *Island);
+    write(P.LandingUse[A.Bank], R.Landing, *Landing);
   }
 
   for (const Route &R : P.Routes)

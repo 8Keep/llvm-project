@@ -15,23 +15,36 @@
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld %t.o -o %t.exe
-# DEFINE: %{bolt} = not llvm-bolt %t.exe -v=2 \
+# DEFINE: %{bolt} = llvm-bolt %t.exe -v=2 \
 # DEFINE:   --skip-funcs=_consumer,_dispatch,_calls
-# RUN: %{bolt} -o %t.bolt 2> %t.err | FileCheck %s --check-prefix=NONE
-# RUN: FileCheck %s --check-prefix=ENTRY < %t.err
+# RUN: %{bolt} -o %t.bolt | FileCheck %s --check-prefix=NONE
 # RUN: %{bolt} -o %t.none.bolt --macho-indirect-targets-read-x16=none \
 # RUN:   | FileCheck %s --check-prefix=NONE
+# RUN: cmp %t.bolt %t.none.bolt
+# RUN: llvm-objdump -d --no-show-raw-insn %t.bolt \
+# RUN:   | FileCheck %s --check-prefix=NONE-CODE
 # RUN: %{bolt} -o %t.branches.bolt \
 # RUN:   --macho-indirect-targets-read-x16=branches \
 # RUN:   | FileCheck %s --check-prefix=BRANCHES
 # RUN: %{bolt} -o %t.all.bolt --macho-indirect-targets-read-x16=all \
 # RUN:   | FileCheck %s --check-prefix=ALL
+# RUN: llvm-objdump -d --no-show-raw-insn %t.all.bolt \
+# RUN:   | FileCheck %s --check-prefix=ALL-CODE
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.all.bolt %}
 
 ## The rules for calls: both functions are emitted, and their branches go
 ## through a stub that changes x16. The value does not get to _consumer.
 # NONE-NOT: can read x16
 # NONE:     BOLT-INFO: 3 out of 6 functions
 # NONE-NOT: can read x16
+
+# NONE-CODE:      Disassembly of section __BOLT,__text:
+# NONE-CODE:      <_to_dispatch>:
+# NONE-CODE-NEXT:   mov x16, #0x2a
+# NONE-CODE-NEXT:   b 0x
+# NONE-CODE-NEXT:   adrp x16, 0x
+# NONE-CODE-NEXT:   add x16, x16, #0x
+# NONE-CODE-NEXT:   br x16
 
 # BRANCHES:     BOLT-INFO: code at 0x{{.*}} (_dispatch) can read the value that x16 has there
 # BRANCHES:     BOLT-INFO: _to_dispatch is skipped: branch to code that can read x16
@@ -42,9 +55,17 @@
 # ALL-DAG: BOLT-INFO: _to_calls is skipped: branch to code that can read x16
 # ALL:     BOLT-INFO: 1 out of 6 functions
 
-## A direct branch does not reach the new code from the entries of this
-## image, so BOLT writes no output for it.
-# ENTRY: BOLT-ERROR: the new code of {{.*}} is outside the range of a direct branch
+## The two functions keep their code, which the new code of _main calls.
+# ALL-CODE:      <_to_dispatch>:
+# ALL-CODE-NEXT:   mov x16, #0x2a
+# ALL-CODE-NEXT:   b 0x{{.*}} <_dispatch>
+# ALL-CODE:      <_to_calls>:
+# ALL-CODE-NEXT:   mov x16, #0x2a
+# ALL-CODE-NEXT:   b 0x{{.*}} <_calls>
+# ALL-CODE:      Disassembly of section __BOLT,__text:
+# ALL-CODE-NOT:  <_to_dispatch>:
+# ALL-CODE-NOT:  <_to_calls>:
+# ALL-CODE:      <_main>:
 
 ## With only this function selected, skipping it leaves no entry to redirect.
 ## This run writes a file without moving any code.

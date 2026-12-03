@@ -84,6 +84,8 @@ class MachORewriteInstance : public RewriteInstanceBase {
   uint64_t NewCodeEndAddress{0};
   // Prefer named code, but not at the expense of fitting the unwind table.
   unsigned CodeSections{0};
+  // Address and byte capacity of the landing areas reserved during VM layout.
+  std::vector<std::pair<uint64_t, uint64_t>> LandingAreas;
 
   /// Name of the segment that holds the code emitted by BOLT.
   static StringRef getBOLTSegmentName() { return "__BOLT"; }
@@ -138,6 +140,8 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// BOLT writes. Reject an image whose bound pointers cannot be read.
   Error checkPersonalities();
 
+  using BankRanges = MachOUnwindRewriter::BankRanges;
+
   /// Skip functions if the unwind table of the output has no room to describe
   /// their new code. Reject an input whose header cannot describe the new code.
   Error limitUnwindInfo();
@@ -165,13 +169,14 @@ class MachORewriteInstance : public RewriteInstanceBase {
   bool isImportStub(uint64_t Address) const;
 
   /// Ordinary copies can retain the input table if none of the candidates
-  /// with unwind information fit.
+  /// with unwind information fit. Used island and landing banks need new rows.
   bool KeepsInputUnwindInfo{false};
 
   /// Plan the complete proposed layout with the writer, including the metadata
   /// for new code.
   Expected<MachOWriter::LayoutPlan> planLayout(unsigned CodeSections,
-                                               uint64_t Table = 0) const;
+                                               uint64_t Table = 0,
+                                               uint64_t Islands = 0) const;
 
   /// The result of planCodeSections().
   struct CodeSectionPlan {
@@ -181,6 +186,9 @@ class MachORewriteInstance : public RewriteInstanceBase {
     /// The size of an unwind table for all functions, if a layout can be
     /// planned with it.
     std::optional<uint64_t> UnwindInfoSize;
+    /// The bytes of the islands for the entries that a branch cannot take
+    /// to the new segment.
+    uint64_t IslandBytes{0};
   };
 
   /// Before the passes lay the code out, reject an input whose load commands
@@ -218,12 +226,25 @@ class MachORewriteInstance : public RewriteInstanceBase {
   void buildFunctionsCFG();
   Error processProfileData();
   Error postProcessFunctions();
+  /// Reserve the room at the front of the new segment that has to be known
+  /// before the branches are relaxed. Reject an image whose layout cannot be
+  /// planned or that has no addresses left for this room.
+  Error prepareLandingAreas();
   Error runOptimizationPasses();
   Error emitAndLink();
+  /// Return how many landing slots to reserve after the new code, which is in
+  /// \p TextSections from \p Address on: one for each emitted function whose
+  /// new code can end out of reach of a branch from the entry of its original
+  /// code, and not more than the number of branch islands that the header has
+  /// room for.
+  Expected<uint64_t> countLandingSlots(ArrayRef<BinarySection *> TextSections,
+                                       uint64_t Address) const;
   /// Assign the sections that the linker created their addresses in the new
   /// segments.
   Error mapFileSections(BOLTLinker::SectionMapper MapSection);
-  Error redirectEntries(uint64_t &NumRedirected);
+  Expected<std::string> buildLinkedUnwindInfo(BankRanges Banks = {}) const;
+  Error redirectEntries(std::string &Code, std::string BaseTable,
+                        uint64_t &NumRedirected);
 
   /// Give \p Code, the segment for the new code and its read-only data, its
   /// address and the contents that the linker gave its sections.
@@ -232,7 +253,9 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// the size of the unwind table is known, and reject an output that the
   /// options do not allow.
   Error chooseCodeSections(uint64_t NumEmitted, uint64_t UnwindInfoSize);
-  /// Give \p Code the section headers that were decided on.
+  /// Give \p Code the section headers that were decided on. The entries
+  /// have to be redirected first: that step decides whether the read-only
+  /// data after the code gets a header of its own.
   void addCodeSections(MachOWriter::Segment &Code) const;
   /// Complete what the output adds to the input, now that the new code has
   /// its addresses: the contents of the new segments, the unwind table, and

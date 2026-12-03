@@ -8,9 +8,10 @@
 //
 // Tests of the planner of entry redirects. Everything that is checked here is
 // computed again with code that shares nothing with the planner and with the
-// AArch64 handler of the instructions that it plans for: displacements in 128
-// bits, and a planner that follows the description in the header and tries the
-// slots one by one.
+// AArch64 handler of the instructions that it plans for: an interpreter of the
+// six instructions that the handler encodes, displacements in 128 bits, and a
+// planner that follows the description in the header and tries the slots one by
+// one.
 //
 //===----------------------------------------------------------------------===//
 
@@ -20,8 +21,10 @@
 #include "bolt/Core/RawCodeHandler.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/Error.h"
 #include "gtest/gtest.h"
+#include <map>
 #include <random>
 #include <set>
 #include <vector>
@@ -44,9 +47,20 @@ const RawCodeHandler &handler() {
 
 const uint64_t IslandSize = handler().getRedirectLayout().IslandSize;
 const uint64_t LandingSize = handler().getRedirectLayout().LandingSize;
+const uint64_t StackAdjustment = handler().getRedirectLayout().StackAdjustment;
 
 std::optional<uint32_t> encodeBranch(uint64_t From, uint64_t To) {
   return handler().encodeBranch(From, To);
+}
+
+std::optional<SmallVector<uint32_t, 4>> encodeIsland(uint64_t Island,
+                                                     uint64_t Landing) {
+  return handler().encodeIsland(Island, Landing);
+}
+
+std::optional<SmallVector<uint32_t, 2>> encodeLanding(uint64_t Landing,
+                                                      uint64_t Copy) {
+  return handler().encodeLanding(Landing, Copy);
 }
 
 Expected<Plan> planRoutes(ArrayRef<Entry> Entries, const Bank &IslandBank,
@@ -55,10 +69,116 @@ Expected<Plan> planRoutes(ArrayRef<Entry> Entries, const Bank &IslandBank,
                                    handler());
 }
 
+//===----------------------------------------------------------------------===//
+// Interpreter.
+//===----------------------------------------------------------------------===//
+
 int64_t signExtend(uint64_t Value, unsigned Bits) {
   const uint64_t Sign = 1ULL << (Bits - 1);
   Value &= (1ULL << Bits) - 1;
   return static_cast<int64_t>((Value ^ Sign) - Sign);
+}
+
+struct Machine {
+  uint64_t X[31] = {};
+  uint64_t SP = 0;
+  uint64_t PC = 0;
+  /// Words of 8 bytes by address.
+  std::map<uint64_t, uint64_t> Stack;
+  std::set<uint64_t> Written;
+  unsigned Steps = 0;
+};
+
+/// Execute one instruction. Return false if it is none of the six.
+bool step(Machine &M, uint32_t I) {
+  ++M.Steps;
+  // b
+  if ((I & 0xfc000000) == 0x14000000) {
+    M.PC += static_cast<uint64_t>(signExtend(I, 26) * 4);
+    return true;
+  }
+  const unsigned Rt = I & 31, Rn = (I >> 5) & 31, Rt2 = (I >> 10) & 31;
+  // stp, 64 bits, pre-index
+  if ((I & 0xffc00000) == 0xa9800000) {
+    if (Rn != 31 || Rt == 31 || Rt2 == 31)
+      return false;
+    M.SP += static_cast<uint64_t>(signExtend(I >> 15, 7) * 8);
+    M.Stack[M.SP] = M.X[Rt];
+    M.Stack[M.SP + 8] = M.X[Rt2];
+    M.Written.insert(M.SP);
+    M.Written.insert(M.SP + 8);
+    M.PC += 4;
+    return true;
+  }
+  // ldp, 64 bits, post-index
+  if ((I & 0xffc00000) == 0xa8c00000) {
+    if (Rn != 31 || Rt == 31 || Rt2 == 31 || Rt == Rt2)
+      return false;
+    if (!M.Stack.count(M.SP) || !M.Stack.count(M.SP + 8))
+      return false;
+    M.X[Rt] = M.Stack[M.SP];
+    M.X[Rt2] = M.Stack[M.SP + 8];
+    M.SP += static_cast<uint64_t>(signExtend(I >> 15, 7) * 8);
+    M.PC += 4;
+    return true;
+  }
+  // adrp
+  if ((I & 0x9f000000) == 0x90000000) {
+    if (Rt == 31)
+      return false;
+    const uint64_t Imm = (((I >> 5) & 0x7ffff) << 2) | ((I >> 29) & 3);
+    M.X[Rt] =
+        (M.PC & ~0xfffULL) + static_cast<uint64_t>(signExtend(Imm, 21) * 4096);
+    M.PC += 4;
+    return true;
+  }
+  // add, 64 bits, immediate, no shift
+  if ((I & 0xffc00000) == 0x91000000) {
+    if (Rt == 31 || Rn == 31)
+      return false;
+    M.X[Rt] = M.X[Rn] + ((I >> 10) & 0xfff);
+    M.PC += 4;
+    return true;
+  }
+  // br
+  if ((I & 0xfffffc1f) == 0xd61f0000) {
+    if (Rn == 31)
+      return false;
+    M.PC = M.X[Rn];
+    return true;
+  }
+  return false;
+}
+
+/// The code of an image: instructions by address.
+using Image = std::map<uint64_t, uint32_t>;
+
+/// Enter the code at \p Old with random registers and run until \p Copy is
+/// reached. Return true if that takes \p ExpectedSteps instructions and the
+/// registers, sp and the memory at and above sp - 128 are unchanged there.
+bool runsTo(const Image &Code, uint64_t Old, uint64_t Copy,
+            unsigned ExpectedSteps, std::mt19937_64 &Rng) {
+  Machine M;
+  uint64_t Initial[31];
+  for (unsigned I = 0; I < 31; ++I)
+    Initial[I] = M.X[I] = Rng();
+  const uint64_t SP = (Rng() & 0x0000fffffffffff0ULL) + 0x10000;
+  M.SP = SP;
+  M.PC = Old;
+  while (M.PC != Copy || M.Steps == 0) {
+    auto It = Code.find(M.PC);
+    if (It == Code.end() || M.Steps > 7 || !step(M, It->second))
+      return false;
+  }
+  if (M.Steps != ExpectedSteps || M.SP != SP)
+    return false;
+  for (unsigned I = 0; I < 31; ++I)
+    if (M.X[I] != Initial[I])
+      return false;
+  for (uint64_t Address : M.Written)
+    if (Address < SP - StackAdjustment || Address >= SP - 128)
+      return false;
+  return true;
 }
 
 //===----------------------------------------------------------------------===//
@@ -91,6 +211,34 @@ bool adrpFits(uint64_t Island, uint64_t Landing) {
 // Encoders.
 //===----------------------------------------------------------------------===//
 
+TEST(EntryRedirect, FixedInstructions) {
+  // The words that an assembler produces for the instructions in the header.
+  auto Island = encodeIsland(0x100003ff0, 0x10a004abc);
+  ASSERT_TRUE(Island);
+  // stp x16, x17, [sp, #-144]!
+  EXPECT_EQ((*Island)[0], 0xa9b747f0u);
+  // adrp x16, 0x10a004000 from 0x100003ff4: 0xa001 pages.
+  EXPECT_EQ((*Island)[1], 0x90000010u | (1u << 29) | (0x2800u << 5));
+  // add x16, x16, #0xabc
+  EXPECT_EQ((*Island)[2], 0x91000210u | (0xabcu << 10));
+  // br x16
+  EXPECT_EQ((*Island)[3], 0xd61f0200u);
+
+  auto Landing = encodeLanding(0x200000000, 0x200000100);
+  ASSERT_TRUE(Landing);
+  // ldp x16, x17, [sp], #144
+  EXPECT_EQ((*Landing)[0], 0xa8c947f0u);
+  // b from 0x200000004 to 0x200000100
+  EXPECT_EQ((*Landing)[1], 0x14000000u | ((0x100 - 4) / 4));
+
+  // b backward by one instruction and forward by the longest distance.
+  EXPECT_EQ(encodeBranch(0x1000, 0xffc), 0x17ffffffu);
+  EXPECT_EQ(encodeBranch(0x1000, 0x1000 + 0x7fffffc), 0x15ffffffu);
+
+  EXPECT_EQ(IslandSize, 16u);
+  EXPECT_EQ(LandingSize, 8u);
+}
+
 TEST(EntryRedirect, BranchRange) {
   const uint64_t Bases[] = {0,
                             4,
@@ -114,10 +262,10 @@ TEST(EntryRedirect, BranchRange) {
     if (!Branch)
       return;
     EXPECT_EQ(*Branch >> 26, 5u);
-    // The other 26 bits are the distance to the target in instructions.
-    const APInt Target = wide(From) + wideSigned(signExtend(*Branch, 26) * 4);
-    EXPECT_TRUE(Target == wide(To))
-        << "from " << From << " by " << Delta << ": the word " << *Branch;
+    Machine M;
+    M.PC = From;
+    EXPECT_TRUE(step(M, *Branch));
+    EXPECT_EQ(M.PC, To);
   };
   for (uint64_t Base : Bases)
     for (int64_t Delta : Deltas)
@@ -131,6 +279,97 @@ TEST(EntryRedirect, BranchRange) {
     const unsigned NumBits = 4 + Rng() % 28;
     Check(From, signExtend(Bits, NumBits) & ~3LL);
   }
+}
+
+TEST(EntryRedirect, IslandRange) {
+  // The page of the adrp is the page of Island + 4, and it reaches 2^20
+  // pages backward and 2^20 - 1 pages forward.
+  auto Check = [](uint64_t Island, uint64_t Landing) {
+    const auto Code = encodeIsland(Island, Landing);
+    const bool Fits = Island % 4 == 0 && Landing % 4 == 0 &&
+                      adrpFits(Island, Landing) &&
+                      Landing <= UINT64_MAX - LandingSize + 1 &&
+                      Island <= UINT64_MAX - IslandSize + 1;
+    EXPECT_EQ(Code.has_value(), Fits)
+        << "island " << Island << " landing " << Landing;
+    if (!Code)
+      return;
+    Machine M;
+    M.PC = Island;
+    M.SP = 0x7000;
+    M.X[16] = 1;
+    M.X[17] = 2;
+    for (unsigned K = 0; K < 4; ++K) {
+      EXPECT_EQ(M.PC, Island + 4 * K);
+      EXPECT_TRUE(step(M, (*Code)[K]));
+    }
+    EXPECT_EQ(M.PC, Landing);
+    EXPECT_EQ(M.SP, 0x7000 - StackAdjustment);
+    EXPECT_EQ(M.Stack[M.SP], 1u);
+    EXPECT_EQ(M.Stack[M.SP + 8], 2u);
+    EXPECT_EQ(M.X[17], 2u);
+  };
+  const uint64_t Islands[] = {0,
+                              0xff8,
+                              0xffc,
+                              0x1000,
+                              0x100003ff8,
+                              0x100003ffc,
+                              0x100004000,
+                              0xfffffffffffffff0ULL,
+                              0x8000000000000ff8ULL,
+                              0x8000000000000ffcULL};
+  for (uint64_t Island : Islands)
+    for (int64_t Pages : {0, 1, -1, (1 << 20) - 1, 1 << 20, (1 << 20) + 1,
+                          -(1 << 20), -(1 << 20) - 1, -(1 << 20) + 1})
+      for (uint64_t Low : {0x0, 0x4, 0xabc, 0xff8, 0xffc, 0x1}) {
+        const APInt Landing =
+            ((wide(Island) + wide(4)).lshr(12) + wideSigned(Pages)) *
+                wide(4096) +
+            wide(Low);
+        if (isAddress(Landing))
+          Check(Island, Landing.getZExtValue());
+      }
+
+  std::mt19937_64 Rng(2);
+  for (unsigned I = 0; I < 50000 && !testing::Test::HasFailure(); ++I) {
+    const uint64_t Island = Rng() & ~3ULL & (I % 2 ? ~0ULL : 0xffffffffffffULL);
+    const uint64_t Bits = Rng();
+    const unsigned NumBits = 20 + Rng() % 16;
+    const APInt Landing =
+        wide(Island) + wideSigned(signExtend(Bits, NumBits) & ~3LL);
+    if (isAddress(Landing))
+      Check(Island, Landing.getZExtValue());
+  }
+
+  EXPECT_FALSE(encodeIsland(0xfffffffffffffff4ULL, 0xfffffffffffffff0ULL));
+}
+
+TEST(EntryRedirect, LandingRange) {
+  // The branch is the second instruction of a landing.
+  const uint64_t Landing = 0x300000000;
+  for (int64_t Delta : {4, 8, 0x8000000, 0x8000004, -0x7fffffc, -0x8000000,
+                        0x7fffffc, 0x8000000 - 8, 12, 0, -4, 6}) {
+    const uint64_t Copy = Landing + static_cast<uint64_t>(Delta);
+    const auto Code = encodeLanding(Landing, Copy);
+    EXPECT_EQ(Code.has_value(), branchFits(Landing + 4, Copy)) << Delta;
+    if (!Code)
+      continue;
+    Machine M;
+    M.PC = Landing;
+    M.SP = 0x7000 - StackAdjustment;
+    M.Stack[M.SP] = 11;
+    M.Stack[M.SP + 8] = 12;
+    EXPECT_TRUE(step(M, (*Code)[0]));
+    EXPECT_TRUE(step(M, (*Code)[1]));
+    EXPECT_EQ(M.PC, Copy);
+    EXPECT_EQ(M.SP, 0x7000u);
+    EXPECT_EQ(M.X[16], 11u);
+    EXPECT_EQ(M.X[17], 12u);
+  }
+  EXPECT_FALSE(encodeLanding(0xfffffffffffffffcULL, 0xfffffffffffffff0ULL));
+  EXPECT_FALSE(encodeLanding(0x1002, 0x2000));
+  EXPECT_FALSE(encodeLanding(0x1000, 0x2002));
 }
 
 //===----------------------------------------------------------------------===//
@@ -157,6 +396,7 @@ uint64_t getNumFarEligible(const Plan &P) {
 /// slots of \p Size bytes.
 void checkUse(const BankUse &Use, const Bank &B, uint64_t Size, uint64_t N) {
   EXPECT_EQ(Use.End - Use.Begin, N * Size);
+  EXPECT_EQ(Use.Code.size(), N * Size);
   EXPECT_LE(N, (B.End - B.Begin) / Size);
   if (B.Fill == BankFill::FromHigh) {
     EXPECT_EQ(Use.End, B.End);
@@ -167,11 +407,27 @@ void checkUse(const BankUse &Use, const Bank &B, uint64_t Size, uint64_t N) {
   }
 }
 
-/// Check that \p P is consistent and that every displacement of it fits.
+/// Check that \p P is consistent, that every displacement of it fits, and
+/// that the code it describes takes every redirected entry to its new code
+/// without a change of a register.
 void checkPlan(ArrayRef<Entry> Entries, const Bank &IslandBank,
-               ArrayRef<Bank> LandingBanks, const Plan &P) {
+               ArrayRef<Bank> LandingBanks, const Plan &P,
+               std::mt19937_64 &Rng) {
   ASSERT_EQ(P.Routes.size(), Entries.size());
   ASSERT_EQ(P.LandingUse.size(), LandingBanks.size());
+
+  // The image: the code of the banks and the branches at the original
+  // entries.
+  Image Code;
+  auto AddCode = [&](const BankUse &Use) {
+    for (uint64_t I = 0; I < Use.Code.size(); I += 4) {
+      EXPECT_FALSE(Code.count(Use.Begin + I));
+      Code[Use.Begin + I] = support::endian::read32le(Use.Code.data() + I);
+    }
+  };
+  AddCode(P.IslandUse);
+  for (const BankUse &Use : P.LandingUse)
+    AddCode(Use);
 
   std::array<uint64_t, NumRouteKinds> Count = {};
   uint64_t NumIslands = 0;
@@ -182,6 +438,7 @@ void checkPlan(ArrayRef<Entry> Entries, const Bank &IslandBank,
     const Route &R = P.Routes[I];
     const Entry &E = Entries[I];
     ++Count[static_cast<unsigned>(R.Kind)];
+    EXPECT_EQ(R.isRedirected(), R.Branch != 0);
     if (R.Kind == RouteKind::Direct) {
       EXPECT_TRUE(branchFits(E.OldAddress, E.CopyAddress));
       EXPECT_EQ(R.Island, 0u);
@@ -206,6 +463,10 @@ void checkPlan(ArrayRef<Entry> Entries, const Bank &IslandBank,
       EXPECT_TRUE(adrpFits(R.Island, R.Landing));
       EXPECT_TRUE(branchFits(R.Landing + 4, E.CopyAddress));
     }
+    if (R.isRedirected()) {
+      EXPECT_FALSE(Code.count(E.OldAddress));
+      Code[E.OldAddress] = R.Branch;
+    }
   }
   EXPECT_EQ(Count, P.NumRoutes);
   // The used part of a bank has a slot for each entry that uses the bank
@@ -214,6 +475,13 @@ void checkPlan(ArrayRef<Entry> Entries, const Bank &IslandBank,
   for (size_t B = 0; B < LandingBanks.size(); ++B)
     checkUse(P.LandingUse[B], LandingBanks[B], LandingSize, NumLandings[B]);
   EXPECT_EQ(P.getNumRedirected(), Count[0] + Count[1]);
+
+  for (uint32_t I = 0; I < Entries.size(); ++I) {
+    const Route &R = P.Routes[I];
+    if (R.isRedirected())
+      EXPECT_TRUE(runsTo(Code, Entries[I].OldAddress, Entries[I].CopyAddress,
+                         R.Kind == RouteKind::Direct ? 1 : 7, Rng));
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -442,7 +710,8 @@ struct Coverage {
 
 /// Plan and compare the result with the reference.
 void compareWithReference(ArrayRef<Entry> Entries, const Bank &IslandBank,
-                          ArrayRef<Bank> LandingBanks, Coverage &Seen) {
+                          ArrayRef<Bank> LandingBanks, std::mt19937_64 &Rng,
+                          Coverage &Seen) {
   Expected<Plan> P = planRoutes(Entries, IslandBank, LandingBanks);
   const bool IsValid = areBanksValid(IslandBank, LandingBanks);
   EXPECT_EQ(static_cast<bool>(P), IsValid);
@@ -453,7 +722,7 @@ void compareWithReference(ArrayRef<Entry> Entries, const Bank &IslandBank,
   }
   if (!IsValid)
     return;
-  checkPlan(Entries, IslandBank, LandingBanks, *P);
+  checkPlan(Entries, IslandBank, LandingBanks, *P, Rng);
   const std::vector<Route> Reference =
       planReference(Entries, IslandBank, LandingBanks);
   ++Seen.NumCompared;
@@ -598,7 +867,7 @@ TEST(EntryRedirect, RandomLayoutsMatchReference) {
       Entries[0].OldAddress = IslandBank.Begin;
     if (!Entries.empty() && !LandingBanks.empty() && !Pick(30))
       Entries[0].CopyAddress = LandingBanks[0].Begin;
-    compareWithReference(Entries, IslandBank, LandingBanks, Seen);
+    compareWithReference(Entries, IslandBank, LandingBanks, Rng, Seen);
   }
 
   // The layouts reach every kind of route and both outcomes for the banks.
@@ -641,7 +910,7 @@ TEST(EntryRedirect, ContendedSlotsMatchReference) {
         E.CopyAddress = B.Begin - (1ULL << 27) + 4 * (Rng() % 120);
       E.ExecCount = Rng() % 6;
     }
-    compareWithReference(Entries, IslandBank, LandingBanks, Seen);
+    compareWithReference(Entries, IslandBank, LandingBanks, Rng, Seen);
   }
   auto NumRoutes = [&](RouteKind Kind) {
     return Seen.NumRoutes[static_cast<unsigned>(Kind)];
@@ -667,6 +936,7 @@ constexpr Bank After{0x118000000, 0x118000040, BankFill::FromLow};
 constexpr Bank Before{0x110000000, 0x110000040, BankFill::FromHigh};
 
 TEST(EntryRedirect, RoutesOfEachKind) {
+  std::mt19937_64 Rng(5);
   const std::vector<Entry> Entries = {
       {Text + 0x100, 0x110001000, 5},     // far, hot
       {Text + 0x7000000, 0x110002000, 9}, // far, hotter
@@ -677,7 +947,7 @@ TEST(EntryRedirect, RoutesOfEachKind) {
       {Text + 0x100, 0x110005000, 2},     // the first original entry, colder
   };
   const Plan P = cantFail(planRoutes(Entries, IslandRoom, {Before, After}));
-  checkPlan(Entries, IslandRoom, {Before, After}, P);
+  checkPlan(Entries, IslandRoom, {Before, After}, P, Rng);
   EXPECT_EQ(P.Routes[0].Kind, RouteKind::Island);
   EXPECT_EQ(P.Routes[1].Kind, RouteKind::Island);
   EXPECT_EQ(P.Routes[2].Kind, RouteKind::Direct);
@@ -701,12 +971,20 @@ TEST(EntryRedirect, RoutesOfEachKind) {
   EXPECT_EQ(P.getNumFar(), 4u);
   EXPECT_EQ(getNumFarEligible(P), 2u);
   EXPECT_EQ(P.getNumRedirected(), 3u);
+  // The bytes of the island of the hotter entry.
+  const uint8_t *Island = &P.IslandUse.Code[16];
+  EXPECT_EQ(support::endian::read32le(Island), 0xa9b747f0u);
+  EXPECT_EQ(support::endian::read32le(Island + 4) & 0x9f00001f, 0x90000010u);
+  EXPECT_EQ(support::endian::read32le(Island + 8),
+            0x91000210u | ((P.Routes[1].Landing & 0xfff) << 10));
+  EXPECT_EQ(support::endian::read32le(Island + 12), 0xd61f0200u);
 
   for (unsigned Kind = 0; Kind < NumRouteKinds; ++Kind)
     EXPECT_FALSE(getRouteKindName(static_cast<RouteKind>(Kind)).empty());
 }
 
 TEST(EntryRedirect, Capacity) {
+  std::mt19937_64 Rng(6);
   // 20 far entries, 16 islands, 8 landings: the coldest twelve miss a
   // landing.
   std::vector<Entry> Entries;
@@ -714,7 +992,7 @@ TEST(EntryRedirect, Capacity) {
     Entries.push_back(
         {Text + 0x100ULL * I, 0x110001000ULL + 0x40ULL * I, uint64_t(I / 2)});
   const Plan P = cantFail(planRoutes(Entries, IslandRoom, {Before}));
-  checkPlan(Entries, IslandRoom, {Before}, P);
+  checkPlan(Entries, IslandRoom, {Before}, P, Rng);
   EXPECT_EQ(P.count(RouteKind::Island), 8u);
   EXPECT_EQ(P.count(RouteKind::LandingCapacity), 12u);
   for (unsigned I = 0; I < 20; ++I)
@@ -725,7 +1003,7 @@ TEST(EntryRedirect, Capacity) {
   // With 8 more landings the coldest four miss an island, and the entries
   // that the first bank has no room for use the second one, in its order.
   const Plan Q = cantFail(planRoutes(Entries, IslandRoom, {Before, After}));
-  checkPlan(Entries, IslandRoom, {Before, After}, Q);
+  checkPlan(Entries, IslandRoom, {Before, After}, Q, Rng);
   EXPECT_EQ(Q.count(RouteKind::Island), 16u);
   EXPECT_EQ(Q.count(RouteKind::IslandCapacity), 4u);
   for (unsigned I = 0; I < 20; ++I)
@@ -746,6 +1024,7 @@ TEST(EntryRedirect, Capacity) {
 }
 
 TEST(EntryRedirect, CapacityOfBothBanks) {
+  std::mt19937_64 Rng(12);
   // Two far entries, and one or two slots in each bank. Where the colder
   // entry finds both banks full, the reason is the bank of islands, which
   // comes first: one more island alone gives it no route.
@@ -758,7 +1037,7 @@ TEST(EntryRedirect, CapacityOfBothBanks) {
       const Bank Landings{Copy - LandingSize * NumLandings, Copy,
                           BankFill::FromHigh};
       const Plan P = cantFail(planRoutes(Entries, Islands, {Landings}));
-      checkPlan(Entries, Islands, {Landings}, P);
+      checkPlan(Entries, Islands, {Landings}, P, Rng);
       EXPECT_EQ(P.Routes[0].Kind, RouteKind::Island);
       RouteKind Colder = RouteKind::Island;
       if (NumIslands == 1)
@@ -772,6 +1051,7 @@ TEST(EntryRedirect, CapacityOfBothBanks) {
 }
 
 TEST(EntryRedirect, LimitedReach) {
+  std::mt19937_64 Rng(7);
   {
     // An entry that only reaches island 0 gets it, though a hotter entry
     // came first: the hotter one reaches the others too.
@@ -780,7 +1060,7 @@ TEST(EntryRedirect, LimitedReach) {
         {Text - 16 + 0x8000000, 0x11a002000, 1},
         {Text - 16 + 0x8000000 - 4, 0x11a002100, 0}};
     const Plan P = cantFail(planRoutes(Entries, IslandRoom, {After}));
-    checkPlan(Entries, IslandRoom, {After}, P);
+    checkPlan(Entries, IslandRoom, {After}, P, Rng);
     EXPECT_EQ(P.Routes[1].Kind, RouteKind::Island);
     EXPECT_EQ(P.Routes[1].Island, Text - 16);
     EXPECT_EQ(P.Routes[0].Island, Text - 32);
@@ -793,13 +1073,13 @@ TEST(EntryRedirect, LimitedReach) {
     const std::vector<Entry> Entries = {{Text + 0x100, 0x200009000, 1},
                                         {Text + 0x200, 0x200009100, 2}};
     const Plan P = cantFail(planRoutes(Entries, IslandRoom, {Far}));
-    checkPlan(Entries, IslandRoom, {Far}, P);
+    checkPlan(Entries, IslandRoom, {Far}, P, Rng);
     EXPECT_EQ(P.count(RouteKind::AdrpReach), 2u);
     EXPECT_EQ(getNumFarEligible(P), 0u);
     // The last page that adrp reaches from an island at 0x100007ff0 has one
     // landing of the second bank. A larger bank would not have more.
     const Plan Q = cantFail(planRoutes(Entries, IslandRoom, {Far, Near}));
-    checkPlan(Entries, IslandRoom, {Far, Near}, Q);
+    checkPlan(Entries, IslandRoom, {Far, Near}, Q, Rng);
     EXPECT_EQ(Q.Routes[1].Kind, RouteKind::Island);
     EXPECT_EQ(Q.Routes[1].LandingBank, 1u);
     EXPECT_EQ(Q.Routes[1].Landing, 0x200006ff8u);
@@ -813,7 +1093,7 @@ TEST(EntryRedirect, LimitedReach) {
                                   {Text + 0x200, 0x1f8007000, 2},
                                   {Text + 0x300, 0x1f8007004, 3}};
     const Plan P = cantFail(planRoutes(Entries, IslandRoom, {Near}));
-    checkPlan(Entries, IslandRoom, {Near}, P);
+    checkPlan(Entries, IslandRoom, {Near}, P, Rng);
     EXPECT_EQ(P.Routes[2].Kind, RouteKind::Island);
     EXPECT_EQ(P.Routes[2].Landing, Near.Begin);
     EXPECT_EQ(P.Routes[0].Kind, RouteKind::LandingReach);
@@ -822,7 +1102,7 @@ TEST(EntryRedirect, LimitedReach) {
     // adrp is.
     Entries[0].CopyAddress = 0x1f8007800;
     const Plan Q = cantFail(planRoutes(Entries, IslandRoom, {Near}));
-    checkPlan(Entries, IslandRoom, {Near}, Q);
+    checkPlan(Entries, IslandRoom, {Near}, Q, Rng);
     EXPECT_EQ(Q.Routes[2].Kind, RouteKind::Island);
     EXPECT_EQ(Q.Routes[0].Kind, RouteKind::AdrpReach);
     EXPECT_EQ(Q.Routes[1].Kind, RouteKind::LandingReach);
@@ -830,20 +1110,22 @@ TEST(EntryRedirect, LimitedReach) {
 }
 
 TEST(EntryRedirect, EmptyBanks) {
+  std::mt19937_64 Rng(8);
   const std::vector<Entry> Entries = {{Text, Text + 0x1000, 0},
                                       {Text + 4, Text + 0x10000000, 0}};
   // No banks.
   const Plan P = cantFail(planRoutes(Entries, Bank(), {}));
-  checkPlan(Entries, Bank(), {}, P);
+  checkPlan(Entries, Bank(), {}, P, Rng);
   EXPECT_EQ(P.count(RouteKind::Direct), 1u);
   EXPECT_EQ(P.count(RouteKind::IslandReach), 1u);
   // Banks without room.
   const Bank NoIslands{Text - 0x100, Text - 0x100, BankFill::FromHigh};
   const Bank NoLandings{0x110000000, 0x110000000, BankFill::FromLow};
   const Plan Q = cantFail(planRoutes(Entries, NoIslands, {NoLandings}));
-  checkPlan(Entries, NoIslands, {NoLandings}, Q);
+  checkPlan(Entries, NoIslands, {NoLandings}, Q, Rng);
   EXPECT_EQ(Q.count(RouteKind::IslandCapacity), 1u);
   EXPECT_EQ(getNumFarEligible(Q), 1u);
+  EXPECT_TRUE(Q.IslandUse.Code.empty());
   // No entries.
   const Plan R = cantFail(planRoutes({}, IslandRoom, {Before}));
   EXPECT_TRUE(R.Routes.empty());
@@ -852,6 +1134,7 @@ TEST(EntryRedirect, EmptyBanks) {
 }
 
 TEST(EntryRedirect, TopOfAddressSpace) {
+  std::mt19937_64 Rng(10);
   Coverage Seen;
   {
     // A slot has to end in the address space: the bank of islands starts 12
@@ -864,7 +1147,7 @@ TEST(EntryRedirect, TopOfAddressSpace) {
         {0xfffffffff0000000ULL, 0xffffffff00002000ULL, 1}};
     const Plan P = cantFail(planRoutes(Entries, Top, {Landings}));
     EXPECT_EQ(P.Routes[0].Kind, RouteKind::IslandReach);
-    compareWithReference(Entries, Top, {Landings}, Seen);
+    compareWithReference(Entries, Top, {Landings}, Rng, Seen);
   }
   {
     // The same for a bank of landings 4 bytes below the end.
@@ -876,7 +1159,7 @@ TEST(EntryRedirect, TopOfAddressSpace) {
         {0xffffffff00002000ULL, 0xfffffffffffff000ULL, 1}};
     const Plan P = cantFail(planRoutes(Entries, Islands, {Top}));
     EXPECT_EQ(P.Routes[0].Kind, RouteKind::LandingReach);
-    compareWithReference(Entries, Islands, {Top}, Seen);
+    compareWithReference(Entries, Islands, {Top}, Rng, Seen);
   }
   {
     // The last page of the address space is a page like the others: the
@@ -892,7 +1175,7 @@ TEST(EntryRedirect, TopOfAddressSpace) {
     EXPECT_EQ(P.Routes[0].Kind, RouteKind::Island);
     EXPECT_EQ(P.Routes[0].Island, 0xffffffff00000ff0ULL);
     EXPECT_EQ(P.Routes[0].Landing, 0xfffffffffffff000ULL);
-    compareWithReference(Entries, Islands, {Last}, Seen);
+    compareWithReference(Entries, Islands, {Last}, Rng, Seen);
   }
   EXPECT_EQ(Seen.NumCompared, 3u);
 }
@@ -946,7 +1229,7 @@ TEST(EntryRedirect, ManyEntries) {
     E.ExecCount = Rng() % 4 ? Rng() % 1000 : 0;
   }
   const Plan P = cantFail(planRoutes(Entries, IslandBank, {Front, Back}));
-  checkPlan(Entries, IslandBank, {Front, Back}, P);
+  checkPlan(Entries, IslandBank, {Front, Back}, P, Rng);
   // An entry that only misses a free island is not hotter than one that has
   // an island.
   uint64_t ColdestWithIsland = UINT64_MAX;

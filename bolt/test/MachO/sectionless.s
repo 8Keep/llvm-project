@@ -29,7 +29,7 @@
 # RUN: llvm-objdump --macho --private-headers %t.fit.out | FileCheck %s --check-prefix=NAMED-HEADERS
 # RUN: llvm-nm %t.fit.out | FileCheck %s --check-prefix=NAMED-SYMBOLS
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.fit.out %}
-# NAMED: 3 functions were emitted, 3 of them are redirected from their original code
+# NAMED: entry redirects: 3 direct, 0 via branch islands, 0 not redirected
 # NAMED-HEADERS:      sectname __text
 # NAMED-HEADERS:      sectname __text
 # NAMED-HEADERS-NEXT:  segname __BOLT
@@ -46,7 +46,7 @@
 # RUN: llvm-nm %t.bare | FileCheck %s --check-prefix=BARE-SYMBOLS --implicit-check-not='s _main'
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.bare %}
 # BARE: BOLT-INFO: the new code has no section or symbols. Link the input with -Wl,-headerpad,0xa0 to fit a code section. Section-based strip and edit tools cannot preserve sectionless code{{$}}
-# BARE: 3 functions were emitted, 3 of them are redirected from their original code
+# BARE: entry redirects: 3 direct, 0 via branch islands, 0 not redirected
 # BARE-HEADERS:      segname __BOLT
 # BARE-HEADERS:      nsects 0
 # BARE-SYMBOLS: T _main

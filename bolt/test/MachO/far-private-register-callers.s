@@ -8,11 +8,11 @@
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld %t.o -o %t.exe
-# RUN: not llvm-bolt %t.exe -o %t.bolt -skip-funcs=_square -v=2 2> %t.err \
-# RUN:   | FileCheck %s
-# RUN: FileCheck %s --check-prefix=ENTRY < %t.err
-# RUN: not llvm-bolt %t.exe -o %t.icf -skip-funcs=_square -v=2 --icf \
+# RUN: llvm-bolt %t.exe -o %t.bolt -skip-funcs=_square -v=2 | FileCheck %s
+# RUN: llvm-bolt %t.exe -o %t.icf -skip-funcs=_square -v=2 --icf \
 # RUN:   | FileCheck %s --check-prefix=ICF
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ \
+# RUN:   %t.exe && %t.bolt && %t.icf %}
 
 ## _falls continues into _after_fall, and _inside is called at Lmiddle.
 # CHECK-DAG: BOLT-INFO: _after_fall is skipped: a caller can read x16 after the call
@@ -26,10 +26,6 @@
 ## that reads x16 calls _first, which was folded: _second is skipped for it.
 # ICF: BOLT-INFO: ICF folded 1 out of 11 functions
 # ICF: BOLT-INFO: _second(*2) {{.*}}: a caller can read x16 after the call
-
-## A direct branch does not reach the new code from the entries of this
-## image, so BOLT writes no output for it.
-# ENTRY: BOLT-ERROR: the new code of {{.*}} is outside the range of a direct branch
 
 ## With only this function selected, skipping it leaves no entry to redirect.
 ## This run writes a file without moving any code.

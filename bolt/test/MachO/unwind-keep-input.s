@@ -13,7 +13,7 @@
 # RUN: cmp %t.old.table %t.new.table
 
 # LIMIT: the unwind table has room for the new code of 0 out of 1 functions that have unwind information.
-# DIRECT: 1 functions were emitted, 1 of them are redirected from their original code
+# DIRECT: entry redirects: 1 direct, 0 via branch islands, 0 not redirected
 
   .text
   .globl _plain

@@ -22,6 +22,7 @@
 #include "bolt/Core/NoReturnAnalysis.h"
 #include "bolt/Core/ParallelUtilities.h"
 #include "bolt/Passes/BinaryPasses.h"
+#include "bolt/Passes/EntryRedirect.h"
 #include "bolt/Passes/FarStubSafety.h"
 #include "bolt/Passes/MoveSafety.h"
 #include "bolt/Passes/PLTCall.h"
@@ -900,10 +901,12 @@ Error MachORewriteInstance::postProcessFunctions() {
 }
 
 Expected<MachOWriter::LayoutPlan>
-MachORewriteInstance::planLayout(unsigned CodeSections, uint64_t Table) const {
+MachORewriteInstance::planLayout(unsigned CodeSections, uint64_t Table,
+                                 uint64_t Islands) const {
   MachOWriter::LayoutRequest R;
   R.SegmentCommandBytes = MachOWriter::getSegmentCommandSize(CodeSections);
   R.UnwindSize = Table;
+  R.IslandBytes = Islands;
   R.AddSymbols = CodeSections != 0;
   R.NewSectionCount = CodeSections;
   auto P = Writer->planLayout(R);
@@ -912,7 +915,7 @@ MachORewriteInstance::planLayout(unsigned CodeSections, uint64_t Table) const {
   return *P;
 }
 
-static std::string headerPadOption(const MachOWriter::LayoutPlan &Plan) {
+std::string headerPadOption(const MachOWriter::LayoutPlan &Plan) {
   const uint64_t Pad = Plan.RequiredHeaderPad >= 2048
                            ? Plan.RequiredHeaderPad + HeaderReserve
                            : Plan.RequiredHeaderPad;
@@ -941,6 +944,14 @@ static bool allowsSectionlessCode() { return opts::MachOAllowSectionless; }
 Expected<MachORewriteInstance::CodeSectionPlan>
 MachORewriteInstance::planCodeSections(uint64_t UnwindInfoSize) {
   CodeSectionPlan Plan;
+  const RawCodeHandler &RawCode = BC->getRawCodeHandler();
+  const uint64_t IslandSize = RawCode.getRedirectLayout().IslandSize;
+  for (const BinaryFunction *F : BC->getOutputBinaryFunctions())
+    if (BC->shouldEmit(*F) && !F->isInjected() &&
+        NewSegmentAddress >= F->getAddress() &&
+        NewSegmentAddress - F->getAddress() >=
+            RawCode.getBranchRange().Backward)
+      Plan.IslandBytes += IslandSize;
   if (UnwindInfoSize <= UINT32_MAX)
     Plan.UnwindInfoSize = UnwindInfoSize;
   Expected<MachOWriter::LayoutPlan> NamedOrErr = planLayout(1);
@@ -960,7 +971,7 @@ MachORewriteInstance::planCodeSections(uint64_t UnwindInfoSize) {
                              "segment that has no section");
   if (!Minimum.Fits) {
     Expected<MachOWriter::LayoutPlan> All =
-        planLayout(1, Plan.UnwindInfoSize.value_or(0));
+        planLayout(1, Plan.UnwindInfoSize.value_or(0), Plan.IslandBytes);
     if (!All)
       return All.takeError();
     return createRejection(
@@ -975,7 +986,8 @@ MachORewriteInstance::planCodeSections(uint64_t UnwindInfoSize) {
   // The new code gets a section if the load commands have room for its
   // header. Only --macho-allow-sectionless lets the optimizer do without
   // one, and only if they have none: the 80 bytes of the header are not
-  // traded for more functions.
+  // traded for more functions. Islands are optional and get the space left
+  // by the table.
   CodeSections = Named.Fits;
   Plan.UnwindCapacity =
       CodeSections ? Named.UnwindCapacity : Bare.UnwindCapacity;
@@ -991,7 +1003,7 @@ Error MachORewriteInstance::requireCodeSection(
                     }))
     return Error::success();
   Expected<MachOWriter::LayoutPlan> Named =
-      planLayout(1, Plan.UnwindInfoSize.value_or(0));
+      planLayout(1, Plan.UnwindInfoSize.value_or(0), Plan.IslandBytes);
   if (!Named)
     return Named.takeError();
   return createRejection("Mach-O layout", rejectSectionlessCode(*Named));
@@ -1002,7 +1014,7 @@ MachORewriteInstance::getHeaderPadForAll(const CodeSectionPlan &Plan) const {
   if (!Plan.UnwindInfoSize)
     return std::nullopt;
   Expected<MachOWriter::LayoutPlan> All =
-      planLayout(CodeSections, *Plan.UnwindInfoSize);
+      planLayout(CodeSections, *Plan.UnwindInfoSize, Plan.IslandBytes);
   if (!All)
     return All.takeError();
   if (!All->SectionOrdinalsFit)
@@ -1023,6 +1035,8 @@ public:
   Error runOnFunctions(BinaryContext &BC) override {
     RI.checkFarBranches();
     Error E = RI.limitUnwindInfo();
+    if (!E)
+      E = RI.prepareLandingAreas();
     // The pass manager prints the statistics of a pass before it returns the
     // error of the pass: a rejection terminates llvm-bolt here. The pass
     // manager checks that functions were only removed from the output.
@@ -1049,6 +1063,48 @@ static bool isELFNote(const BinarySection &Section) {
   return Section.isNote() || Section.getName().starts_with(".note.");
 }
 
+Expected<uint64_t>
+MachORewriteInstance::countLandingSlots(ArrayRef<BinarySection *> TextSections,
+                                        uint64_t Address) const {
+  // Plan against the primary fragments' actual ELF section sizes. Small
+  // images do not reserve any landing space. A second bank before a large
+  // code region covers early copies that a trailing B cannot reach.
+  const uint64_t BranchReach =
+      BC->getRawCodeHandler().getBranchRange().Backward;
+  const uint64_t IslandSize =
+      BC->getRawCodeHandler().getRedirectLayout().IslandSize;
+  uint64_t Probe = Address;
+  DenseMap<const BinarySection *, uint64_t> SectionEnds;
+  for (const BinarySection *S : TextSections) {
+    Probe = alignTo(Probe, S->getAlignment()) + S->getOutputSize();
+    SectionEnds[S] = Probe;
+  }
+  uint64_t Slots = 0;
+  for (const auto &BFI : BC->getBinaryFunctions()) {
+    const BinaryFunction &F = BFI.second;
+    if (!F.isEmitted() || Probe <= F.getAddress() ||
+        Probe - F.getAddress() <= BranchReach)
+      continue;
+    auto Sec = F.getCodeSection();
+    if (!Sec)
+      continue;
+    uint64_t End = SectionEnds.lookup(&*Sec);
+    if (End > F.getAddress() && End - F.getAddress() > BranchReach)
+      ++Slots;
+  }
+  if (Slots) {
+    uint64_t Limit = 0;
+    if (Unwind.hasInputTable()) {
+      Expected<MachOWriter::LayoutPlan> Named = planLayout(1);
+      if (!Named)
+        return Named.takeError();
+      Limit = Named->Islands.Size / IslandSize;
+    }
+    Slots = std::min(Slots, Limit);
+  }
+  return Slots;
+}
+
 Error MachORewriteInstance::mapFileSections(
     BOLTLinker::SectionMapper MapSection) {
   BC->deregisterUnusedSections();
@@ -1072,8 +1128,18 @@ Error MachORewriteInstance::mapFileSections(
       TextSections, [&](const BinarySection *A, const BinarySection *B) {
         return BC->compareSectionNames(A->getName(), B->getName());
       });
+  Expected<uint64_t> Slots = countLandingSlots(TextSections, Address);
+  if (!Slots)
+    return Slots.takeError();
   for (BinarySection *Section : TextSections)
     mapSection(*Section);
+  if (*Slots) {
+    const uint64_t LandingSize =
+        BC->getRawCodeHandler().getRedirectLayout().LandingSize;
+    Address = alignTo<4>(Address);
+    LandingAreas.emplace_back(Address, *Slots * LandingSize);
+    Address += *Slots * LandingSize;
+  }
   NewCodeEndAddress = Address;
 
   for (BinarySection &Section : BC->allocatableSections()) {
@@ -1232,7 +1298,7 @@ Error MachORewriteInstance::finalizeLinkedCode() {
 
   std::string BaseTable;
   if (NumEmitted && Unwind.hasInputTable() && !KeepsInputUnwindInfo) {
-    Expected<std::string> Table = Unwind.buildLinkedUnwindInfo(*Linker);
+    Expected<std::string> Table = buildLinkedUnwindInfo();
     if (!Table)
       return Table.takeError();
     BaseTable = std::move(*Table);
@@ -1242,17 +1308,9 @@ Error MachORewriteInstance::finalizeLinkedCode() {
 
   uint64_t NumRedirected = 0;
   if (NumEmitted) {
-    if (CodeSections && NewCodeEndAddress < NewSegmentEndAddress) {
-      auto Split = planLayout(2, BaseTable.size());
-      if (!Split)
-        return Split.takeError();
-      if (Split->Fits)
-        CodeSections = 2;
-    }
-    if (Error E = redirectEntries(NumRedirected))
+    if (Error E =
+            redirectEntries(Code.Contents, std::move(BaseTable), NumRedirected))
       return E;
-    if (!BaseTable.empty())
-      Writer->setUnwindInfo(std::move(BaseTable));
     addCodeSections(Code);
     // The exception tables have a section of their own.
     Writer->setMatchImageOffset(CodeSections == 2);

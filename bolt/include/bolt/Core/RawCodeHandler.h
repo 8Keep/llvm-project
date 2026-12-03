@@ -394,6 +394,11 @@ public:
     /// The sizes of an island and of a landing in bytes.
     uint64_t IslandSize;
     uint64_t LandingSize;
+    /// The number of bytes that an island subtracts from the stack pointer and
+    /// a landing adds to it. From the instruction of an island that follows the
+    /// subtraction to the first instruction of a landing, the stack pointer is
+    /// this much below the caller's.
+    uint64_t StackAdjustment;
     /// The offset in a landing of its branch to the new code.
     uint64_t LandingBranchOffset;
     /// An island has the address of its landing as the number of pages
@@ -408,6 +413,18 @@ public:
   };
 
   virtual const RedirectLayout &getRedirectLayout() const = 0;
+
+  /// Return the instructions of the island at \p Island that continues at
+  /// \p Landing. No result if an address is not a multiple of 4 or the
+  /// landing is not in the range of the island.
+  virtual std::optional<SmallVector<uint32_t, 4>>
+  encodeIsland(uint64_t Island, uint64_t Landing) const = 0;
+
+  /// Return the instructions of the landing at \p Landing that continues
+  /// at \p Copy. No result if an address is not a multiple of 4 or the new
+  /// code is not in the range of the branch of the landing.
+  virtual std::optional<SmallVector<uint32_t, 2>>
+  encodeLanding(uint64_t Landing, uint64_t Copy) const = 0;
 };
 
 std::unique_ptr<RawCodeHandler> createAArch64RawCodeHandler();

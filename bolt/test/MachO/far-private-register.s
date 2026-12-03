@@ -11,12 +11,12 @@
 # RUN: %macho_lld %t.o -o %t.far
 # RUN: llvm-bolt %t.near -o %t.near.bolt -skip-funcs=_square,_add_x16,_pass,_syscall,_calls_writer,_set_x16 \
 # RUN:   | FileCheck %s --check-prefix=NEAR
-# RUN: not llvm-bolt %t.far -o %t.far.bolt -skip-funcs=_square,_add_x16,_pass,_syscall,_calls_writer,_set_x16 -v=2 \
-# RUN:   > %t.far.out 2> %t.far.err
-# RUN: FileCheck %s --check-prefix=FAR < %t.far.out
-# RUN: FileCheck %s --check-prefix=ENTRY < %t.far.err
+# RUN: llvm-bolt %t.far -o %t.far.bolt -skip-funcs=_square,_add_x16,_pass,_syscall,_calls_writer,_set_x16 -v=2 \
+# RUN:   | FileCheck %s --check-prefix=FAR
+# RUN: llvm-objdump -d --no-show-raw-insn %t.far.bolt \
+# RUN:   | FileCheck %s --check-prefix=CODE
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ \
-# RUN:   %t.near && %t.near.bolt %}
+# RUN:   %t.near && %t.near.bolt && %t.far && %t.far.bolt %}
 
 # NEAR-NOT: x16
 # NEAR-NOT: load the address
@@ -34,10 +34,19 @@
 # FAR-DAG: BOLT-INFO: _ends_in_branch is skipped: a caller can read x16 after the call
 # FAR: BOLT-INFO: {{[0-9]+}} calls load the address of their target
 # FAR: BOLT-INFO: 8 out of 18 functions
+# FAR: BOLT-INFO: entry redirects: 0 direct, 8 via branch islands, 0 not redirected
 
-## A direct branch does not reach the new code from the entries of the far
-## image, so BOLT writes no output for it.
-# ENTRY: BOLT-ERROR: the new code of {{.*}} is outside the range of a direct branch
+# CODE:      Disassembly of section __BOLT,__text:
+# CODE:      <_keeps>:
+# CODE:        mov x16, #0x64
+# CODE-NEXT:   adrp x30, 0x
+# CODE-NEXT:   add x30, x30, #0x
+# CODE-NEXT:   blr x30
+# CODE-NEXT:   add x0, x0, x16
+# CODE:      <_tail_plain>:
+# CODE:        adrp x16, 0x
+# CODE-NEXT:   add x16, x16, #0x
+# CODE-NEXT:   br x16
 
 ## With only this function selected, skipping it leaves no entry to redirect.
 ## This run writes a file without moving any code.
