@@ -47,8 +47,13 @@ struct Segment {
   unsigned CommandIndex;
   MachO::segment_command_64 Cmd;
   std::vector<MachO::section_64> Sections;
+  /// Ordinal of the first section. Ordinals count the sections of all
+  /// segments, starting at 1.
+  unsigned FirstOrdinal;
 
   StringRef name() const;
+  uint64_t fileEnd() const { return Cmd.fileoff + Cmd.filesize; }
+  uint64_t addressEnd() const { return Cmd.vmaddr + Cmd.vmsize; }
 };
 
 StringRef sectionName(const MachO::section_64 &S);
@@ -79,6 +84,7 @@ public:
   const Segment *findSegment(StringRef Name) const;
   const MachO::section_64 *findSection(StringRef Segment,
                                        StringRef Section) const;
+  unsigned numSections() const;
 
   /// Offset and size that the linkedit data command \p Cmd refers to.
   std::optional<MachO::linkedit_data_command> linkEditData(uint32_t Cmd) const;
@@ -87,8 +93,22 @@ public:
 
   /// Address of the Mach-O header: where __TEXT starts.
   uint64_t imageBase() const;
+  /// Offset of the first byte after the load commands.
+  uint64_t endOfCommands() const {
+    return sizeof(MachO::mach_header_64) + header().sizeofcmds;
+  }
+  /// Lowest file offset of the contents of a section.
+  uint64_t firstSectionOffset() const;
   /// File offset of \p Address if it has file contents.
   std::optional<uint64_t> fileOffsetOf(uint64_t Address) const;
+  /// Ordinal of the section that contains \p Address, 0 if there is none.
+  unsigned sectionOrdinalOf(uint64_t Address) const;
+  /// The 16 bytes of LC_UUID; empty without the command.
+  StringRef uuid() const;
+  /// True for an image that macOS only loads with a code signature.
+  bool requiresSignature() const;
+  /// Base name of the install name of a dylib; empty for other images.
+  StringRef installBaseName() const;
 };
 
 /// Convert a YAML description with yaml2obj. Returns null after reporting a
@@ -223,6 +243,36 @@ std::string makeRPathCommand(StringRef Path);
 // __LINKEDIT
 //===----------------------------------------------------------------------===//
 
+enum class PieceKind {
+  Rebase,
+  Bind,
+  WeakBind,
+  LazyBind,
+  Export,
+  ChainedFixups,
+  ExportsTrie,
+  SplitInfo,
+  FunctionStarts,
+  DataInCode,
+  CodeSignDRs,
+  Symbols,
+  IndirectSymbols,
+  Strings,
+  CodeSignature,
+};
+
+StringRef toString(PieceKind Kind);
+
+/// A range of __LINKEDIT that a load command refers to.
+struct LinkEditPiece {
+  PieceKind Kind;
+  uint64_t Offset;
+  uint64_t Size;
+};
+
+/// The pieces of __LINKEDIT that are not empty, sorted by file offset.
+std::vector<LinkEditPiece> getLinkEditPieces(const TestImage &Image);
+
 /// An entry of the symbol table.
 struct Symbol {
   std::string Name;
@@ -355,6 +405,10 @@ struct SignatureOptions {
 /// new file.
 Expected<std::string> resignImage(const TestImage &Image,
                                   const SignatureOptions &Options);
+
+/// Remove the signature of \p Image and its load command, which has to be
+/// the last one. Returns the new file.
+Expected<std::string> stripSignature(const TestImage &Image);
 
 } // namespace machotest
 } // namespace bolt
