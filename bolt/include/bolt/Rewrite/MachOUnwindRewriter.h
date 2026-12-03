@@ -54,6 +54,32 @@ public:
 
   using BankRanges = ArrayRef<std::pair<uint64_t, uint64_t>>;
 
+  /// The information that a table budget needs about the input code that no
+  /// longer runs. The input code of a function is dead once the function is
+  /// emitted and its entry is redirected to the new code with a branch, unless
+  /// the code can be entered at another address than its start.
+  struct DeadCode {
+    /// The functions whose code in the input can be entered at another address
+    /// than its start.
+    DenseSet<const BinaryFunction *> EnteredInside;
+
+    /// An upper bound of the bytes of the new segment that are before
+    /// the new code of the functions.
+    uint64_t MaxFrontBytes{0};
+  };
+
+  /// The functions whose code the entries of the unwind table of the input
+  /// describe.
+  struct EntryFunctions {
+    /// The functions of all the entries, in address order.
+    std::vector<const BinaryFunction *> Functions;
+
+    /// For each entry of the table, the index of its first function and the
+    /// index after its last one. The entry has no functions if something else
+    /// than the code of functions is in its range.
+    std::vector<std::pair<uint32_t, uint32_t>> Ranges;
+  };
+
   MachOUnwindRewriter();
   ~MachOUnwindRewriter();
 
@@ -114,20 +140,47 @@ public:
                        SmallVectorImpl<uint64_t> &CodeOffsets) const;
 
   /// Return the unwind table for the input and the new code in \p Ranges,
-  /// which is in a segment at \p NewSegmentAddress.
-  Expected<std::string> buildUnwindInfo(std::vector<UnwindRange> Ranges,
-                                        uint64_t NewSegmentAddress,
-                                        BankRanges Banks = {}) const;
+  /// which is in a segment at \p NewSegmentAddress. The code of the input
+  /// has the entries of the table of the input, or \p LiveInputEntries if
+  /// they are given, see getLiveInputEntries(). The table is then the
+  /// smallest one. With \p IsEstimate it is one that is found faster and is
+  /// not smaller, for ranges that are not closer together.
+  Expected<std::string> buildUnwindInfo(
+      std::vector<UnwindRange> Ranges, uint64_t NewSegmentAddress,
+      BankRanges Banks = {},
+      const std::vector<CompactUnwindEntry> *LiveInputEntries = nullptr,
+      bool IsEstimate = false) const;
+
+  /// Return the functions of the entries of the unwind table of the input.
+  EntryFunctions getEntryFunctions() const;
+
+  /// Return the entries of the unwind table of the input for the code that
+  /// can still run. An entry is left out if \p IsDead returns true for all
+  /// the \p Functions of the entry: the entry before it then covers
+  /// the dead code too, which nothing looks up but a reader that stops a
+  /// thread at the branch that replaced the first instruction of a function.
+  /// An entry without unwind information stands for dead code that has no
+  /// entry before it, or one that names DWARF unwind information,
+  /// which is for the addresses of its function only. The entries that are
+  /// left are merged the way a linker merges them, whether code is dead or
+  /// not: an entry without a personality routine and an exception table is
+  /// left out if the preceding entry has neither and the same encoding.
+  /// Its code keeps its description, which the preceding entry gives.
+  std::vector<CompactUnwindEntry>
+  getLiveInputEntries(const EntryFunctions &Functions,
+                      function_ref<bool(const BinaryFunction &)> IsDead) const;
 
   /// Return the size of the unwind table for the input and the new code of
   /// the functions for which \p IsEmitted returns true, before the addresses
   /// of the new code are known. \p Ranges has the new code of all functions
   /// in the order in which it is emitted, with addresses that are estimates.
-  /// Return UINT64_MAX if there is no table for this code.
+  /// If \p LiveInputEntries is given, the code of the input has these
+  /// entries. Return UINT64_MAX if there is no table for this code.
   uint64_t estimateUnwindInfoSize(
       ArrayRef<std::pair<const BinaryFunction *, UnwindRange>> Ranges,
       function_ref<bool(const BinaryFunction &)> IsEmitted,
-      uint64_t NewSegmentAddress) const;
+      uint64_t NewSegmentAddress,
+      const std::vector<CompactUnwindEntry> *LiveInputEntries = nullptr) const;
 
   /// The maximum number of personality routines in an unwind table.
   static constexpr size_t MaxPersonalities = 3;
@@ -135,6 +188,13 @@ public:
   /// Return the addresses of the pointers to the personality routines of
   /// the functions that have an exception table.
   DenseSet<uint64_t> getPersonalitiesWithTables() const;
+
+  /// Return true if the address of the new code of a function has a bound
+  /// before the code is emitted: the new code of the functions starts the
+  /// new segment, and the bound of its size has no room for the padding of
+  /// blocks that are aligned. Without the bound no code of the input counts
+  /// as dead.
+  static bool canBoundNewCode(const BinaryContext &BC);
 
   /// Return those of getPersonalitiesWithTables() whose routine is not
   /// known to read exception tables in the format that BOLT writes. \p Names
@@ -153,12 +213,17 @@ public:
   /// for their new code, and the size of the table for some of them.
   class TableBudget {
   public:
-    TableBudget(const MachOUnwindRewriter &Unwind, uint64_t NewSegmentAddress);
+    /// If \p Dead is given, the table leaves out the entries of the input for
+    /// the code that no longer runs, see getLiveInputEntries().
+    TableBudget(const MachOUnwindRewriter &Unwind, uint64_t NewSegmentAddress,
+                const DeadCode *Dead = nullptr);
 
     size_t getNumFunctions() const { return Functions.size(); }
 
     /// The functions, starting with the ones that keep their new code if
-    /// the table has no room for all: the ones that execute most.
+    /// the table has no room for all: the ones that execute most. If the
+    /// table leaves out entries of the input, the ones that need no room
+    /// in the table are before them once fit() has run.
     ArrayRef<const BinaryFunction *> getFunctions() const { return Functions; }
 
     /// Return the estimated size of the table that describes the new code
@@ -166,18 +231,82 @@ public:
     /// have no unwind information, see estimateUnwindInfoSize().
     uint64_t getSize(size_t NumFunctions) const;
 
-    /// Return how many of the functions a table of \p Capacity bytes has
-    /// room for, which is not all of them: getSize(0) <= \p Capacity <
+    /// Return a number of the functions that a table of \p Capacity bytes
+    /// has room for, which is not all of them: getSize(0) <= \p Capacity <
     /// getSize(getNumFunctions()). The order of the functions can change.
+    ///
+    /// The choice is greedy. The functions are put into an order, and the
+    /// result is a number N with getSize(N) <= \p Capacity that a binary
+    /// search finds in that order. It is the largest such number only where
+    /// the sizes grow with the number of functions. The sizes of a table
+    /// that leaves out entries of the input do not: a larger number of
+    /// functions of the same order can fit as well, and the first N
+    /// functions are not the largest set of functions that fits.
+    ///
+    /// A table that leaves out entries of the input can be larger for no
+    /// function than for some: then getSize(0) can be larger than
+    /// \p Capacity, and so is the size for the result if that is 0.
     size_t fit(uint64_t Capacity);
 
+    /// Return the number of functions whose entry of the table of the input
+    /// the table for the first \p NumFunctions functions leaves out. 0 if
+    /// the table keeps all the entries of the input.
+    size_t getNumReused(size_t NumFunctions) const;
+
+    /// The functions whose code in the input the sizes assume to be dead if
+    /// they are emitted.
+    const DenseSet<const BinaryFunction *> &getDeadIfEmitted() const {
+      return DeadIfEmitted;
+    }
+
+    /// Return the gain of new code for the first \p NumFunctions functions: the
+    /// sum of their execution counts, then the size of their code.
+    std::pair<uint64_t, uint64_t> getGain(size_t NumFunctions) const;
+
   private:
+    /// Return a number N of functions with \p Fit <= N < \p TooMany and
+    /// getSize(N) <= \p Capacity: the largest one if the sizes grow with
+    /// the number of functions. getSize(\p Fit) <= \p Capacity.
+    size_t getNumFit(uint64_t Capacity, size_t Fit, size_t TooMany) const;
+
+    /// Order the functions for a table that leaves out entries of the
+    /// input: the functions whose new code needs no room in the table come
+    /// first, then the others; the ones that execute most are the first
+    /// ones of both groups. Return the number of functions of the first
+    /// group. New code of several functions can share an entry that no dead
+    /// code makes room for: with \p SharedEntriesNeedRoom these functions
+    /// are in the second group.
+    size_t orderForReuse(bool SharedEntriesNeedRoom);
+
     const MachOUnwindRewriter &Unwind;
-    uint64_t NewSegmentAddress;
+    /// The address at which the sizes assume that the new code starts.
+    uint64_t NewCodeAddress;
     std::vector<const BinaryFunction *> Functions;
     DenseMap<const BinaryFunction *, size_t> Ranks;
     std::vector<std::pair<const BinaryFunction *, UnwindRange>> Ranges;
+
+    /// For a table that leaves out entries of the input: the functions of
+    /// the entries, and the functions whose code in the input is dead once
+    /// they are emitted.
+    bool ReusesEntries{false};
+    EntryFunctions InputFunctions;
+    DenseSet<const BinaryFunction *> DeadIfEmitted;
   };
+
+  /// Leave out the entries of the input for the code that no longer runs when
+  /// the table of the output is built, see getLiveInputEntries(): the code of
+  /// the functions of \p DeadIfEmitted that are emitted and whose entry a
+  /// branch redirects.
+  void reuseDeadEntries(DenseSet<const BinaryFunction *> DeadIfEmitted) {
+    ReusedDeadCode = std::move(DeadIfEmitted);
+  }
+
+  /// Return true if the table of the output leaves out entries of the input.
+  bool reusesDeadEntries() const { return ReusedDeadCode.has_value(); }
+
+  /// Return true if the table of the output leaves out the entry of the code
+  /// of the input of \p Function, which was emitted.
+  bool isInputCodeDead(const BinaryFunction &Function) const;
 
   /// Return the unwind table for the input and for the new code of the
   /// functions that were emitted, whose exception tables \p Linker placed.
@@ -215,6 +344,10 @@ private:
 
   /// True if the input has an unwind table.
   bool HasUnwindInfoSection{false};
+
+  /// Set if the table of the output leaves out entries of the input: the
+  /// functions whose code in the input is dead if they are emitted.
+  std::optional<DenseSet<const BinaryFunction *>> ReusedDeadCode;
 };
 
 } // namespace bolt

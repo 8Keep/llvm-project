@@ -9,8 +9,9 @@
 // Tests of what MachOUnwindRewriter decides from the unwind information of an
 // image: the compact description of a function that has DWARF CFI, the
 // personality routines that are known and the ones that the unwind table can
-// name, and the functions that the table has room for. The images are code and
-// data at chosen addresses, not Mach-O files.
+// name, the functions that the table has room for, and the entries of the input
+// that a table without room leaves out. The images are code and data at chosen
+// addresses, not Mach-O files.
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,6 +19,8 @@
 #include "AArch64TestImage.h"
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
+#include "bolt/Passes/FarStubSafety.h"
+#include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -31,6 +34,7 @@
 #include "gtest/gtest.h"
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -906,8 +910,14 @@ public:
   /// functions \p Emitted: the size of the unwind table for code of the
   /// sizes of the functions, one after the other after the code of the
   /// input, and 16 bytes for every 16 MB of code.
-  uint64_t getExpectedSize(ArrayRef<unsigned> Emitted,
-                           uint64_t Segment = NewSegmentAddress) {
+  ///
+  /// With \p LiveEntries, the table has these entries for the code of the
+  /// input and is built for its size. The size of the code of a function
+  /// is then the bound of the size of its new code, and the table has 24
+  /// bytes more, and 24 for every 16 MB of code.
+  uint64_t getExpectedSize(
+      ArrayRef<unsigned> Emitted, uint64_t Segment = NewSegmentAddress,
+      const std::vector<CompactUnwindEntry> *LiveEntries = nullptr) {
     const uint64_t Start =
         std::max(Segment, Unwind.getInputTable().getEndAddress());
     std::vector<MachOUnwindRewriter::UnwindRange> Ranges;
@@ -917,17 +927,23 @@ public:
           Unwind.getFunctionEntries().lookup(Functions[I]);
       if (Entry.LSDA)
         Entry.LSDA = Address;
-      const uint64_t End = Address + Functions[I]->getSize();
+      const uint64_t End =
+          Address +
+          (LiveEntries
+               ? alignTo(FarStubSafety::getMaxNewCodeSize(*Functions[I]), 4)
+               : Functions[I]->getSize());
       Ranges.push_back({Address, End, Entry});
       Address = End;
     }
     Expected<std::string> Table =
-        Unwind.buildUnwindInfo(std::move(Ranges), Segment);
+        Unwind.buildUnwindInfo(std::move(Ranges), Segment, {}, LiveEntries);
     if (!Table) {
       ADD_FAILURE() << toString(Table.takeError());
       return 0;
     }
-    return Table->size() + 16 * ((Address - Start) >> 24);
+    const uint64_t NumPieces = (Address - Start) >> 24;
+    return Table->size() +
+           (LiveEntries ? 24 * (1 + NumPieces) : 16 * NumPieces);
   }
 };
 
@@ -1122,6 +1138,1001 @@ TEST(MachOUnwindRewriter, BudgetOrder) {
   EXPECT_EQ(ByCount.fit(OneEntry), 1u);
   EXPECT_EQ(Image.getIndices(ByCount.getFunctions()),
             Indices({4, 0, 1, 5, 2, 6}));
+}
+
+using DeadCode = MachOUnwindRewriter::DeadCode;
+using Rows = std::vector<std::array<uint64_t, 4>>;
+
+/// An image whose functions have the entries of the unwind table of the
+/// input. The first \p NumEmitted functions are emitted into the first
+/// section of the new code, the other ones are not emitted.
+class ReuseImage : public BudgetImage {
+public:
+  ReuseImage(ArrayRef<unsigned> Order, ArrayRef<CompactUnwindEntry> Entries,
+             unsigned NumFunctions = 16, unsigned NumEmitted = 8)
+      : BudgetImage(Order, {}, NumFunctions, Entries) {
+    if (!IsValid)
+      return;
+    for (unsigned I = 0; I < NumFunctions; ++I) {
+      Functions[I]->setCodeSectionName(Image.getBC().getMainCodeSectionName());
+      if (I >= NumEmitted)
+        Functions[I]->setIgnored();
+      if (const CompactUnwindEntry *Entry =
+              Unwind.getInputTable().getEntryFor(getAddress(I)))
+        setEntry(I, Entry->Encoding, Entry->Personality, Entry->LSDA);
+    }
+  }
+
+  /// An entry for each one of 16 functions. The first 8 ones have an
+  /// encoding each. The encodings of the other ones make the size of a table
+  /// easy to compute: all but the last one of the 8 are encodings of two
+  /// entries, which the table has 4 bytes for wherever they are used, and no
+  /// entry is unwound like the one before it.
+  static std::vector<CompactUnwindEntry> getOwnEntries() {
+    std::vector<CompactUnwindEntry> Entries;
+    for (unsigned I = 0; I < 8; ++I)
+      Entries.push_back({getAddress(I), ModeFrame | (I + 1), 0, 0});
+    Entries.push_back({getAddress(8), ModeFrame | 10, 0, 0});
+    for (unsigned I = 0; I < 7; ++I)
+      Entries.push_back({getAddress(9 + I), ModeFrame | (I + 1), 0, 0});
+    return Entries;
+  }
+
+  /// The entries of the input that are left if the code of the functions
+  /// \p Dead does not run.
+  std::vector<CompactUnwindEntry> getLiveEntries(ArrayRef<unsigned> Dead) {
+    return Unwind.getLiveInputEntries(
+        Unwind.getEntryFunctions(), [&](const BinaryFunction &Function) {
+          return is_contained(Dead, llvm::find(Functions, &Function) -
+                                        Functions.begin());
+        });
+  }
+
+  /// The address in the code, the encoding, the personality routine and
+  /// the exception table of \p Entries.
+  static Rows getRows(ArrayRef<CompactUnwindEntry> Entries) {
+    Rows Result;
+    for (const CompactUnwindEntry &Entry : Entries)
+      Result.push_back({Entry.Address - TextAddress, Entry.Encoding,
+                        Entry.Personality, Entry.LSDA});
+    return Result;
+  }
+
+  Rows getLiveRows(ArrayRef<unsigned> Dead) {
+    return getRows(getLiveEntries(Dead));
+  }
+
+  DenseSet<const BinaryFunction *> getSet(ArrayRef<unsigned> Indices) {
+    DenseSet<const BinaryFunction *> Set;
+    for (const unsigned I : Indices)
+      Set.insert(Functions[I]);
+    return Set;
+  }
+};
+
+/// The row of the entry of the function \p I, and of an entry without unwind
+/// information there.
+std::array<uint64_t, 4> row(unsigned I, uint32_t Encoding,
+                            uint64_t Personality = 0, uint64_t LSDA = 0) {
+  return {uint64_t(64) * I, Encoding, Personality, LSDA};
+}
+std::array<uint64_t, 4> none(unsigned I) { return row(I, 0); }
+
+TEST(MachOUnwindRewriter, EntryFunctions) {
+  // An entry for two functions, one that starts inside a function and
+  // one for the rest of the code.
+  // The last one starts in the padding after the code of the function 5.
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7},
+                   {{UnwindImage::getAddress(0), ModeFrame | 1, 0, 0},
+                    {UnwindImage::getAddress(2), ModeFrame | 2, 0, 0},
+                    {UnwindImage::getAddress(2) + 8, ModeFrame | 3, 0, 0},
+                    {UnwindImage::getAddress(3), ModeFrame | 4, 0, 0},
+                    {UnwindImage::getAddress(5) + 32, ModeFrame | 5, 0, 0}},
+                   8);
+  ASSERT_TRUE(Image.IsValid);
+  using Ranges = std::vector<std::pair<uint32_t, uint32_t>>;
+  {
+    const MachOUnwindRewriter::EntryFunctions Found =
+        Image.Unwind.getEntryFunctions();
+    EXPECT_EQ(Image.getIndices(Found.Functions),
+              Indices({0, 1, 2, 2, 3, 4, 5, 5, 6, 7}));
+    EXPECT_EQ(Found.Ranges, Ranges({{0, 2}, {2, 3}, {3, 4}, {4, 7}, {7, 10}}));
+  }
+
+  // The code of the functions is not all that the first entry describes:
+  // bytes follow the first function that are not code of a function. The
+  // other entries end where the code of a function ends.
+  Image.Functions[0]->setMaxSize(60);
+  Image.Functions[7]->setMaxSize(60);
+  {
+    const MachOUnwindRewriter::EntryFunctions Found =
+        Image.Unwind.getEntryFunctions();
+    EXPECT_EQ(Image.getIndices(Found.Functions), Indices({2, 2, 3, 4, 5}));
+    EXPECT_EQ(Found.Ranges, Ranges({{0, 0}, {0, 1}, {1, 2}, {2, 5}, {5, 5}}));
+  }
+}
+
+TEST(MachOUnwindRewriter, LiveInputEntries) {
+  // The functions 2 and 3 have one entry, 4 has DWARF unwind information
+  // and 5 an exception table.
+  const std::vector<CompactUnwindEntry> Entries = {
+      {UnwindImage::getAddress(0), ModeFrame | 1, 0, 0},
+      {UnwindImage::getAddress(1), ModeFrame | 2, 0, 0},
+      {UnwindImage::getAddress(2), ModeFrame | 3, 0, 0},
+      {UnwindImage::getAddress(4), ModeDwarf | 0x40, 0, 0},
+      {UnwindImage::getAddress(5), ModeFrame | 4, P1, TablesAddress},
+      {UnwindImage::getAddress(6), ModeFrame | 5, 0, 0},
+      {UnwindImage::getAddress(7), ModeFrame | 1, 0, 0}};
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries, 8);
+  ASSERT_TRUE(Image.IsValid);
+  const auto E0 = row(0, ModeFrame | 1), E1 = row(1, ModeFrame | 2),
+             E2 = row(2, ModeFrame | 3), E4 = row(4, ModeDwarf | 0x40),
+             E5 = row(5, ModeFrame | 4, P1, TablesAddress),
+             E6 = row(6, ModeFrame | 5), E7 = row(7, ModeFrame | 1);
+
+  // All the code can run: the entries of the input.
+  EXPECT_EQ(Image.getLiveRows({}), Rows({E0, E1, E2, E4, E5, E6, E7}));
+
+  // The entry before a dead one extends over the dead code.
+  EXPECT_EQ(Image.getLiveRows({1}), Rows({E0, E2, E4, E5, E6, E7}));
+  EXPECT_EQ(Image.getLiveRows({6}), Rows({E0, E1, E2, E4, E5, E7}));
+  // With its exception table and its personality routine.
+  EXPECT_EQ(Image.getLiveRows({4, 5}), Rows({E0, E1, E2, E6, E7}));
+
+  // The table starts where it started.
+  EXPECT_EQ(Image.getLiveRows({0}), Rows({none(0), E1, E2, E4, E5, E6, E7}));
+  EXPECT_EQ(Image.getLiveRows({0, 1}), Rows({none(0), E2, E4, E5, E6, E7}));
+
+  // An entry is dead if all its functions are.
+  EXPECT_EQ(Image.getLiveRows({2}), Rows({E0, E1, E2, E4, E5, E6, E7}));
+  EXPECT_EQ(Image.getLiveRows({3}), Rows({E0, E1, E2, E4, E5, E6, E7}));
+  EXPECT_EQ(Image.getLiveRows({2, 3}), Rows({E0, E1, E4, E5, E6, E7}));
+
+  // An entry that names an FDE is for the code of the FDE only: dead code
+  // after it has no unwind information, in one entry.
+  EXPECT_EQ(Image.getLiveRows({5}), Rows({E0, E1, E2, E4, none(5), E6, E7}));
+  EXPECT_EQ(Image.getLiveRows({5, 6}), Rows({E0, E1, E2, E4, none(5), E7}));
+  EXPECT_EQ(Image.getLiveRows({5, 6, 7}), Rows({E0, E1, E2, E4, none(5)}));
+  // The entry that names the FDE is dead like any other one.
+  EXPECT_EQ(Image.getLiveRows({4}), Rows({E0, E1, E2, E5, E6, E7}));
+
+  // The entries that are left are merged like a linker merges them.
+  EXPECT_EQ(Image.getLiveRows({1, 2, 3, 4, 5, 6}), Rows({E0}));
+  EXPECT_EQ(Image.getLiveRows({0, 1, 2, 3, 4, 5, 6, 7}), Rows({none(0)}));
+
+  // Code that is not the code of a function is not known to be dead.
+  Image.Functions[1]->setMaxSize(32);
+  EXPECT_EQ(Image.getLiveRows({0, 1, 2, 3, 4, 5, 6, 7}), Rows({none(0), E1}));
+  EXPECT_EQ(Image.getLiveRows({0, 1, 2, 3, 5, 6, 7}),
+            Rows({none(0), E1, E4, none(5)}));
+}
+
+TEST(MachOUnwindRewriter, LiveInputEntriesThatShareNothing) {
+  // An entry with an exception table or a personality routine stays an
+  // entry of its own, and so does the one after it; entries without unwind
+  // information are one. All entries but the last one have one encoding.
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7},
+                   {{UnwindImage::getAddress(0), ModeFrame, 0, 0},
+                    {UnwindImage::getAddress(1), ModeFrame, 0, TablesAddress},
+                    {UnwindImage::getAddress(2), ModeFrame, 0, 0},
+                    {UnwindImage::getAddress(3), ModeFrame, P1, 0},
+                    {UnwindImage::getAddress(4), ModeFrame, 0, 0},
+                    {UnwindImage::getAddress(5), ModeFrame, 0, 0},
+                    {UnwindImage::getAddress(6), ModeFrame | 1, 0, 0},
+                    {UnwindImage::getAddress(7), 0, 0, 0}},
+                   8);
+  ASSERT_TRUE(Image.IsValid);
+  EXPECT_EQ(Image.getLiveRows({}),
+            Rows({row(0, ModeFrame), row(1, ModeFrame, 0, TablesAddress),
+                  row(2, ModeFrame), row(3, ModeFrame, P1), row(4, ModeFrame),
+                  row(6, ModeFrame | 1), none(7)}));
+  EXPECT_EQ(Image.getLiveRows({6}),
+            Rows({row(0, ModeFrame), row(1, ModeFrame, 0, TablesAddress),
+                  row(2, ModeFrame), row(3, ModeFrame, P1), row(4, ModeFrame),
+                  none(7)}));
+  EXPECT_EQ(Image.getLiveRows({1, 2, 3}),
+            Rows({row(0, ModeFrame), row(6, ModeFrame | 1), none(7)}));
+  EXPECT_EQ(Image.getLiveRows({0, 1, 2, 3, 4, 5, 6}), Rows({none(0)}));
+
+  // An entry that starts inside a function is dead with the function.
+  ReuseImage Inside({0, 1, 2, 3, 4, 5, 6, 7},
+                    {{UnwindImage::getAddress(0), ModeFrame | 1, 0, 0},
+                     {UnwindImage::getAddress(1), ModeFrame | 2, 0, 0},
+                     {UnwindImage::getAddress(1) + 8, ModeFrame | 3, 0, 0},
+                     {UnwindImage::getAddress(2), ModeFrame | 4, 0, 0}},
+                    8);
+  ASSERT_TRUE(Inside.IsValid);
+  EXPECT_EQ(Inside.getLiveRows({1}),
+            Rows({row(0, ModeFrame | 1), row(2, ModeFrame | 4)}));
+  EXPECT_EQ(
+      Inside.getLiveRows({0, 2, 3, 4, 5, 6, 7}),
+      Rows({none(0), row(1, ModeFrame | 2), {64 + 8, ModeFrame | 3, 0, 0}}));
+  EXPECT_EQ(Inside.getLiveRows({0, 2, 3, 4, 5, 6}),
+            Rows({none(0),
+                  row(1, ModeFrame | 2),
+                  {64 + 8, ModeFrame | 3, 0, 0},
+                  row(2, ModeFrame | 4)}));
+}
+
+TEST(MachOUnwindRewriter, TableWithLiveInputEntries) {
+  // The table for new code has the given entries for the code of the input.
+  std::vector<CompactUnwindEntry> Entries;
+  for (unsigned I = 0; I < 8; ++I)
+    Entries.push_back({UnwindImage::getAddress(I), ModeFrame | (I + 1), 0, 0});
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries, 8);
+  ASSERT_TRUE(Image.IsValid);
+  const std::vector<CompactUnwindEntry> Live = Image.getLiveEntries({0, 2, 3});
+  const CompactUnwindEntry New = {0, ModeFrame | 3, 0, 0};
+  Expected<std::string> Table = Image.Unwind.buildUnwindInfo(
+      {{NewSegmentAddress, NewSegmentAddress + 20, New}}, NewSegmentAddress, {},
+      &Live);
+  ASSERT_TRUE(static_cast<bool>(Table)) << toString(Table.takeError());
+  MachOUnwindInfo Parsed;
+  ASSERT_FALSE(errorToBool(Parsed.parse(*Table, ImageBase)));
+  EXPECT_EQ(ReuseImage::getRows(Parsed.entries()),
+            Rows({none(0),
+                  row(1, ModeFrame | 2),
+                  row(4, ModeFrame | 5),
+                  row(5, ModeFrame | 6),
+                  row(6, ModeFrame | 7),
+                  row(7, ModeFrame | 8),
+                  none(8),
+                  {NewSegmentAddress - TextAddress, ModeFrame | 3, 0, 0}}));
+  EXPECT_EQ(Parsed.getEndAddress(), NewSegmentAddress + 20);
+}
+
+TEST(MachOUnwindRewriter, TableWithFewestBytes) {
+  // New code with 127 encodings that all pages have, and 80 encodings for
+  // two ranges each. A page that starts with the entries of the input
+  // reaches the first ranges of these 80 and not the second ones. The
+  // estimate has pages that are full: 80 of the ranges are in its first
+  // page and the encodings are in two pages. The table ends the first page
+  // before these ranges.
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, ReuseImage::getOwnEntries());
+  ASSERT_TRUE(Image.IsValid);
+  const std::vector<CompactUnwindEntry> Live = Image.getLiveEntries({});
+  std::vector<MachOUnwindRewriter::UnwindRange> Ranges;
+  uint64_t Address = NewSegmentAddress;
+  auto addRange = [&](uint32_t Encoding) {
+    Ranges.push_back({Address, Address + 16, {0, ModeFrame | Encoding, 0, 0}});
+    Address += 16;
+  };
+  for (uint32_t I = 0; I != 3 * 127; ++I)
+    addRange(0x100 + I % 127);
+  Address += 12 << 20;
+  for (uint32_t I = 0; I != 80; ++I)
+    addRange(0x200 + I);
+  Address += 8 << 20;
+  for (uint32_t I = 0; I != 80; ++I)
+    addRange(0x200 + I);
+  Expected<std::string> Table =
+      Image.Unwind.buildUnwindInfo(Ranges, NewSegmentAddress, {}, &Live);
+  ASSERT_TRUE(static_cast<bool>(Table)) << toString(Table.takeError());
+  Expected<std::string> Estimate = Image.Unwind.buildUnwindInfo(
+      Ranges, NewSegmentAddress, {}, &Live, /*IsEstimate=*/true);
+  ASSERT_TRUE(static_cast<bool>(Estimate)) << toString(Estimate.takeError());
+  // 80 entries and 80 encodings in the first page, and a regular page of
+  // 80 entries, in place of a compressed page of 160 entries.
+  EXPECT_EQ(Estimate->size(), Table->size() + 80 * 4 + 80 * 4 + (8 + 80 * 8) -
+                                  (12 + 160 * 4 + 80 * 4));
+  // The two tables say the same.
+  MachOUnwindInfo Parsed, ParsedEstimate;
+  ASSERT_FALSE(errorToBool(Parsed.parse(*Table, ImageBase)));
+  ASSERT_FALSE(errorToBool(ParsedEstimate.parse(*Estimate, ImageBase)));
+  EXPECT_EQ(Parsed.getEndAddress(), Address);
+  EXPECT_EQ(ParsedEstimate.getEndAddress(), Address);
+  EXPECT_EQ(ReuseImage::getRows(Parsed.entries()),
+            ReuseImage::getRows(ParsedEstimate.entries()));
+  EXPECT_GE(Parsed.entries().size(), 3u * 127 + 160);
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetSizes) {
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, ReuseImage::getOwnEntries());
+  ASSERT_TRUE(Image.IsValid);
+  const DeadCode Dead;
+  TableBudget Keep(Image.Unwind, NewSegmentAddress);
+  TableBudget Reuse(Image.Unwind, NewSegmentAddress, &Dead);
+  ASSERT_EQ(Reuse.getNumFunctions(), 8u);
+  EXPECT_EQ(Image.getIndices(Reuse.getFunctions()),
+            Indices({0, 1, 2, 3, 4, 5, 6, 7}));
+
+  // The table for new code and the entries of the input that are left. The
+  // first function has its entry in both tables: the first entry of the
+  // input stays, without unwind information.
+  Indices Emitted;
+  for (unsigned N = 0; N <= 8; ++N) {
+    const std::vector<CompactUnwindEntry> Live = Image.getLiveEntries(Emitted);
+    EXPECT_EQ(Reuse.getSize(N),
+              Image.getExpectedSize(Emitted, NewSegmentAddress, &Live))
+        << N;
+    EXPECT_EQ(Reuse.getNumReused(N), N);
+    Emitted.push_back(N);
+  }
+  // 24 bytes more than the table that keeps the entries of the input has
+  // for the same entries.
+  EXPECT_EQ(Reuse.getSize(0), Keep.getSize(0) + 24);
+  EXPECT_EQ(Reuse.getSize(1), Keep.getSize(1) + 24);
+  // The new code of every other function takes the room of its entry.
+  for (unsigned N = 2; N <= 8; ++N) {
+    EXPECT_EQ(Reuse.getSize(N), Reuse.getSize(1)) << N;
+    EXPECT_EQ(Keep.getSize(N), Keep.getSize(1) + 4 * (N - 1)) << N;
+  }
+  EXPECT_EQ(Keep.getNumReused(8), 0u);
+
+  // The size of the code of the input does not matter for the pages: the
+  // new code is as far apart as the bounds of its sizes say.
+  Image.Functions[1]->setSize(uint64_t(1) << 24);
+  TableBudget Large(Image.Unwind, NewSegmentAddress, &Dead);
+  EXPECT_EQ(Large.getSize(2), Reuse.getSize(2));
+  EXPECT_EQ(TableBudget(Image.Unwind, NewSegmentAddress).getSize(2),
+            Keep.getSize(2) + 16);
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetLargeCode) {
+  // 24 bytes more for every 16 MB of new code: a page more is its header
+  // and its entry of the index.
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, ReuseImage::getOwnEntries());
+  ASSERT_TRUE(Image.IsValid);
+  const std::vector<CompactUnwindEntry> Live = Image.getLiveEntries({0, 1});
+  const CompactUnwindEntry Entry =
+      Image.Unwind.getFunctionEntries().lookup(Image.Functions[0]);
+  auto getSize = [&](uint64_t CodeSize, bool BuiltForSize) {
+    std::vector<
+        std::pair<const BinaryFunction *, MachOUnwindRewriter::UnwindRange>>
+        Ranges;
+    Ranges.push_back({Image.Functions[0], {0, CodeSize, Entry}});
+    return Image.Unwind.estimateUnwindInfoSize(
+        Ranges, [](const BinaryFunction &) { return true; }, NewSegmentAddress,
+        BuiltForSize ? &Live : nullptr);
+  };
+  const uint64_t Piece = uint64_t(1) << 24;
+  EXPECT_EQ(getSize(2 * Piece, true), getSize(Piece - 4, true) + 2 * 24);
+  EXPECT_EQ(getSize(3 * Piece - 4, true), getSize(Piece - 4, true) + 2 * 24);
+  EXPECT_EQ(getSize(2 * Piece, false), getSize(Piece - 4, false) + 2 * 16);
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetDeadCode) {
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, ReuseImage::getOwnEntries());
+  ASSERT_TRUE(Image.IsValid);
+  auto getNumReused = [&](const DeadCode &Dead,
+                          uint64_t Segment = NewSegmentAddress) {
+    return TableBudget(Image.Unwind, Segment, &Dead).getNumReused(8);
+  };
+  auto getReused = [&](const DeadCode &Dead, unsigned I,
+                       uint64_t Segment = NewSegmentAddress) {
+    // The table for the function alone leaves out its entry or does not.
+    Image.Functions[I]->setExecutionCount(1000);
+    const size_t Num =
+        TableBudget(Image.Unwind, Segment, &Dead).getNumReused(1);
+    Image.Functions[I]->setExecutionCount(0);
+    return Num;
+  };
+  EXPECT_EQ(getNumReused(DeadCode()), 8u);
+
+  // Code that can be entered at another address than its start is not dead.
+  DeadCode Entered;
+  Entered.EnteredInside = Image.getSet({2, 5});
+  EXPECT_EQ(getNumReused(Entered), 6u);
+  EXPECT_EQ(getReused(Entered, 2), 0u);
+  EXPECT_EQ(getReused(Entered, 3), 1u);
+  {
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, &Entered);
+    const std::vector<CompactUnwindEntry> Live =
+        Image.getLiveEntries({0, 1, 3, 4, 6, 7});
+    EXPECT_EQ(Budget.getSize(8),
+              Image.getExpectedSize({0, 1, 2, 3, 4, 5, 6, 7}, NewSegmentAddress,
+                                    &Live));
+  }
+
+  // Code of a function that is not emitted is not dead.
+  Image.Functions[4]->setIgnored();
+  EXPECT_EQ(getNumReused(DeadCode()), 7u);
+
+  // A branch at the start of the function has to reach the new code. The
+  // new code of the first function starts the new segment.
+  constexpr uint64_t Reach = 0x7fffffc;
+  const uint64_t Far0 = UnwindImage::getAddress(0) + Reach;
+  EXPECT_EQ(getReused(DeadCode(), 0, Far0), 1u);
+  EXPECT_EQ(getReused(DeadCode(), 0, Far0 + 4), 0u);
+  // After what is before the new code of the functions.
+  DeadCode Front;
+  Front.MaxFrontBytes = 6;
+  EXPECT_EQ(getReused(Front, 0, Far0 - 8), 1u);
+  EXPECT_EQ(getReused(Front, 0, Far0 - 4), 0u);
+  // The new code of a function is after the new code of the functions before
+  // it, which has the size of getMaxNewCodeSize() at most.
+  Image.Functions[0]->setMaxAlignmentBytes(5);
+  const uint64_t Size0 =
+      alignTo(FarStubSafety::getMaxNewCodeSize(*Image.Functions[0]), 4);
+  const uint64_t Size1 =
+      alignTo(FarStubSafety::getMaxNewCodeSize(*Image.Functions[1]), 4);
+  ASSERT_GT(Size0, 64u);
+  ASSERT_NE(Size0, FarStubSafety::getMaxNewCodeSize(*Image.Functions[0]));
+  const uint64_t Far2 = UnwindImage::getAddress(2) + Reach - Size0 - Size1;
+  EXPECT_EQ(getReused(DeadCode(), 2, Far2), 1u);
+  EXPECT_EQ(getReused(DeadCode(), 2, Far2 + 4), 0u);
+  EXPECT_EQ(getNumReused(DeadCode(), Far2), 3u);
+  // A function that is not emitted has no new code.
+  const uint64_t Far5 =
+      UnwindImage::getAddress(5) + Reach - Size0 - Size1 -
+      alignTo(FarStubSafety::getMaxNewCodeSize(*Image.Functions[2]), 4) -
+      alignTo(FarStubSafety::getMaxNewCodeSize(*Image.Functions[3]), 4);
+  EXPECT_EQ(getReused(DeadCode(), 5, Far5), 1u);
+  EXPECT_EQ(getReused(DeadCode(), 5, Far5 + 4), 0u);
+
+  // The sizes bound the address of new code that is after the code of the
+  // input.
+  EXPECT_EQ(getNumReused(DeadCode(), UnwindImage::getAddress(8)), 7u);
+  EXPECT_EQ(getNumReused(DeadCode(), UnwindImage::getAddress(3)), 3u);
+
+  // The main fragments of the functions of the first section start the new
+  // segment, unless the hottest functions are the last ones.
+  Image.Functions[6]->setCodeSectionName(".text.other");
+  EXPECT_EQ(getNumReused(DeadCode()), 6u);
+  opts::HotFunctionsAtEnd = true;
+  EXPECT_EQ(getNumReused(DeadCode()), 0u);
+  opts::HotFunctionsAtEnd = false;
+  // The bound of the size of the new code is one of code whose blocks are
+  // not aligned.
+  Image.Image.getBC().AlignBlocks = true;
+  EXPECT_EQ(getNumReused(DeadCode()), 0u);
+  Image.Image.getBC().AlignBlocks = false;
+  Image.Image.getBC().PreserveBlocksAlignment = true;
+  EXPECT_EQ(getNumReused(DeadCode()), 0u);
+  Image.Image.getBC().PreserveBlocksAlignment = false;
+  EXPECT_EQ(getNumReused(DeadCode()), 6u);
+
+  // A function without an entry of its own in the unwind information that
+  // can be emitted keeps the entry of its code.
+  Image.Unwind.forgetFunction(*Image.Functions[1]);
+  EXPECT_EQ(getNumReused(DeadCode()), 5u);
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFit) {
+  // The new code of a function whose code in the input can be entered
+  // inside needs room; the new code of the other ones takes the room of
+  // their entries. The other ones come first.
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, ReuseImage::getOwnEntries());
+  ASSERT_TRUE(Image.IsValid);
+  DeadCode Dead;
+  Dead.EnteredInside = Image.getSet({0, 1, 2, 3});
+  const uint64_t Size0 =
+      TableBudget(Image.Unwind, NewSegmentAddress, &Dead).getSize(0);
+  {
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+    EXPECT_EQ(Budget.getSize(8), Size0 + 8 + 16);
+    EXPECT_EQ(Budget.fit(Size0 + 8 + 8), 6u);
+    EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
+              Indices({4, 5, 6, 7, 0, 1, 2, 3}));
+    // The sizes are those of the new order.
+    EXPECT_EQ(Budget.getSize(4), Size0 + 8);
+    EXPECT_EQ(Budget.getSize(6), Size0 + 8 + 8);
+    EXPECT_EQ(Budget.getSize(7), Size0 + 8 + 12);
+    EXPECT_EQ(Budget.getNumReused(6), 4u);
+    EXPECT_EQ(Budget.getNumReused(3), 3u);
+
+    // The table that keeps the entries of the input has no room for more
+    // than two functions in as many bytes.
+    TableBudget Keep(Image.Unwind, NewSegmentAddress);
+    EXPECT_EQ(Keep.fit(Keep.getSize(0) + 8 + 8), 2u);
+  }
+  {
+    // As many as have room, and as few as do not.
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+    EXPECT_EQ(Budget.fit(Size0 + 8 + 15), 7u);
+    TableBudget Exact(Image.Unwind, NewSegmentAddress, &Dead);
+    EXPECT_EQ(Exact.fit(Size0 + 8 + 12), 7u);
+    TableBudget Small(Image.Unwind, NewSegmentAddress, &Dead);
+    EXPECT_EQ(Small.fit(Size0 + 8), 4u);
+    TableBudget None(Image.Unwind, NewSegmentAddress, &Dead);
+    EXPECT_EQ(None.fit(Size0 + 7), 0u);
+  }
+
+  // Of the functions whose new code needs room, the ones that execute most
+  // come first.
+  Image.Functions[1]->setExecutionCount(100);
+  Image.Functions[2]->setExecutionCount(50);
+  {
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+    EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
+              Indices({1, 2, 0, 3, 4, 5, 6, 7}));
+    EXPECT_EQ(Budget.fit(Size0 + 8 + 8), 6u);
+    EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
+              Indices({4, 5, 6, 7, 1, 2, 0, 3}));
+    EXPECT_EQ(Budget.getGain(6),
+              std::make_pair(uint64_t(150), uint64_t(6 * 20)));
+    EXPECT_EQ(Budget.getGain(4), std::make_pair(uint64_t(0), uint64_t(80)));
+  }
+  {
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+    EXPECT_EQ(Budget.fit(Size0 + 8 + 4), 5u);
+    EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
+              Indices({4, 5, 6, 7, 1, 2, 0, 3}));
+  }
+  {
+    // A function that executes and has no room.
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+    EXPECT_EQ(Budget.fit(Size0 + 8), 4u);
+    EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
+              Indices({4, 5, 6, 7, 1, 2, 0, 3}));
+  }
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitOfSharedEntries) {
+  // The functions 1 and 2 have one entry, and their new code has one if
+  // nothing is emitted between them: the function 3 is. Its new code makes
+  // the table larger although its entry is left out.
+  const unsigned Encodings[16] = {9,  1, 1, 2, 3, 4, 5, 6,
+                                  10, 9, 1, 2, 3, 4, 5, 6};
+  std::vector<CompactUnwindEntry> Entries;
+  for (unsigned I = 0; I < 16; ++I)
+    if (I != 2)
+      Entries.push_back(
+          {UnwindImage::getAddress(I), ModeFrame | Encodings[I], 0, 0});
+  ReuseImage Image({1, 3, 2, 4, 5, 6, 7, 0}, Entries);
+  ASSERT_TRUE(Image.IsValid);
+  DeadCode Dead;
+  Dead.EnteredInside = Image.getSet({0});
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+  const uint64_t Size0 = Budget.getSize(0);
+  EXPECT_EQ(Budget.getSize(8), Size0 + 8 + 8);
+  EXPECT_EQ(Budget.fit(Size0 + 8), 6u);
+  EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
+            Indices({1, 2, 4, 5, 6, 7, 3, 0}));
+  EXPECT_EQ(Budget.getSize(6), Size0 + 8);
+  EXPECT_EQ(Budget.getSize(7), Size0 + 8 + 4);
+  // The entry of the functions 1 and 2 is left out when both are emitted.
+  EXPECT_EQ(Budget.getNumReused(1), 0u);
+  EXPECT_EQ(Budget.getNumReused(2), 2u);
+  EXPECT_EQ(Budget.getNumReused(7), 7u);
+
+  // The table for the function 1 without the function 2 is larger than the one
+  // for both: all the functions that need no room are considered together.
+  ReuseImage Later({4, 5, 6, 1, 3, 2, 7, 0}, Entries);
+  ASSERT_TRUE(Later.IsValid);
+  DeadCode LaterDead;
+  LaterDead.EnteredInside = Later.getSet({0});
+  TableBudget LaterBudget(Later.Unwind, NewSegmentAddress, &LaterDead);
+  EXPECT_EQ(LaterBudget.fit(Size0 + 8), 6u);
+  EXPECT_EQ(Later.getIndices(LaterBudget.getFunctions()),
+            Indices({4, 5, 6, 1, 2, 7, 3, 0}));
+  EXPECT_EQ(LaterBudget.getSize(4), Size0 + 8 + 4);
+  EXPECT_EQ(LaterBudget.getSize(6), Size0 + 8);
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitAfterOtherEntries) {
+  // The function 1 has DWARF unwind information and is not emitted. The
+  // entry of the function 2 after it stays, without unwind information,
+  // and so does the first entry of the table: the new code of the functions
+  // 0 and 2 needs room. The function 3 has an exception table, which the
+  // table of the output has for its new code only.
+  std::vector<CompactUnwindEntry> Entries = ReuseImage::getOwnEntries();
+  Entries[1].Encoding = ModeDwarf | 0x40;
+  Entries[3].Personality = P1;
+  Entries[3].LSDA = TablesAddress;
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries);
+  ASSERT_TRUE(Image.IsValid);
+  Image.Functions[1]->setIgnored();
+  const DeadCode Dead;
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+  ASSERT_EQ(Budget.getNumFunctions(), 7u);
+  const uint64_t Size0 = Budget.getSize(0);
+  EXPECT_EQ(Budget.getSize(7), Size0 + 8 + 8);
+  EXPECT_EQ(Budget.fit(Size0 + 8), 5u);
+  EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
+            Indices({3, 4, 5, 6, 7, 0, 2}));
+  EXPECT_EQ(Budget.getSize(5), Size0 + 8);
+  EXPECT_EQ(Budget.getSize(6), Size0 + 8 + 4);
+  EXPECT_EQ(Budget.getNumReused(7), 7u);
+
+  TableBudget Keep(Image.Unwind, NewSegmentAddress);
+  EXPECT_EQ(Keep.getSize(0) + 24, Size0);
+  EXPECT_EQ(Keep.fit(Keep.getSize(0) + 8), 0u);
+}
+
+/// Check the order of the functions of a budget for \p Image that leaves
+/// out entries, and how many of them a table has room for that is \p Room
+/// bytes larger than the one for no new code.
+void checkReuseFit(ReuseImage &Image, const DeadCode &Dead, uint64_t Room,
+                   size_t NumFit, const Indices &Order) {
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+  const uint64_t Capacity = Budget.getSize(0) + Room;
+  ASSERT_GT(Budget.getSize(Budget.getNumFunctions()), Capacity);
+  EXPECT_EQ(Budget.fit(Capacity), NumFit);
+  EXPECT_EQ(Image.getIndices(Budget.getFunctions()), Order);
+  EXPECT_EQ(Budget.getSize(NumFit), Capacity);
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitNextToOtherBytes) {
+  // The entry of the function 1 describes bytes that are not code of a
+  // function: it stays. It extends over the code of the function 2, which
+  // is unwound the same way, whether that code is dead or not: the new code
+  // of the function 2 needs room.
+  std::vector<CompactUnwindEntry> Entries = ReuseImage::getOwnEntries();
+  Entries[2].Encoding = Entries[1].Encoding;
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries);
+  ASSERT_TRUE(Image.IsValid);
+  Image.Functions[1]->setMaxSize(32);
+  Image.Functions[1]->setIgnored();
+  checkReuseFit(Image, DeadCode(), 8, 5, {3, 4, 5, 6, 7, 0, 2});
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitOfAnFDE) {
+  // The function 3 has DWARF unwind information in the input. If its code
+  // can run and the code after it cannot, that code needs an entry without
+  // unwind information: the new code of the function 3 makes the table
+  // smaller by two entries. It is between the new code of two functions
+  // that are unwound the same way, which need two entries that way. The
+  // table without the entry of the FDE is without its encoding as well.
+  std::vector<CompactUnwindEntry> Entries = ReuseImage::getOwnEntries();
+  Entries[3].Encoding = ModeDwarf | 0x40;
+  Entries[4].Encoding = Entries[2].Encoding;
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries);
+  ASSERT_TRUE(Image.IsValid);
+  Image.setEntry(3, ModeFrame | 4);
+  checkReuseFit(Image, DeadCode(), 4, 7, {1, 2, 3, 4, 5, 6, 7, 0});
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitBetweenLiveEntries) {
+  // The code of the functions 1 and 3 can run and is unwound the same way.
+  // One entry describes both if the code of the function 2 between them is
+  // dead: its new code makes the table smaller by two entries and needs
+  // one. The new code of the functions 1 and 3 needs room; they execute
+  // most.
+  std::vector<CompactUnwindEntry> Entries = ReuseImage::getOwnEntries();
+  Entries[3].Encoding = Entries[1].Encoding;
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries);
+  ASSERT_TRUE(Image.IsValid);
+  DeadCode Dead;
+  Dead.EnteredInside = Image.getSet({1, 3});
+  Image.Functions[1]->setExecutionCount(100);
+  Image.Functions[3]->setExecutionCount(50);
+  checkReuseFit(Image, Dead, 12, 7, {2, 4, 5, 6, 7, 1, 3, 0});
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitOfFirstEntry) {
+  // The first entry stays. Without the code of the function 0 it has no
+  // exception table, which the new code needs: 8 bytes less and 12 more.
+  std::vector<CompactUnwindEntry> Entries = ReuseImage::getOwnEntries();
+  Entries[0].Personality = P1;
+  Entries[0].LSDA = TablesAddress;
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries);
+  ASSERT_TRUE(Image.IsValid);
+  checkReuseFit(Image, DeadCode(), 8, 7, {1, 2, 3, 4, 5, 6, 7, 0});
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitWithoutOtherNewCode) {
+  // The code of the functions 1 and 2 can run. The new code of the function
+  // 2 is between the new code of the functions 1 and 3, which are unwound
+  // the same way: it needs two entries. Without it, the new code of the
+  // function 1 needs none.
+  std::vector<CompactUnwindEntry> Entries = ReuseImage::getOwnEntries();
+  Entries[3].Encoding = Entries[1].Encoding;
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries);
+  ASSERT_TRUE(Image.IsValid);
+  DeadCode Dead;
+  Dead.EnteredInside = Image.getSet({1, 2});
+  checkReuseFit(Image, Dead, 8, 6, {1, 3, 4, 5, 6, 7, 0, 2});
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitOfSharedNewEntry) {
+  // The functions 0 and 1 have the first entry, and the code of the
+  // function 1 can run: the entry stays whether the code of the function 0
+  // is dead or not. The new code of the function 0 follows that of the
+  // function 1 and shares its entry, which needs room. So does the entry of
+  // the new code of the function 7, for less code. The new code of the
+  // functions 2 and 3 shares an entry too, which the dead code of the
+  // function 2 makes room for.
+  std::vector<CompactUnwindEntry> Entries = ReuseImage::getOwnEntries();
+  Entries.erase(Entries.begin() + 1);
+  Entries[2].Encoding = Entries[1].Encoding;
+  ReuseImage Image({2, 3, 4, 5, 6, 7, 1, 0}, Entries);
+  ASSERT_TRUE(Image.IsValid);
+  DeadCode Dead;
+  Dead.EnteredInside = Image.getSet({1, 3, 7});
+  checkReuseFit(Image, Dead, 16, 7, {2, 3, 4, 5, 6, 1, 0, 7});
+  // Without room for either entry the functions are the same in both
+  // orders.
+  checkReuseFit(Image, Dead, 12, 5, {2, 3, 4, 5, 6, 1, 0, 7});
+
+  // Unless the function 7 is the one that executes.
+  Image.Functions[7]->setExecutionCount(100);
+  checkReuseFit(Image, Dead, 16, 6, {2, 3, 4, 5, 6, 7, 1, 0});
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitOfLiveEntry) {
+  // The code of the function 3 can run. Its entry, which has an exception
+  // table, stays whatever is emitted: the new code of the function needs
+  // room for an entry and an exception table.
+  std::vector<CompactUnwindEntry> Entries = ReuseImage::getOwnEntries();
+  Entries[3].Personality = P1;
+  Entries[3].LSDA = TablesAddress;
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries);
+  ASSERT_TRUE(Image.IsValid);
+  DeadCode Dead;
+  Dead.EnteredInside = Image.getSet({3});
+  checkReuseFit(Image, Dead, 8, 6, {1, 2, 4, 5, 6, 7, 0, 3});
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitOfDeadSharedEntry) {
+  // The functions 1 and 2 have one entry. The new code of the function 2
+  // is between the new code of the functions 3 and 5, which are unwound
+  // the same way: it needs two entries, and is skipped. From then on
+  // the entry of the functions 1 and 2 stays, and the new code of the
+  // function 1 needs room as well.
+  std::vector<CompactUnwindEntry> Entries = ReuseImage::getOwnEntries();
+  Entries[5].Encoding = Entries[3].Encoding;
+  Entries.erase(Entries.begin() + 2);
+  DeadCode Dead;
+  {
+    ReuseImage Image({1, 3, 2, 5, 4, 6, 7, 0}, Entries);
+    ASSERT_TRUE(Image.IsValid);
+    Dead.EnteredInside = Image.getSet({0});
+    checkReuseFit(Image, Dead, 4, 5, {3, 5, 4, 6, 7, 1, 2, 0});
+  }
+  {
+    // The same if the function 1 is the one between them and its turn is
+    // after that of the function 2.
+    ReuseImage Image({3, 1, 5, 4, 2, 6, 7, 0}, Entries);
+    ASSERT_TRUE(Image.IsValid);
+    Dead.EnteredInside = Image.getSet({0});
+    checkReuseFit(Image, Dead, 4, 5, {3, 5, 4, 6, 7, 1, 2, 0});
+  }
+  {
+    // And if the new code of the functions 6 and 7, whose code can run,
+    // shares an entry that needs room: the table has that room only without
+    // the new code of the function 2.
+    Entries[6].Encoding = Entries[5].Encoding;
+    ReuseImage Image({3, 1, 5, 4, 2, 6, 7, 0}, Entries);
+    ASSERT_TRUE(Image.IsValid);
+    Dead.EnteredInside = Image.getSet({0, 6, 7});
+    checkReuseFit(Image, Dead, 8, 5, {3, 5, 4, 6, 7, 1, 2, 0});
+  }
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitAfterCodeThatLeft) {
+  // The code of the functions 2 and 3 can run. The new code of the function
+  // 2 is between the new code of the functions 1 and 3, which are unwound
+  // the same way, and is skipped first. The new code of the function 3
+  // then shares the entry of the function 1, whose dead code makes room for
+  // it.
+  std::vector<CompactUnwindEntry> Entries = ReuseImage::getOwnEntries();
+  Entries[3].Encoding = Entries[1].Encoding;
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries);
+  ASSERT_TRUE(Image.IsValid);
+  DeadCode Dead;
+  Dead.EnteredInside = Image.getSet({2, 3});
+  Image.Functions[1]->setExecutionCount(300);
+  Image.Functions[3]->setExecutionCount(200);
+  Image.Functions[2]->setExecutionCount(100);
+  checkReuseFit(Image, Dead, 8, 6, {1, 3, 4, 5, 6, 7, 2, 0});
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitWithoutRoomForNoFunction) {
+  // The functions 1, 3, 5 and 7 are unwound the same way and have an entry
+  // each. Their new code has one entry if the functions between them are
+  // skipped, and the table for it is smaller than the one for no function,
+  // which has no entry that ends the code of the input. A table with room
+  // for the smaller one only has room for them.
+  std::vector<CompactUnwindEntry> Entries = ReuseImage::getOwnEntries();
+  for (const unsigned I : {3, 5, 7})
+    Entries[I].Encoding = Entries[1].Encoding;
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries);
+  ASSERT_TRUE(Image.IsValid);
+  const DeadCode Dead;
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+  const uint64_t Size0 = Budget.getSize(0);
+  ASSERT_GT(Budget.getSize(8), Size0);
+  EXPECT_EQ(Budget.fit(Size0 - 4), 4u);
+  EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
+            Indices({1, 3, 5, 7, 0, 2, 4, 6}));
+  EXPECT_EQ(Budget.getSize(4), Size0 - 4);
+
+  // No room for any of these tables.
+  TableBudget Small(Image.Unwind, NewSegmentAddress, &Dead);
+  EXPECT_EQ(Small.fit(Size0 - 8), 0u);
+  EXPECT_GT(Small.getSize(0), Size0 - 8);
+}
+
+/// The ranges of the new code of the functions \p Emitted of \p Image, one
+/// after the other, as a budget that leaves out entries has them: each is
+/// as large as the bound of the size of the new code of its function, and
+/// \p After more bytes follow the code of the function \p Before.
+std::vector<std::pair<const BinaryFunction *, MachOUnwindRewriter::UnwindRange>>
+getBoundedRanges(ReuseImage &Image, ArrayRef<unsigned> Emitted,
+                 unsigned Before = UINT_MAX, uint64_t After = 0) {
+  std::vector<
+      std::pair<const BinaryFunction *, MachOUnwindRewriter::UnwindRange>>
+      Ranges;
+  for (const unsigned I : Emitted) {
+    const BinaryFunction *Function = Image.Functions[I];
+    const uint64_t Size =
+        alignTo(FarStubSafety::getMaxNewCodeSize(*Function), 4) +
+        (I == Before ? After : 0);
+    Ranges.push_back(
+        {Function,
+         {0, Size, Image.Unwind.getFunctionEntries().lookup(Function)}});
+  }
+  return Ranges;
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetAfterCodeWithoutUnwindInfo) {
+  // The function 0 has no unwind description: its new code, which is
+  // emitted first, has no entry in the table. The entries of the new code
+  // of the other functions start after the bound of its size.
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, ReuseImage::getOwnEntries());
+  ASSERT_TRUE(Image.IsValid);
+  Image.Unwind.forgetFunction(*Image.Functions[0]);
+  Image.Functions[0]->setMaxAlignmentBytes(32768);
+  // No code of the input is dead: the table keeps every entry of the input.
+  DeadCode Dead;
+  Dead.EnteredInside = Image.getSet({0, 1, 2, 3, 4, 5, 6, 7});
+  const std::vector<CompactUnwindEntry> Live = Image.getLiveEntries({});
+  const uint64_t FrontSize =
+      alignTo(FarStubSafety::getMaxNewCodeSize(*Image.Functions[0]), 4);
+  // The new segment starts 8 KiB before the end of the 16 MiB that a
+  // compressed page can describe from the first entry of the input on. The
+  // code of the function 0 is larger: the entries of the new code are on a
+  // page of their own, which is 24 bytes with its entry of the index.
+  ASSERT_GT(FrontSize, 8192u);
+  const uint64_t Segment =
+      UnwindImage::getAddress(0) + (uint64_t(1) << 24) - 8192;
+  const auto Ranges = getBoundedRanges(Image, {1, 2, 3, 4, 5, 6, 7});
+  auto getSize = [&](uint64_t Address) {
+    return Image.Unwind.estimateUnwindInfoSize(
+        Ranges, [](const BinaryFunction &) { return true; }, Address, &Live);
+  };
+  ASSERT_EQ(getSize(Segment + FrontSize), getSize(Segment) + 24);
+  TableBudget Budget(Image.Unwind, Segment, &Dead);
+  ASSERT_EQ(Budget.getNumFunctions(), 7u);
+  EXPECT_EQ(Budget.getSize(7), getSize(Segment + FrontSize));
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetAroundCodeWithoutUnwindInfo) {
+  // The function 64 of 128 has no unwind description. Its new code is
+  // emitted between the code of the functions 63 and 65 and has no entry in
+  // the table: the entries of the new code after it are farther from the
+  // ones before it by the bound of its size, as if the code of the function
+  // 63 were that much larger.
+  constexpr unsigned NumFunctions = 128;
+  constexpr unsigned WithoutEntry = 64;
+  Indices Order, WithEntry;
+  std::vector<CompactUnwindEntry> Entries;
+  for (unsigned I = 0; I < NumFunctions; ++I) {
+    Order.push_back(I);
+    if (I != WithoutEntry)
+      WithEntry.push_back(I);
+    Entries.push_back(
+        {UnwindImage::getAddress(I), ModeFrame | (1 + I % 3), 0, 0});
+  }
+  ReuseImage Image(Order, Entries, NumFunctions, NumFunctions);
+  ASSERT_TRUE(Image.IsValid);
+  Image.Unwind.forgetFunction(*Image.Functions[WithoutEntry]);
+  // No code of the input is dead, and the new code of every function can be
+  // 64 KiB larger than the code of the input.
+  DeadCode Dead;
+  Dead.EnteredInside = Image.getSet(Order);
+  for (BinaryFunction *Function : Image.Functions) {
+    Function->setMaxAlignmentBytes(UINT16_MAX);
+    Function->setMaxColdAlignmentBytes(UINT16_MAX);
+  }
+  const std::vector<CompactUnwindEntry> Live = Image.getLiveEntries({});
+  const uint64_t Size = alignTo(
+      FarStubSafety::getMaxNewCodeSize(*Image.Functions[WithoutEntry]), 4);
+  const uint64_t Segment =
+      UnwindImage::getAddress(0) + (uint64_t(1) << 24) - 262144;
+  auto getSize = [&](uint64_t After) {
+    return Image.Unwind.estimateUnwindInfoSize(
+        getBoundedRanges(Image, WithEntry, WithoutEntry - 1, After),
+        [](const BinaryFunction &) { return true; }, Segment, &Live);
+  };
+  // With that code between them, the entries of the new code need one more
+  // page: 24 bytes with its entry of the index.
+  ASSERT_EQ(getSize(Size), getSize(0) + 24);
+  TableBudget Budget(Image.Unwind, Segment, &Dead);
+  ASSERT_EQ(Budget.getNumFunctions(), NumFunctions - 1);
+  EXPECT_EQ(Budget.getSize(NumFunctions - 1), getSize(Size));
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetFitOfEqualProfiles) {
+  // No function has an execution count, so the two orders of fit() have the
+  // same profile in the functions that fit. In one order two functions fit,
+  // with 108 bytes of code; in the other one three, with 136 bytes: that
+  // order is the one to choose.
+  const unsigned Encodings[8] = {1, 1, 1, 2, 1, 1, 3, 2};
+  const unsigned Sizes[8] = {48, 36, 20, 52, 52, 40, 56, 28};
+  std::vector<CompactUnwindEntry> Entries;
+  for (unsigned I = 0; I < 8; ++I)
+    Entries.push_back(
+        {UnwindImage::getAddress(I), ModeFrame | Encodings[I], 0, 0});
+  ReuseImage Image({0, 4, 6, 3, 2, 5, 7, 1}, Entries, 8, 8);
+  ASSERT_TRUE(Image.IsValid);
+  for (unsigned I = 0; I < 8; ++I)
+    Image.Functions[I]->setSize(Sizes[I]);
+  DeadCode Dead;
+  Dead.EnteredInside = Image.getSet({2, 4, 5});
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+  ASSERT_GT(Budget.getSize(8), 124u);
+  EXPECT_EQ(Budget.fit(124), 3u);
+  EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
+            Indices({6, 3, 7, 0, 4, 2, 5, 1}));
+  EXPECT_EQ(Budget.getGain(3),
+            std::make_pair(uint64_t(0), uint64_t(56 + 52 + 28)));
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetCounts) {
+  // The function 5 has code in two entries: it is one function whose
+  // entries the table leaves out.
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7},
+                   {{UnwindImage::getAddress(0), ModeFrame | 1, 0, 0},
+                    {UnwindImage::getAddress(3), ModeFrame | 4, 0, 0},
+                    {UnwindImage::getAddress(5) + 32, ModeFrame | 5, 0, 0}},
+                   8);
+  ASSERT_TRUE(Image.IsValid);
+  const DeadCode Dead;
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+  EXPECT_EQ(Budget.getNumReused(8), 8u);
+  EXPECT_EQ(Budget.getDeadIfEmitted(), Image.getSet({0, 1, 2, 3, 4, 5, 6, 7}));
+
+  // What new code is worth: the execution counts, which do not wrap around,
+  // then the size of the code.
+  Image.Functions[0]->setExecutionCount(UINT64_MAX - 2);
+  Image.Functions[1]->setExecutionCount(10);
+  TableBudget Counted(Image.Unwind, NewSegmentAddress, &Dead);
+  EXPECT_EQ(Counted.getGain(1), std::make_pair(UINT64_MAX - 2, uint64_t(20)));
+  EXPECT_EQ(Counted.getGain(2), std::make_pair(UINT64_MAX, uint64_t(40)));
+  EXPECT_EQ(Counted.getGain(8), std::make_pair(UINT64_MAX, uint64_t(160)));
+}
+
+TEST(MachOUnwindRewriter, ReuseBudgetPages) {
+  // Eight entries that have an encoding each take 8 bytes in a page of any
+  // kind. A compressed page has the larger header: it is the page of the
+  // table that keeps the entries of the input, and not of the one that is
+  // built for its size.
+  std::vector<CompactUnwindEntry> Entries;
+  for (unsigned I = 0; I < 8; ++I)
+    Entries.push_back({UnwindImage::getAddress(I), ModeFrame | (I + 1), 0, 0});
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries, 8);
+  ASSERT_TRUE(Image.IsValid);
+  const DeadCode Dead;
+  EXPECT_EQ(TableBudget(Image.Unwind, NewSegmentAddress).getSize(0),
+            28u + 2 * 12 + (12 + 8 * 8));
+  EXPECT_EQ(TableBudget(Image.Unwind, NewSegmentAddress, &Dead).getSize(0),
+            28 + 2 * 12 + (8 + 8 * 8) + 24u);
+}
+
+TEST(MachOUnwindRewriter, InputCodeIsDead) {
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, ReuseImage::getOwnEntries());
+  ASSERT_TRUE(Image.IsValid);
+  BinaryFunction &Function = *Image.Functions[2];
+  const BinaryFunction &Entered = *Image.Functions[3];
+  // The table keeps the entries of the input.
+  Function.setOutputAddress(NewSegmentAddress);
+  Function.setEmitted();
+  EXPECT_FALSE(Image.Unwind.reusesDeadEntries());
+  EXPECT_FALSE(Image.Unwind.isInputCodeDead(Function));
+
+  // The code of the function 3 is not dead for the sizes of the budget.
+  Image.Unwind.reuseDeadEntries(Image.getSet({0, 1, 2, 4, 5, 6, 7}));
+  EXPECT_TRUE(Image.Unwind.reusesDeadEntries());
+  EXPECT_TRUE(Image.Unwind.isInputCodeDead(Function));
+  // Not emitted.
+  Image.Functions[1]->setOutputAddress(NewSegmentAddress + 128);
+  EXPECT_FALSE(Image.Unwind.isInputCodeDead(*Image.Functions[1]));
+  // Not dead in the sizes.
+  Image.Functions[3]->setOutputAddress(NewSegmentAddress + 64);
+  Image.Functions[3]->setEmitted();
+  EXPECT_FALSE(Image.Unwind.isInputCodeDead(Entered));
+  // A branch reaches the new code or does not.
+  Function.setOutputAddress(Function.getAddress() + 0x7fffffc);
+  EXPECT_TRUE(Image.Unwind.isInputCodeDead(Function));
+  Function.setOutputAddress(Function.getAddress() + 0x8000000);
+  EXPECT_FALSE(Image.Unwind.isInputCodeDead(Function));
+  // No unwind description of its own.
+  Function.setOutputAddress(NewSegmentAddress);
+  EXPECT_TRUE(Image.Unwind.isInputCodeDead(Function));
+  Image.Unwind.forgetFunction(Function);
+  EXPECT_FALSE(Image.Unwind.isInputCodeDead(Function));
 }
 
 } // namespace

@@ -14,6 +14,7 @@
 #include "llvm/Support/Errc.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
+#include <deque>
 
 using namespace llvm;
 using namespace llvm::support::endian;
@@ -291,7 +292,8 @@ const CompactUnwindEntry *MachOUnwindInfo::getEntryFor(uint64_t Address) const {
 
 Expected<std::string>
 MachOUnwindInfo::build(ArrayRef<CompactUnwindEntry> Entries,
-                       uint64_t EndAddress, uint64_t ImageBase) {
+                       uint64_t EndAddress, uint64_t ImageBase,
+                       PageChoice PageKinds) {
   auto imageOffset = [&](uint64_t Address) -> Expected<uint32_t> {
     if (Address < ImageBase || Address - ImageBase > UINT32_MAX)
       return createStringError(errc::invalid_argument,
@@ -386,32 +388,135 @@ MachOUnwindInfo::build(ArrayRef<CompactUnwindEntry> Entries,
     bool IsCompressed;
     std::vector<uint32_t> Local;
   };
+  const size_t NumEntries = Offsets.size();
+  auto needsLocal = [&](uint32_t Encoding) {
+    return !CommonIndex.count(Encoding);
+  };
+  // Return true if a compressed page that starts with the entry \p First
+  // and has \p Count entries with \p NumLocal encodings of its own has room
+  // for the entry \p Next too, which needs \p NumNewLocal more of them.
+  auto fitsCompressed = [&](size_t First, size_t Next, size_t Count,
+                            size_t NumLocal, size_t NumNewLocal) {
+    return uint64_t(Offsets[Next]) - Offsets[First] < MaxCompressedDelta &&
+           Common.size() + NumLocal + NumNewLocal <= MaxEncodingIndex &&
+           CompressedPageHeaderSize + (Count + 1) * CompressedEntrySize +
+                   (NumLocal + NumNewLocal) * 4 <=
+               SecondLevelPageSize;
+  };
+
+  // For the table that is built for its size: the number of entries of the
+  // regular page and of the compressed page that start with each entry. The
+  // page that the smallest table has is the regular one if that has entries.
+  std::vector<uint16_t> RegularCounts, CompressedCounts;
+  if (PageKinds != PageChoice::MostEntries) {
+    // The largest compressed page that starts with each entry.
+    CompressedCounts.resize(NumEntries);
+    std::vector<uint32_t> CompressedSizes(NumEntries);
+    DenseMap<uint32_t, uint32_t> NumUses;
+    size_t NumLocal = 0;
+    for (size_t I = 0, J = 0; I < NumEntries; ++I) {
+      for (; J < NumEntries; ++J) {
+        const bool IsNewLocal =
+            needsLocal(Encodings[J]) && !NumUses.lookup(Encodings[J]);
+        if (!fitsCompressed(I, J, J - I, NumLocal, IsNewLocal))
+          break;
+        if (needsLocal(Encodings[J]) && !NumUses[Encodings[J]]++)
+          ++NumLocal;
+      }
+      CompressedCounts[I] = J - I;
+      CompressedSizes[I] = CompressedPageHeaderSize +
+                           (J - I) * CompressedEntrySize + NumLocal * 4;
+      if (needsLocal(Encodings[I]) && !--NumUses[Encodings[I]])
+        --NumLocal;
+    }
+
+    // For the smallest table: the encodings that a compressed page holds
+    // itself, numbered, and for each of them the last page that was found
+    // to have it.
+    constexpr uint32_t NotLocal = UINT32_MAX;
+    std::vector<uint32_t> LocalIds;
+    std::vector<size_t> LastPages;
+    if (PageKinds == PageChoice::FewestBytes) {
+      DenseMap<uint32_t, uint32_t> Ids;
+      LocalIds.assign(NumEntries, NotLocal);
+      for (size_t I = 0; I < NumEntries; ++I)
+        if (needsLocal(Encodings[I]))
+          LocalIds[I] = Ids.try_emplace(Encodings[I], Ids.size()).first->second;
+      LastPages.assign(Ids.size(), SIZE_MAX);
+    }
+
+    // The size of the pages for the entries from each one on. The best
+    // regular page ends before the entry that has the smallest sum of
+    // that size and of the size of the entries before it.
+    std::vector<uint64_t> Sizes(NumEntries + 1);
+    RegularCounts.resize(NumEntries);
+    std::deque<size_t> Ends;
+    auto getRegularSize = [&](size_t End) {
+      return Sizes[End] + End * RegularEntrySize;
+    };
+    for (size_t I = NumEntries; I-- > 0;) {
+      while (!Ends.empty() &&
+             getRegularSize(Ends.back()) >= getRegularSize(I + 1))
+        Ends.pop_back();
+      Ends.push_back(I + 1);
+      if (Ends.front() > I + MaxRegularEntries)
+        Ends.pop_front();
+      uint64_t CompressedSize =
+          CompressedSizes[I] + Sizes[I + CompressedCounts[I]];
+      // A compressed page with fewer entries can have fewer encodings of
+      // its own.
+      if (PageKinds == PageChoice::FewestBytes) {
+        size_t NumPageLocal = 0;
+        for (size_t Count = 1, Most = CompressedCounts[I]; Count < Most;
+             ++Count) {
+          const uint32_t Id = LocalIds[I + Count - 1];
+          if (Id != NotLocal && LastPages[Id] != I) {
+            LastPages[Id] = I;
+            ++NumPageLocal;
+          }
+          const uint64_t Size = CompressedPageHeaderSize +
+                                Count * CompressedEntrySize + NumPageLocal * 4 +
+                                Sizes[I + Count];
+          if (Size < CompressedSize) {
+            CompressedSize = Size;
+            CompressedCounts[I] = Count;
+          }
+        }
+      }
+      const uint64_t RegularSize = RegularPageHeaderSize +
+                                   getRegularSize(Ends.front()) -
+                                   I * RegularEntrySize;
+      Sizes[I] = IndexEntrySize + std::min(CompressedSize, RegularSize);
+      RegularCounts[I] = RegularSize < CompressedSize ? Ends.front() - I : 0;
+    }
+  }
+
   std::vector<Page> Pages;
-  for (size_t I = 0, E = Offsets.size(); I < E;) {
+  for (size_t I = 0, E = NumEntries; I < E;) {
     Page P{I, 0, true, {}};
     DenseMap<uint32_t, uint32_t> LocalIndex;
-    while (I + P.Count < E) {
+    while (I + P.Count < E &&
+           (CompressedCounts.empty() || P.Count < CompressedCounts[I])) {
       const size_t J = I + P.Count;
-      if (uint64_t(Offsets[J]) - Offsets[I] >= MaxCompressedDelta)
+      const bool IsNewLocal =
+          needsLocal(Encodings[J]) && !LocalIndex.count(Encodings[J]);
+      if (!fitsCompressed(I, J, P.Count, P.Local.size(), IsNewLocal))
         break;
-      const bool NeedsLocal =
-          !CommonIndex.count(Encodings[J]) && !LocalIndex.count(Encodings[J]);
-      const size_t NumLocal = P.Local.size() + NeedsLocal;
-      if (Common.size() + NumLocal > MaxEncodingIndex)
-        break;
-      if (CompressedPageHeaderSize + (P.Count + 1) * CompressedEntrySize +
-              NumLocal * 4 >
-          SecondLevelPageSize)
-        break;
-      if (NeedsLocal) {
+      if (IsNewLocal) {
         LocalIndex[Encodings[J]] = P.Local.size();
         P.Local.push_back(Encodings[J]);
       }
       ++P.Count;
     }
-    // Use a regular page if it holds more entries.
-    const size_t RegularCount = std::min(E - I, MaxRegularEntries);
-    if (P.Count < RegularCount) {
+    // Use a regular page if it holds more entries, or if the table is built
+    // for its size and is smaller with one.
+    size_t RegularCount = std::min(E - I, MaxRegularEntries);
+    bool UseRegular = P.Count < RegularCount;
+    if (PageKinds != PageChoice::MostEntries) {
+      RegularCount = RegularCounts[I];
+      UseRegular = RegularCount != 0;
+    }
+    if (UseRegular) {
       P.Count = RegularCount;
       P.IsCompressed = false;
       P.Local.clear();
