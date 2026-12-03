@@ -16,6 +16,7 @@
 #include "bolt/Core/BinaryFunction.h"
 #include "bolt/Core/LSDATable.h"
 #include "bolt/Core/Linker.h"
+#include "bolt/Passes/FarStubSafety.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -26,6 +27,7 @@
 #include "llvm/Support/Errc.h"
 #include <memory>
 #include <optional>
+#include <set>
 
 namespace llvm {
 namespace bolt {
@@ -485,7 +487,8 @@ bool MachOUnwindRewriter::isLSDASupported(
 uint64_t MachOUnwindRewriter::estimateUnwindInfoSize(
     ArrayRef<std::pair<const BinaryFunction *, UnwindRange>> Ranges,
     function_ref<bool(const BinaryFunction &)> IsEmitted,
-    uint64_t NewSegmentAddress) const {
+    uint64_t NewSegmentAddress,
+    const std::vector<CompactUnwindEntry> *LiveInputEntries) const {
   std::vector<UnwindRange> EmittedRanges;
   uint64_t Address = std::max(NewSegmentAddress, UnwindInfo.getEndAddress());
   const uint64_t StartAddress = Address;
@@ -500,21 +503,94 @@ uint64_t MachOUnwindRewriter::estimateUnwindInfoSize(
   }
 
   Expected<std::string> Table =
-      buildUnwindInfo(std::move(EmittedRanges), NewSegmentAddress);
+      buildUnwindInfo(std::move(EmittedRanges), NewSegmentAddress, {},
+                      LiveInputEntries, /*IsEstimate=*/true);
   if (!Table) {
     consumeError(Table.takeError());
     return UINT64_MAX;
   }
   // The sizes of the code can differ from the estimates, which can add a
-  // page to the table for every piece of code that a page can describe.
-  return Table->size() + 16 * ((Address - StartAddress) >> 24);
+  // page to the table for every piece of code that a page can describe: an
+  // entry of the index. A table that is built for its size has its pages
+  // for sizes that the code does not exceed. Its pages can still end at
+  // other entries, which can repeat the encodings of a page in the next
+  // one: allow for the header of a page and its entry of the index, once
+  // and for every such piece of code.
+  const uint64_t NumPieces = (Address - StartAddress) >> 24;
+  const uint64_t PageAllowance =
+      LiveInputEntries ? 24 * (1 + NumPieces) : 16 * NumPieces;
+  return Table->size() + PageAllowance;
 }
 
-Expected<std::string>
-MachOUnwindRewriter::buildUnwindInfo(std::vector<UnwindRange> Ranges,
-                                     uint64_t NewSegmentAddress,
-                                     BankRanges Banks) const {
-  std::vector<CompactUnwindEntry> Entries(UnwindInfo.entries());
+MachOUnwindRewriter::EntryFunctions
+MachOUnwindRewriter::getEntryFunctions() const {
+  EntryFunctions Result;
+  const ArrayRef<CompactUnwindEntry> Entries = UnwindInfo.entries();
+  const auto &Functions = BC->getBinaryFunctions();
+  auto First = Functions.begin();
+  for (size_t I = 0; I < Entries.size(); ++I) {
+    const uint64_t Address = Entries[I].Address;
+    const uint64_t EndAddress = I + 1 < Entries.size()
+                                    ? Entries[I + 1].Address
+                                    : UnwindInfo.getEndAddress();
+    while (First != Functions.end() &&
+           First->first + First->second.getMaxSize() <= Address)
+      ++First;
+    // The code of the functions, with the padding after it, has to be all
+    // that the entry describes.
+    const uint32_t FirstIndex = Result.Functions.size();
+    uint64_t CoveredAddress = Address;
+    for (auto It = First;
+         It != Functions.end() && It->first <= CoveredAddress &&
+         CoveredAddress < EndAddress;
+         ++It) {
+      Result.Functions.push_back(&It->second);
+      CoveredAddress =
+          std::max(CoveredAddress, It->first + It->second.getMaxSize());
+    }
+    if (CoveredAddress < EndAddress)
+      Result.Functions.resize(FirstIndex);
+    Result.Ranges.emplace_back(FirstIndex, Result.Functions.size());
+  }
+  return Result;
+}
+
+std::vector<CompactUnwindEntry> MachOUnwindRewriter::getLiveInputEntries(
+    const EntryFunctions &Functions,
+    function_ref<bool(const BinaryFunction &)> IsDead) const {
+  const ArrayRef<CompactUnwindEntry> Entries = UnwindInfo.entries();
+  assert(Functions.Ranges.size() == Entries.size() &&
+         "functions of another table");
+  std::vector<CompactUnwindEntry> Live;
+  for (size_t I = 0; I < Entries.size(); ++I) {
+    const auto [First, Last] = Functions.Ranges[I];
+    const bool IsEntryDead =
+        First != Last &&
+        llvm::all_of(
+            ArrayRef(Functions.Functions).slice(First, Last - First),
+            [&](const BinaryFunction *Function) { return IsDead(*Function); });
+    if (IsEntryDead) {
+      // The preceding entry covers the dead code from now on. The table has
+      // to start where it started, and an entry that names an FDE cannot
+      // describe other code than that of the FDE.
+      if (Live.empty() || MachOUnwindInfo::isDwarfEncoding(Live.back().Encoding,
+                                                           /*IsAArch64=*/true))
+        Live.push_back({Entries[I].Address, 0, 0, 0});
+      continue;
+    }
+    if (Live.empty() || !canShareEntry(Live.back(), Entries[I]))
+      Live.push_back(Entries[I]);
+  }
+  return Live;
+}
+
+Expected<std::string> MachOUnwindRewriter::buildUnwindInfo(
+    std::vector<UnwindRange> Ranges, uint64_t NewSegmentAddress,
+    BankRanges Banks, const std::vector<CompactUnwindEntry> *LiveInputEntries,
+    bool IsEstimate) const {
+  std::vector<CompactUnwindEntry> Entries =
+      LiveInputEntries ? *LiveInputEntries
+                       : std::vector<CompactUnwindEntry>(UnwindInfo.entries());
   const uint64_t InputEnd = std::max(ImageBase, UnwindInfo.getEndAddress());
   uint64_t LastEndAddress = InputEnd;
 
@@ -585,7 +661,14 @@ MachOUnwindRewriter::buildUnwindInfo(std::vector<UnwindRange> Ranges,
     Entries.push_back(Entry);
   }
 
-  return MachOUnwindInfo::build(Entries, LastEndAddress, ImageBase);
+  // A table that leaves out entries of the input is one that has no room
+  // to spare. The pages of the estimate are pages that the smallest table
+  // can have as well, with ranges that are closer together.
+  using PageChoice = MachOUnwindInfo::PageChoice;
+  const PageChoice Pages = !LiveInputEntries ? PageChoice::MostEntries
+                           : IsEstimate ? PageChoice::FewestBytesOfFullPages
+                                        : PageChoice::FewestBytes;
+  return MachOUnwindInfo::build(Entries, LastEndAddress, ImageBase, Pages);
 }
 
 DenseSet<uint64_t> MachOUnwindRewriter::getPersonalitiesWithTables() const {
@@ -594,6 +677,11 @@ DenseSet<uint64_t> MachOUnwindRewriter::getPersonalitiesWithTables() const {
     if (Entry.LSDA && Entry.Personality)
       Pointers.insert(Entry.Personality);
   return Pointers;
+}
+
+bool MachOUnwindRewriter::canBoundNewCode(const BinaryContext &BC) {
+  return !opts::HotFunctionsAtEnd && !BC.AlignBlocks &&
+         !BC.PreserveBlocksAlignment;
 }
 
 DenseSet<uint64_t> MachOUnwindRewriter::findUnknownPersonalities(
@@ -664,8 +752,9 @@ MachOUnwindRewriter::selectPersonalities() const {
 }
 
 MachOUnwindRewriter::TableBudget::TableBudget(const MachOUnwindRewriter &Unwind,
-                                              uint64_t NewSegmentAddress)
-    : Unwind(Unwind), NewSegmentAddress(NewSegmentAddress) {
+                                              uint64_t NewSegmentAddress,
+                                              const DeadCode *Dead)
+    : Unwind(Unwind), NewCodeAddress(NewSegmentAddress) {
   // The new code of a function without unwind information can do without an
   // entry of the table. The other functions are candidates for being
   // skipped, starting with the ones that execute least.
@@ -698,29 +787,363 @@ MachOUnwindRewriter::TableBudget::TableBudget(const MachOUnwindRewriter &Unwind,
           Ranges.push_back({Function, {0, Function->getSize(), It->second}});
     }
   }
+
+  if (!Dead)
+    return;
+  ReusesEntries = true;
+  InputFunctions = Unwind.getEntryFunctions();
+  // The code of the input of a function is dead if the function is emitted
+  // and a branch at its entry reaches the new code. The new code of the
+  // functions starts the new segment, after what is before all of it,
+  // in the order of the functions: the sizes of the new code of the
+  // functions before a function bound the address of its new code.
+  // The bound of the size has no room for the padding of blocks that are
+  // aligned.
+  NewCodeAddress = alignTo(NewSegmentAddress + Dead->MaxFrontBytes, 4);
+  uint64_t Address = NewCodeAddress;
+  const BinaryContext &BC = *Unwind.BC;
+  const bool IsNewCodeBounded = canBoundNewCode(BC);
+  DenseMap<const BinaryFunction *, uint64_t> MaxSizes;
+  uint64_t MaxSizeWithoutRange = 0;
+  const BinaryFunction *LastWithRange = nullptr;
+  for (const BinaryFunction *Function : BC.getOutputBinaryFunctions()) {
+    if (!BC.shouldEmit(*Function))
+      continue;
+    const bool HasUnwindInfo = Unwind.FunctionUnwindInfo.count(Function);
+    if (IsNewCodeBounded && HasUnwindInfo &&
+        !Dead->EnteredInside.count(Function) &&
+        Function->getCodeSectionName() == BC.getMainCodeSectionName() &&
+        Function->getAddress() < NewSegmentAddress &&
+        BC.getRawCodeHandler().encodeBranch(Function->getAddress(), Address))
+      DeadIfEmitted.insert(Function);
+    const uint64_t MaxSize =
+        alignTo(FarStubSafety::getMaxNewCodeSize(*Function), 4);
+    Address += MaxSize;
+    // The code of a function that the table has no range for is between
+    // the ranges of other functions.
+    if (HasUnwindInfo) {
+      MaxSizes[Function] = MaxSize;
+      LastWithRange = Function;
+    } else if (LastWithRange) {
+      MaxSizes[LastWithRange] += MaxSize;
+    } else {
+      MaxSizeWithoutRange += MaxSize;
+    }
+  }
+  NewCodeAddress += MaxSizeWithoutRange;
+
+  // The pages of a table that has no room to spare depend on how far the
+  // entries of the new code are apart. No fragment is larger than the bound
+  // of the size of its function: entries that are a page with these sizes
+  // are one with the sizes of the code that is emitted.
+  for (auto &[Function, Range] : Ranges)
+    Range.EndAddress = MaxSizes.lookup(Function);
 }
 
 uint64_t MachOUnwindRewriter::TableBudget::getSize(size_t NumFunctions) const {
-  return Unwind.estimateUnwindInfoSize(
-      Ranges,
-      [&](const BinaryFunction &Function) {
-        auto It = Ranks.find(&Function);
-        return It == Ranks.end() || It->second < NumFunctions;
-      },
-      NewSegmentAddress);
+  auto isEmitted = [&](const BinaryFunction &Function) {
+    auto It = Ranks.find(&Function);
+    return It == Ranks.end() || It->second < NumFunctions;
+  };
+  if (!ReusesEntries)
+    return Unwind.estimateUnwindInfoSize(Ranges, isEmitted, NewCodeAddress);
+  const std::vector<CompactUnwindEntry> LiveEntries =
+      Unwind.getLiveInputEntries(
+          InputFunctions, [&](const BinaryFunction &Function) {
+            return DeadIfEmitted.count(&Function) && isEmitted(Function);
+          });
+  return Unwind.estimateUnwindInfoSize(Ranges, isEmitted, NewCodeAddress,
+                                       &LiveEntries);
+}
+
+std::pair<uint64_t, uint64_t>
+MachOUnwindRewriter::TableBudget::getGain(size_t NumFunctions) const {
+  uint64_t Count = 0, Size = 0;
+  for (const BinaryFunction *Function :
+       getFunctions().take_front(NumFunctions)) {
+    Count = SaturatingAdd(Count, Function->getKnownExecutionCount());
+    Size = SaturatingAdd(Size, Function->getSize());
+  }
+  return {Count, Size};
+}
+
+size_t
+MachOUnwindRewriter::TableBudget::getNumReused(size_t NumFunctions) const {
+  // A function can have code that several entries describe.
+  DenseSet<const BinaryFunction *> Reused;
+  for (const auto &[First, Last] : InputFunctions.Ranges) {
+    const ArrayRef<const BinaryFunction *> EntryFunctions =
+        ArrayRef(InputFunctions.Functions).slice(First, Last - First);
+    if (llvm::all_of(EntryFunctions, [&](const BinaryFunction *Function) {
+          auto It = Ranks.find(Function);
+          return DeadIfEmitted.count(Function) &&
+                 (It == Ranks.end() || It->second < NumFunctions);
+        }))
+      Reused.insert(EntryFunctions.begin(), EntryFunctions.end());
+  }
+  return Reused.size();
+}
+
+size_t MachOUnwindRewriter::TableBudget::getNumFit(uint64_t Capacity,
+                                                   size_t Fit,
+                                                   size_t TooMany) const {
+  while (Fit + 1 < TooMany) {
+    const size_t Num = Fit + (TooMany - Fit) / 2;
+    if (getSize(Num) <= Capacity)
+      Fit = Num;
+    else
+      TooMany = Num;
+  }
+  return Fit;
+}
+
+size_t
+MachOUnwindRewriter::TableBudget::orderForReuse(bool SharedEntriesNeedRoom) {
+  // The size of the table is not monotone in the set of functions: the new
+  // code of a function adds entries, and its dead code in the input takes
+  // entries away. Start with all functions and go from the one that executes
+  // least to the one that executes most, as often as a function leaves the
+  // set: it does if that makes the table smaller. The functions that are
+  // left need no room. What follows counts the entries of the table and its
+  // exception tables: it gives the order, the sizes are those of getSize().
+  constexpr uint32_t None = UINT32_MAX;
+
+  // The ranges of the new code of the functions of the set, in their order.
+  // A range needs an entry unless it shares that of the preceding range.
+  const uint32_t NumRanges = Ranges.size();
+  std::vector<uint32_t> Prev(NumRanges), Next(NumRanges);
+  DenseMap<const BinaryFunction *, SmallVector<uint32_t, 2>> RangesOf;
+  for (uint32_t I = 0; I < NumRanges; ++I) {
+    Prev[I] = I ? I - 1 : None;
+    Next[I] = I + 1 < NumRanges ? I + 1 : None;
+    RangesOf[Ranges[I].first].push_back(I);
+  }
+  auto needsEntry = [&](uint32_t Previous, uint32_t Range) -> int64_t {
+    return Previous == None || !canShareEntry(Ranges[Previous].second.Entry,
+                                              Ranges[Range].second.Entry);
+  };
+
+  // The entries of the input that describe code which can run with the
+  // functions of the set emitted, and for each entry the number of its
+  // functions that keep its code alive.
+  const ArrayRef<CompactUnwindEntry> Entries = Unwind.UnwindInfo.entries();
+  const uint32_t NumEntries = Entries.size();
+  std::vector<uint32_t> NumLive(NumEntries);
+  std::set<uint32_t> LiveEntries;
+  for (uint32_t I = 0; I < NumEntries; ++I) {
+    const auto [First, Last] = InputFunctions.Ranges[I];
+    NumLive[I] = First == Last;
+    for (uint32_t J = First; J < Last; ++J)
+      NumLive[I] += !DeadIfEmitted.count(InputFunctions.Functions[J]);
+    if (NumLive[I])
+      LiveEntries.insert(LiveEntries.end(), I);
+  }
+  // Return the number of entries that getLiveInputEntries() has from the
+  // live entry Before to the live entry After. The entries in between are
+  // dead, except Entry if IsLive is set.
+  auto countEntries = [&](uint32_t Before, uint32_t Entry, uint32_t After,
+                          bool IsLive) {
+    static const CompactUnwindEntry NoUnwindInfo{0, 0, 0, 0};
+    int64_t Count = 0;
+    const CompactUnwindEntry *Last =
+        Before == None ? nullptr : &Entries[Before];
+    auto addDeadCode = [&]() {
+      if (Last && !MachOUnwindInfo::isDwarfEncoding(Last->Encoding,
+                                                    /*IsAArch64=*/true))
+        return;
+      ++Count;
+      Last = &NoUnwindInfo;
+    };
+    const uint32_t FirstDead = Before == None ? 0 : Before + 1;
+    const uint32_t EndDead = After == None ? NumEntries : After;
+    if (!IsLive) {
+      addDeadCode();
+    } else {
+      if (FirstDead < Entry)
+        addDeadCode();
+      if (!Last || !canShareEntry(*Last, Entries[Entry])) {
+        ++Count;
+        Last = &Entries[Entry];
+      }
+      if (Entry + 1 < EndDead)
+        addDeadCode();
+    }
+    if (After != None && !canShareEntry(*Last, Entries[After]))
+      ++Count;
+    return Count;
+  };
+  auto getEntryOf = [&](const BinaryFunction &Function) {
+    auto It = llvm::upper_bound(
+        Entries, Function.getAddress(),
+        [](uint64_t Address, const CompactUnwindEntry &Entry) {
+          return Address < Entry.Address;
+        });
+    return It == Entries.begin() ? None : uint32_t(It - Entries.begin() - 1);
+  };
+
+  std::vector<bool> IsRemoved(Functions.size());
+  auto remove = [&](size_t I) {
+    IsRemoved[I] = true;
+    const uint32_t Entry = getEntryOf(*Functions[I]);
+    if (Entry != None && !NumLive[Entry]++)
+      LiveEntries.insert(Entry);
+  };
+  auto unlink = [&](uint32_t Range) {
+    if (Prev[Range] != None)
+      Next[Prev[Range]] = Next[Range];
+    if (Next[Range] != None)
+      Prev[Next[Range]] = Prev[Range];
+  };
+  for (bool HasChanged = true; HasChanged;) {
+    HasChanged = false;
+    for (size_t I = Functions.size(); I-- > 0;) {
+      if (IsRemoved[I])
+        continue;
+      const BinaryFunction *Function = Functions[I];
+      int64_t Delta = 0;
+
+      // Without the new code of the function.
+      const SmallVector<uint32_t, 2> &Own = RangesOf[Function];
+      for (const uint32_t Range : Own) {
+        const uint32_t Previous = Prev[Range];
+        const uint32_t Following = Next[Range];
+        Delta -= 4 * needsEntry(Previous, Range);
+        if (Following != None)
+          Delta += 4 * (needsEntry(Previous, Following) -
+                        needsEntry(Range, Following));
+        if (Ranges[Range].second.Entry.LSDA)
+          Delta -= 8;
+        unlink(Range);
+      }
+
+      // With the code of the function in the input alive again, which makes
+      // its entry a live one unless another function does already, or the
+      // function itself: code that is not dead when the function is emitted.
+      const uint32_t Entry = getEntryOf(*Function);
+      if (Entry != None && !NumLive[Entry]) {
+        auto After = LiveEntries.lower_bound(Entry);
+        const uint32_t AfterEntry = After == LiveEntries.end() ? None : *After;
+        const uint32_t BeforeEntry =
+            After == LiveEntries.begin() ? None : *std::prev(After);
+        Delta += 4 * (countEntries(BeforeEntry, Entry, AfterEntry, true) -
+                      countEntries(BeforeEntry, Entry, AfterEntry, false));
+        if (Entries[Entry].LSDA)
+          Delta += 8;
+      }
+
+      if (Delta < 0) {
+        remove(I);
+        HasChanged = true;
+        continue;
+      }
+      for (const uint32_t Range : llvm::reverse(Own)) {
+        if (Prev[Range] != None)
+          Next[Prev[Range]] = Range;
+        if (Next[Range] != None)
+          Prev[Next[Range]] = Range;
+      }
+    }
+
+    // Ranges of new code that follow each other and share an entry: none of
+    // their functions makes the table smaller by leaving the set alone. The
+    // entry still needs room unless the dead code of one of the functions makes
+    // it. If none does, all of them leave the set. So does a function that has
+    // an entry to itself, which left above already.
+    if (!SharedEntriesNeedRoom)
+      continue;
+    std::vector<size_t> Run, Unpaid;
+    bool IsPaid = false;
+    auto endRun = [&]() {
+      if (!IsPaid)
+        llvm::append_range(Unpaid, Run);
+      Run.clear();
+      IsPaid = false;
+    };
+    for (uint32_t Range = 0, Previous = None; Range < NumRanges; ++Range) {
+      const BinaryFunction *Function = Ranges[Range].first;
+      const auto Rank = Ranks.find(Function);
+      if (Rank != Ranks.end() && IsRemoved[Rank->second])
+        continue;
+      if (needsEntry(Previous, Range))
+        endRun();
+      Previous = Range;
+      const uint32_t Entry = getEntryOf(*Function);
+      IsPaid |= Entry != None && !NumLive[Entry];
+      if (Rank != Ranks.end())
+        Run.push_back(Rank->second);
+    }
+    endRun();
+    for (const size_t I : Unpaid) {
+      if (IsRemoved[I])
+        continue;
+      for (const uint32_t Range : RangesOf[Functions[I]])
+        unlink(Range);
+      remove(I);
+      HasChanged = true;
+    }
+  }
+
+  // The functions that need no room, then the others: the ones that execute
+  // most first in both groups.
+  std::vector<const BinaryFunction *> Order;
+  Order.reserve(Functions.size());
+  for (size_t I = 0; I < Functions.size(); ++I)
+    if (!IsRemoved[I])
+      Order.push_back(Functions[I]);
+  const size_t NumFree = Order.size();
+  for (size_t I = 0; I < Functions.size(); ++I)
+    if (IsRemoved[I])
+      Order.push_back(Functions[I]);
+  Functions = std::move(Order);
+  for (size_t I = 0; I < Functions.size(); ++I)
+    Ranks[Functions[I]] = I;
+  return NumFree;
 }
 
 size_t MachOUnwindRewriter::TableBudget::fit(uint64_t Capacity) {
-  auto getNumFit = [&]() {
-    size_t Fit = 0, TooMany = Functions.size();
-    while (Fit + 1 < TooMany) {
-      const size_t Num = Fit + (TooMany - Fit) / 2;
-      if (getSize(Num) <= Capacity)
-        Fit = Num;
-      else
-        TooMany = Num;
+  if (ReusesEntries) {
+    // All the functions that need no room, and of the others the ones that
+    // execute most as far as the table has room for them. If the table is
+    // larger than the count of its entries says and has no room for the
+    // first ones, those of them that execute most.
+    //
+    // This is a greedy choice in each order, not the largest set of
+    // functions that fits: getNumFit() halves the range, and the sizes do
+    // not grow with every function, so a larger number of functions of the
+    // same order can fit as well.
+    //
+    // An entry that new code of several functions shares takes 4 bytes for
+    // all of them. Functions that need no other room are in the first group
+    // in one order and in the second group in the other one, which is the
+    // better order if there are many such entries. Take the order that has
+    // more of the profile in the functions that fit, or more code.
+    const std::vector<const BinaryFunction *> Hottest = Functions;
+    std::vector<const BinaryFunction *> BestOrder;
+    size_t BestNumFit = 0;
+    std::pair<uint64_t, uint64_t> BestGain;
+    for (const bool SharedEntriesNeedRoom : {false, true}) {
+      Functions = Hottest;
+      for (size_t I = 0; I < Functions.size(); ++I)
+        Ranks[Functions[I]] = I;
+      const size_t NumFree = orderForReuse(SharedEntriesNeedRoom);
+      const size_t NumFit = getSize(NumFree) <= Capacity
+                                ? getNumFit(Capacity, NumFree, Functions.size())
+                                : getNumFit(Capacity, 0, NumFree);
+      const std::pair<uint64_t, uint64_t> Gain = getGain(NumFit);
+      if (BestOrder.empty() || Gain > BestGain) {
+        BestOrder = Functions;
+        BestNumFit = NumFit;
+        BestGain = Gain;
+      }
     }
-    return Fit;
+    Functions = std::move(BestOrder);
+    for (size_t I = 0; I < Functions.size(); ++I)
+      Ranks[Functions[I]] = I;
+    return BestNumFit;
+  }
+
+  auto getNumFit = [&]() {
+    return this->getNumFit(Capacity, 0, Functions.size());
   };
   size_t NumFit = getNumFit();
 
@@ -789,6 +1212,16 @@ MachOUnwindRewriter::buildLinkedUnwindInfo(const BOLTLinker &Linker,
     }
   }
   return buildUnwindInfo(std::move(Ranges), NewSegmentAddress, Banks);
+}
+
+bool MachOUnwindRewriter::isInputCodeDead(
+    const BinaryFunction &Function) const {
+  // The code is dead for the sizes that had room for the new code. A branch
+  // that does not reach the new code after all leaves it alive.
+  return ReusedDeadCode && ReusedDeadCode->count(&Function) &&
+         Function.isEmitted() && FunctionUnwindInfo.count(&Function) &&
+         BC->getRawCodeHandler().encodeBranch(Function.getAddress(),
+                                              Function.getOutputAddress());
 }
 
 } // namespace bolt

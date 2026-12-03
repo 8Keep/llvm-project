@@ -74,6 +74,27 @@ public:
   /// Return the entry that describes the code at \p Address, if any.
   const CompactUnwindEntry *getEntryFor(uint64_t Address) const;
 
+  /// The way in which the entries of a table are divided into second-level
+  /// pages.
+  enum class PageChoice {
+    /// A regular page wherever it holds more entries than a compressed one.
+    MostEntries,
+    /// The pages of the smallest table for the fixed common dictionary. The
+    /// encodings that all pages share are chosen first, the most frequent
+    /// ones, as for the other choices; the division of the entries into
+    /// pages is the one with the fewest bytes for them. A table with other
+    /// common encodings can be smaller.
+    FewestBytes,
+    /// The pages of the smallest table, for the same common dictionary, in
+    /// which every compressed page has as many entries as it has room for.
+    /// Only compressed pages have to be full: a regular page can have any
+    /// number of entries. The table is not larger than that of
+    /// MostEntries and not smaller than that of FewestBytes. Its pages
+    /// are found in one pass over the entries, once the common encodings
+    /// are sorted: this is for sizes that are computed often.
+    FewestBytesOfFullPages,
+  };
+
   /// Serialize \p Entries (sorted by address, the last range ends at
   /// \p EndAddress) for an image loaded at \p ImageBase, and return the
   /// contents of the __unwind_info section.
@@ -82,8 +103,9 @@ public:
   /// after it, and a personality routine less than 2 GiB after it: the
   /// format has a signed offset for it, of which this writes the positive
   /// half. At most 3 personality routines can be named.
-  static Expected<std::string> build(ArrayRef<CompactUnwindEntry> Entries,
-                                     uint64_t EndAddress, uint64_t ImageBase);
+  static Expected<std::string>
+  build(ArrayRef<CompactUnwindEntry> Entries, uint64_t EndAddress,
+        uint64_t ImageBase, PageChoice Pages = PageChoice::MostEntries);
 
   /// Return true if \p Encoding directs the unwinder to use DWARF CFI from
   /// __eh_frame for the range.

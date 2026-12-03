@@ -544,10 +544,13 @@ void checkLookups(const Model &M, const Memory &Mem, std::mt19937_64 &Rng) {
 
 /// Build the table for \p M and check it against the format, the unwinder
 /// and the reader.
-void checkBuild(const Model &M, uint64_t Seed = 0) {
+void checkBuild(const Model &M, uint64_t Seed = 0,
+                MachOUnwindInfo::PageChoice Pages =
+                    MachOUnwindInfo::PageChoice::MostEntries) {
   std::mt19937_64 Rng(Seed);
 
-  Expected<std::string> Table = MachOUnwindInfo::build(M.Entries, M.End, Base);
+  Expected<std::string> Table =
+      MachOUnwindInfo::build(M.Entries, M.End, Base, Pages);
   ASSERT_THAT_EXPECTED(Table, Succeeded());
   const Memory Mem(*Table);
   std::optional<Model> Decoded = decode(Mem);
@@ -562,7 +565,8 @@ void checkBuild(const Model &M, uint64_t Seed = 0) {
   EXPECT_EQ(Parsed.getEndAddress(), M.End);
 
   // The same input gives the same bytes.
-  Expected<std::string> Again = MachOUnwindInfo::build(M.Entries, M.End, Base);
+  Expected<std::string> Again =
+      MachOUnwindInfo::build(M.Entries, M.End, Base, Pages);
   ASSERT_THAT_EXPECTED(Again, Succeeded());
   EXPECT_EQ(*Again, *Table);
 }
@@ -797,6 +801,260 @@ TEST(MachOUnwindInfo, CompressedPagesAreUsedWherePossible) {
   const Model M = randomModel({10000, 20, 0, 0, 0, 0, 64}, 5);
   const std::string Table = buildOrDie(M);
   EXPECT_LE(Table.size(), 28 + 21 * 4 + 11 * 12 + 10 * 12 + 10000 * 4u);
+}
+
+TEST(MachOUnwindInfo, PagesOfFewestBytes) {
+  using PageChoice = MachOUnwindInfo::PageChoice;
+  auto getSize = [](const Model &M, PageChoice Pages) -> size_t {
+    Expected<std::string> Table =
+        MachOUnwindInfo::build(M.Entries, M.End, Base, Pages);
+    if (!Table) {
+      ADD_FAILURE() << toString(Table.takeError());
+      return 0;
+    }
+    return Table->size();
+  };
+  // Entries of one encoding, \p Gap bytes apart after every \p Run of them
+  // and 16 bytes otherwise.
+  auto getModel = [](size_t NumEntries, size_t Run, uint64_t Gap) {
+    Model M;
+    uint64_t Address = Base + 0x4000;
+    for (size_t I = 0; I != NumEntries; ++I) {
+      M.Entries.push_back({Address, ModeFrame, 0, 0});
+      Address += (I + 1) % Run ? 16 : Gap;
+    }
+    M.End = Address;
+    return M;
+  };
+  // The header and the encoding of all entries.
+  constexpr size_t Header = 28 + 4;
+  // Too far for the entries of one compressed page.
+  constexpr uint64_t Far = uint64_t(1) << 25;
+
+  // A compressed page ends after 300 entries here. A regular page holds
+  // 511 entries and takes 8 bytes for each one, a compressed page 4.
+  {
+    const Model M = getModel(600, 300, Far);
+    EXPECT_EQ(getSize(M, PageChoice::MostEntries),
+              Header + 3 * 12 + (8 + 511 * 8) + (12 + 89 * 4));
+    EXPECT_EQ(getSize(M, PageChoice::FewestBytes),
+              Header + 3 * 12 + 2 * (12 + 300 * 4));
+    checkBuild(M, 0, PageChoice::FewestBytes);
+  }
+  // Few entries of a compressed page do not make up for its header and its
+  // entry of the index: with them, 5 entries are 44 bytes, which is more
+  // than the 8 bytes of each entry of a full regular page. 6 entries are 48
+  // bytes.
+  {
+    const Model M = getModel(600, 5, Far);
+    EXPECT_EQ(getSize(M, PageChoice::MostEntries),
+              Header + 3 * 12 + (8 + 511 * 8) + (8 + 89 * 8));
+    EXPECT_EQ(getSize(M, PageChoice::FewestBytes),
+              Header + 3 * 12 + (8 + 511 * 8) + (8 + 89 * 8));
+  }
+  {
+    const Model M = getModel(600, 6, Far);
+    EXPECT_EQ(getSize(M, PageChoice::MostEntries),
+              Header + 3 * 12 + (8 + 511 * 8) + (8 + 89 * 8));
+    EXPECT_EQ(getSize(M, PageChoice::FewestBytes),
+              Header + 101 * 12 + 100 * (12 + 6 * 4));
+    checkBuild(M, 0, PageChoice::FewestBytes);
+  }
+  // A regular page has a header and an entry of the index as well: for 20
+  // entries they are a byte of each entry.
+  {
+    const Model M = getModel(20, 5, Far);
+    EXPECT_EQ(getSize(M, PageChoice::MostEntries),
+              Header + 2 * 12 + (8 + 20 * 8));
+    EXPECT_EQ(getSize(M, PageChoice::FewestBytes),
+              Header + 5 * 12 + 4 * (12 + 5 * 4));
+  }
+  // An encoding that is not one of all pages is 4 bytes of a compressed
+  // page: entries that have an encoding each take 8 bytes there as well.
+  {
+    Model M = getModel(300, 300, 16);
+    for (size_t I = 0; I != M.Entries.size(); ++I)
+      M.Entries[I].Encoding = ModeFrame | I;
+    EXPECT_EQ(getSize(M, PageChoice::MostEntries),
+              28 + 2 * 12 + (8 + 300 * 8u));
+    EXPECT_EQ(getSize(M, PageChoice::FewestBytes),
+              28 + 2 * 12 + (8 + 300 * 8u));
+  }
+  // Ten entries that are too far apart for a compressed page, then 300
+  // that are not: a regular page for the first ones, which does not have
+  // to be full, and a compressed page.
+  {
+    Model M = getModel(10, 1, Far);
+    const Model Dense = getModel(300, 300, 16);
+    for (const CompactUnwindEntry &Entry : Dense.Entries)
+      M.Entries.push_back({M.End + (Entry.Address - Base), ModeFrame, 0, 0});
+    M.End += Dense.End - Base;
+    EXPECT_EQ(getSize(M, PageChoice::MostEntries),
+              Header + 2 * 12 + (8 + 310 * 8));
+    EXPECT_EQ(getSize(M, PageChoice::FewestBytes),
+              Header + 3 * 12 + (8 + 10 * 8) + (12 + 300 * 4));
+    checkBuild(M, 0, PageChoice::FewestBytes);
+  }
+  // An entry, then 600 entries that have an encoding each: no encoding is
+  // one of all pages, and the entries are more than the 511 of a regular
+  // page. An entry of a compressed page is 8 bytes then, as on a regular
+  // page, and the header of a compressed page is 4 bytes larger: the pages
+  // are two regular ones, of 90 and of 511 entries.
+  {
+    Model M = getModel(1, 1, Far);
+    for (size_t I = 0; I != 600; ++I)
+      M.Entries.push_back(
+          {M.End + 16 * I, ModeFrame | static_cast<uint32_t>(I + 1), 0, 0});
+    M.End += 16 * 600;
+    EXPECT_EQ(getSize(M, PageChoice::FewestBytes),
+              28 + 3 * 12 + (8 + 511 * 8) + (8 + 90 * 8u));
+    checkBuild(M, 0, PageChoice::FewestBytes);
+  }
+  // Two encodings that are not among the 127 of all pages, for two entries
+  // each: a compressed page has each of them once.
+  {
+    Model M;
+    uint64_t Address = Base + 0x4000;
+    for (uint32_t I = 0; I != 3 * 127; ++I, Address += 16)
+      M.Entries.push_back({Address, ModeFrame | (I % 127 + 1), 0, 0});
+    Address += Far;
+    for (uint32_t I = 0; I != 4; ++I, Address += 16)
+      M.Entries.push_back({Address, ModeFrame | (200 + I % 2), 0, 0});
+    M.End = Address;
+    EXPECT_EQ(getSize(M, PageChoice::FewestBytes),
+              28 + 127 * 4 + 3 * 12 + (12 + 381 * 4) + (12 + 4 * 4 + 2 * 4u));
+    checkBuild(M, 0, PageChoice::FewestBytes);
+  }
+  // Tables of a few entries, some far apart and some with an encoding of
+  // their own: the size is the smallest one of all the ways to make pages
+  // of them, compressed pages that extend as far as their entries are in
+  // reach and regular pages of any number of entries.
+  for (uint64_t Seed = 0; Seed != 200; ++Seed) {
+    SCOPED_TRACE("seed " + utostr(Seed));
+    std::mt19937_64 Rng(Seed);
+    Model M;
+    uint64_t Address = Base + 0x4000;
+    const size_t NumEntries = 1 + Rng() % 14;
+    std::map<uint32_t, unsigned> NumUses;
+    for (size_t I = 0; I != NumEntries; ++I) {
+      // Half of the entries share three encodings.
+      const uint32_t Encoding =
+          ModeFrame | static_cast<uint32_t>(Rng() % 2 ? Rng() % 3 : 16 + I);
+      M.Entries.push_back({Address, Encoding, 0, 0});
+      ++NumUses[Encoding];
+      Address += Rng() % 3 ? 16 : Far;
+    }
+    M.End = Address;
+    size_t NumCommon = 0;
+    for (const auto &[Encoding, Num] : NumUses)
+      NumCommon += Num > 1;
+    // The size of the pages for the entries from each one on, with their
+    // entries of the index.
+    std::vector<size_t> Sizes(NumEntries + 1);
+    for (size_t I = NumEntries; I-- > 0;) {
+      size_t Best = SIZE_MAX;
+      for (size_t End = I + 1; End <= NumEntries; ++End)
+        Best = std::min(Best, 12 + 8 + (End - I) * 8 + Sizes[End]);
+      size_t End = I;
+      std::set<uint32_t> Local;
+      for (; End != NumEntries &&
+             M.Entries[End].Address - M.Entries[I].Address < (1 << 24);
+           ++End)
+        if (NumUses[M.Entries[End].Encoding] == 1)
+          Local.insert(M.Entries[End].Encoding);
+      Best = std::min(Best,
+                      12 + 12 + (End - I) * 4 + Local.size() * 4 + Sizes[End]);
+      Sizes[I] = Best;
+    }
+    EXPECT_EQ(getSize(M, PageChoice::FewestBytes),
+              28 + NumCommon * 4 + 12 + Sizes[0]);
+    checkBuild(M, Seed, PageChoice::FewestBytes);
+  }
+  // 127 encodings for three entries each, which all pages have, and 80
+  // encodings for two entries each. The first entry reaches the first
+  // entries of these 80 and not the second ones: a compressed page with
+  // all the entries that it has room for and a second page have the 80
+  // encodings twice, in a regular page the second time. The smallest table
+  // ends the first page before them.
+  {
+    Model M;
+    uint64_t Address = Base + 0x4000;
+    for (uint32_t I = 0; I != 3 * 127; ++I, Address += 16)
+      M.Entries.push_back({Address, ModeFrame | (I % 127 + 1), 0, 0});
+    Address += 12 << 20;
+    for (uint32_t I = 0; I != 80; ++I, Address += 16)
+      M.Entries.push_back({Address, ModeFrame | (200 + I), 0, 0});
+    Address += 8 << 20;
+    for (uint32_t I = 0; I != 80; ++I, Address += 16)
+      M.Entries.push_back({Address, ModeFrame | (200 + I), 0, 0});
+    M.End = Address;
+    EXPECT_EQ(getSize(M, PageChoice::FewestBytesOfFullPages),
+              28 + 127 * 4 + 3 * 12 + (12 + 461 * 4 + 80 * 4) + (8 + 80 * 8u));
+    EXPECT_EQ(getSize(M, PageChoice::FewestBytes),
+              28 + 127 * 4 + 3 * 12 + (12 + 381 * 4) +
+                  (12 + 160 * 4 + 80 * 4u));
+    checkBuild(M, 0, PageChoice::FewestBytes);
+    checkBuild(M, 0, PageChoice::FewestBytesOfFullPages);
+  }
+  // The same kinds of entries in a random order, some of them far apart:
+  // the sizes are the smallest ones of all the ways to make pages of them,
+  // and of the ways whose compressed pages extend as far as they can.
+  for (uint64_t Seed = 0; Seed != 60; ++Seed) {
+    SCOPED_TRACE("seed " + utostr(Seed));
+    std::mt19937_64 Rng(Seed);
+    std::vector<uint32_t> Encodings;
+    for (uint32_t I = 0; I != 3 * 127; ++I)
+      Encodings.push_back(ModeFrame | (I % 127 + 1));
+    const uint32_t NumOwn = 1 + Rng() % 40;
+    for (uint32_t I = 0; I != 2 * NumOwn; ++I)
+      Encodings.push_back(ModeFrame | (200 + I % NumOwn));
+    std::shuffle(Encodings.begin(), Encodings.end(), Rng);
+    Model M;
+    uint64_t Address = Base + 0x4000;
+    for (const uint32_t Encoding : Encodings) {
+      M.Entries.push_back({Address, Encoding, 0, 0});
+      Address += Rng() % 40 ? 16 : 5 << 20;
+    }
+    M.End = Address;
+    const size_t NumEntries = M.Entries.size();
+    for (const bool AreFull : {false, true}) {
+      std::vector<size_t> Sizes(NumEntries + 1);
+      for (size_t I = NumEntries; I-- > 0;) {
+        size_t Best = SIZE_MAX;
+        for (size_t End = I + 1; End <= NumEntries; ++End)
+          Best = std::min(Best, 12 + 8 + (End - I) * 8 + Sizes[End]);
+        std::set<uint32_t> Own;
+        size_t BestCompressed = SIZE_MAX;
+        for (size_t End = I;
+             End != NumEntries &&
+             M.Entries[End].Address - M.Entries[I].Address < (1 << 24);
+             ++End) {
+          if ((M.Entries[End].Encoding & 0xfff) >= 200)
+            Own.insert(M.Entries[End].Encoding);
+          const size_t Size =
+              12 + 12 + (End + 1 - I) * 4 + Own.size() * 4 + Sizes[End + 1];
+          BestCompressed = AreFull ? Size : std::min(BestCompressed, Size);
+        }
+        Sizes[I] = std::min(Best, BestCompressed);
+      }
+      const PageChoice Pages = AreFull ? PageChoice::FewestBytesOfFullPages
+                                       : PageChoice::FewestBytes;
+      EXPECT_EQ(getSize(M, Pages), 28 + 127 * 4 + 12 + Sizes[0]);
+      checkBuild(M, Seed, Pages);
+    }
+  }
+  // The tables of random entries say what the entries say, and are not
+  // larger.
+  for (uint64_t Seed = 0; Seed != 20; ++Seed) {
+    SCOPED_TRACE("seed " + utostr(Seed));
+    const Model M = randomModel({2000, 300, 4, 3, 50, 20, 1 << 16}, Seed);
+    checkBuild(M, Seed, PageChoice::FewestBytes);
+    checkBuild(M, Seed, PageChoice::FewestBytesOfFullPages);
+    EXPECT_LE(getSize(M, PageChoice::FewestBytes),
+              getSize(M, PageChoice::FewestBytesOfFullPages));
+    EXPECT_LE(getSize(M, PageChoice::FewestBytesOfFullPages),
+              getSize(M, PageChoice::MostEntries));
+  }
 }
 
 TEST(MachOUnwindInfo, Personalities) {
