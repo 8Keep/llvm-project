@@ -628,8 +628,10 @@ protected:
       return;
     for (const BinaryFunction *Function : Examined)
       ASSERT_TRUE(Function->isSimple() && Function->hasCFG());
+    EntryValueAnalysis EntryValues(Image.getBC(), *Analysis, AArch64::X16);
     for (BinaryFunction *Function : Examined)
-      Reasons[Function->getAddress()] = Analysis->rewriteDispatches(*Function);
+      Reasons[Function->getAddress()] =
+          Analysis->rewriteDispatches(*Function, EntryValues);
   }
 
   BinaryFunction &function(uint64_t Address) {
@@ -761,8 +763,7 @@ protected:
 /// The instructions of the block of the branch in the input, and with the
 /// instructions that take the destination from the table of the function.
 const char InputDispatch[] = "ADRP ADDXri ADR LDRBBroX ADDXrs BR";
-const char NewDispatch[] =
-    "ADRP ADDXri ADRP ADDXri LDRSWroX ADDXrs LDRBBroX BR";
+const char NewDispatch[] = "ADRP ADDXri ADRP ADDXri LDRSWroX ADDXrs BR";
 
 TEST_F(JumpTableRewriteTest, NewInstructions) {
   const Switch S = addSwitchOf(
@@ -783,7 +784,7 @@ TEST_F(JumpTableRewriteTest, NewInstructions) {
   const MCInst &Adrp = *(BB.begin() + 2);
   const MCInst &Load = *(BB.begin() + 4);
   const MCInst &Add = *(BB.begin() + 5);
-  const MCInst &Branch = *(BB.begin() + 7);
+  const MCInst &Branch = *(BB.begin() + 6);
   BinaryContext &BC = Image.getBC();
   EXPECT_EQ(BC.MIB->getTargetSymbol(Adrp),
             function(S.Address).getJumpTable(Branch)->getFirstLabel());
@@ -849,6 +850,93 @@ TEST_F(JumpTableRewriteTest, TwoTablesInOneFunction) {
             "of the index gives the number of entries of 2 of them\n");
 }
 
+TEST_F(JumpTableRewriteTest, CaseThatReadsTheEntry) {
+  // A case reads the register that the input loads the entry of its table
+  // to: the instruction of the input that loads it follows the new ones.
+  const Switch S = addSwitchOf(
+      {body({a64::ret()}), body({a64::mov(0, 10), a64::ret()})}, /*Limit=*/2);
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(Reasons[S.Address], std::nullopt);
+  EXPECT_EQ(dispatch(S), "ADRP ADDXri ADRP ADDXri LDRSWroX ADDXrs LDRBBroX BR");
+  EXPECT_TRUE(hasOwnTable(S));
+  EXPECT_FALSE(setsInputAddresses(S));
+  EXPECT_NE(Output.find("BOLT-INFO: the jump table branch at 0x" +
+                        utohexstr(S.Branch, /*LowerCase=*/true) +
+                        " in function_" + utohexstr(S.Address) +
+                        " leaves the value of the input in X10\n"),
+            std::string::npos)
+      << Output;
+  EXPECT_EQ(statistics(),
+            "BOLT-INFO: 1 jump tables in 1 functions were analyzed, the limit "
+            "of the index gives the number of entries of 1 of them\n"
+            "BOLT-INFO: 1 of the jump table branches leave the values of the "
+            "input in the registers that compute the destination, 0 of them "
+            "in the register of the branch\n");
+}
+
+TEST_F(JumpTableRewriteTest, CaseThatReadsTheDestination) {
+  // A case reads the register of the branch, which has the address of the
+  // case in the input: every path to a case sets it.
+  const Switch S = addSwitchOf(
+      {body({a64::ret()}), body({a64::mov(0, 9), a64::ret()})}, /*Limit=*/2);
+  rewrite({"-v=1"});
+
+  EXPECT_EQ(Reasons[S.Address], std::nullopt);
+  EXPECT_EQ(dispatch(S), NewDispatch);
+  EXPECT_TRUE(setsInputAddresses(S));
+  EXPECT_NE(Output.find(" leaves the value of the input in X9\n"),
+            std::string::npos)
+      << Output;
+  EXPECT_NE(statistics().find("1 of the jump table branches leave the values "
+                              "of the input in the registers that compute the "
+                              "destination, 1 of them in the register of the "
+                              "branch\n"),
+            std::string::npos);
+}
+
+TEST_F(JumpTableRewriteTest, CodeThatACaseCalls) {
+  // What a function that a case calls does with the two registers counts
+  // like what the case does.
+  const uint64_t ReadsEntry = addFunction({a64::mov(1, 10), a64::ret()});
+  const uint64_t WritesEntry = addFunction({a64::movImm(10, 0), a64::ret()});
+  const uint64_t ReadsDestination = addFunction({a64::mov(1, 9), a64::ret()});
+  const Switch A = addSwitchOf(
+      {body({a64::ret()}), {call(ReadsEntry), {a64::ret(), std::nullopt}}},
+      /*Limit=*/2);
+  const Switch B = addSwitchOf(
+      {body({a64::ret()}), {call(WritesEntry), {a64::ret(), std::nullopt}}},
+      /*Limit=*/2);
+  const Switch C =
+      addSwitchOf({body({a64::ret()}),
+                   {call(ReadsDestination), {a64::ret(), std::nullopt}}},
+                  /*Limit=*/2);
+  // The function that is called replaces the value: what reads the register
+  // after the call does not read the entry.
+  const Switch D = addSwitchOf({body({a64::ret()}),
+                                {call(WritesEntry),
+                                 {a64::mov(0, 10), std::nullopt},
+                                 {a64::ret(), std::nullopt}}},
+                               /*Limit=*/2);
+  rewrite();
+
+  EXPECT_EQ(dispatch(A), "ADRP ADDXri ADRP ADDXri LDRSWroX ADDXrs LDRBBroX BR");
+  EXPECT_FALSE(setsInputAddresses(A));
+  EXPECT_EQ(dispatch(B), NewDispatch);
+  EXPECT_FALSE(setsInputAddresses(B));
+  EXPECT_EQ(dispatch(C), NewDispatch);
+  EXPECT_TRUE(setsInputAddresses(C));
+  EXPECT_EQ(dispatch(D), NewDispatch);
+  EXPECT_FALSE(setsInputAddresses(D));
+  EXPECT_NE(statistics().find("BOLT-INFO: 4 jump tables in 4 functions"),
+            std::string::npos);
+  EXPECT_NE(statistics().find("BOLT-INFO: 2 of the jump table branches leave "
+                              "the values of the input in the registers that "
+                              "compute the destination, 1 of them in the "
+                              "register of the branch\n"),
+            std::string::npos);
+}
+
 TEST_F(JumpTableRewriteTest, ValuesOfTheInput) {
   const Switch S =
       addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/2);
@@ -857,6 +945,7 @@ TEST_F(JumpTableRewriteTest, ValuesOfTheInput) {
   const Switch Overwritten =
       addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/2,
                   /*Gap=*/{a64::movImm(10, 0)});
+  Policy.PreserveInputValues = true;
   rewrite();
 
   EXPECT_EQ(dispatch(S), "ADRP ADDXri ADRP ADDXri LDRSWroX ADDXrs LDRBBroX BR");
@@ -864,6 +953,107 @@ TEST_F(JumpTableRewriteTest, ValuesOfTheInput) {
   EXPECT_EQ(dispatch(Overwritten),
             "ADRP ADDXri ADRP ADDXri LDRSWroX ADDXrs MOVZXi BR");
   EXPECT_TRUE(setsInputAddresses(Overwritten));
+}
+
+TEST_F(JumpTableRewriteTest, AddressInsideTheFunction) {
+  // Other code forms an address inside the function: the
+  // code of the function in the input can be entered there, after the
+  // branch of the new code, and it is not examined.
+  const Switch S =
+      addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/2);
+  const Switch Other =
+      addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/2);
+  const uint64_t Address = Text->here();
+  addFunction({a64::adr(0, Address, S.Cases[1]), a64::ret()});
+  rewrite();
+
+  EXPECT_EQ(dispatch(S), "ADRP ADDXri ADRP ADDXri LDRSWroX ADDXrs LDRBBroX BR");
+  EXPECT_TRUE(setsInputAddresses(S));
+  EXPECT_EQ(dispatch(Other), NewDispatch);
+  EXPECT_FALSE(setsInputAddresses(Other));
+}
+
+/// An image whose code has two pages of 4 KiB. On the first page, after a
+/// function that starts where the page starts, are the functions Near and Far
+/// with jump tables. The function Next is on the second page. A test adds code
+/// that forms an address on the first page with `adrp`, and checks which of the
+/// three functions can be entered at an address inside.
+class JumpTableInteriorAddressTest : public JumpTableRewriteTest {
+protected:
+  void SetUp() override {
+    JumpTableRewriteTest::SetUp();
+    Page = Text->here();
+    ASSERT_EQ(Page % 0x1000, 0u);
+    addFunction({a64::ret()});
+    Near = addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/2);
+    Far = addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/2);
+    const uint64_t Filler = Text->here();
+    while (Text->here() < Page + 0x1000)
+      Text->emit(a64::ret());
+    Functions.push_back({Filler, Text->here(), /*IsCode=*/true});
+    Next = addSwitchOf({body({a64::ret()}), body({a64::ret()})}, /*Limit=*/2);
+  }
+
+  /// The address of a case of Near, and what an `add` has for it after an
+  /// `adrp` of its page.
+  uint64_t caseAddress() const { return Near.Cases[1]; }
+  unsigned casePageOffset() const { return caseAddress() & 0xfff; }
+
+  /// Rewrite the functions and return which of Near, Far and Next can be
+  /// entered at an address inside, as far as the code shows: the branch of
+  /// such a function leaves the values of the input in its registers.
+  std::vector<bool> enteredInside() {
+    rewrite();
+    return {setsInputAddresses(Near), setsInputAddresses(Far),
+            setsInputAddresses(Next)};
+  }
+
+  uint64_t Page = 0;
+  Switch Near, Far, Next;
+};
+
+TEST_F(JumpTableInteriorAddressTest, PageAndRestOfAnAddress) {
+  // adrp x0, place@PAGE; add x0, x0, place@PAGEOFF: the address of one
+  // place.
+  const uint64_t Address = Text->here();
+  addFunction({a64::adrp(0, Address, caseAddress()),
+               a64::addImm(0, 0, casePageOffset()), a64::ret()});
+  EXPECT_EQ(enteredInside(), (std::vector<bool>{true, false, false}));
+  EXPECT_EQ(dispatch(Near),
+            "ADRP ADDXri ADRP ADDXri LDRSWroX ADDXrs LDRBBroX BR");
+  EXPECT_EQ(dispatch(Far), NewDispatch);
+}
+
+TEST_F(JumpTableInteriorAddressTest, PageOfAnAddress) {
+  // adrp x0, place@PAGE without an instruction that adds the rest of the
+  // address: any address of the page, and no address of the next one.
+  const uint64_t Address = Text->here();
+  addFunction({a64::adrp(0, Address, caseAddress()), a64::ret()});
+  EXPECT_EQ(enteredInside(), (std::vector<bool>{true, true, false}));
+}
+
+TEST_F(JumpTableInteriorAddressTest, PageAndAddOfPages) {
+  // add x0, x0, #1, lsl #12 does not add the rest of an address.
+  const uint64_t Address = Text->here();
+  addFunction({a64::adrp(0, Address, caseAddress()),
+               a64::addImm(0, 0, 1) | 0x00400000, a64::ret()});
+  EXPECT_EQ(enteredInside(), (std::vector<bool>{true, true, false}));
+}
+
+TEST_F(JumpTableInteriorAddressTest, PageAndAddToAnotherRegister) {
+  // add x1, x0, place@PAGEOFF: x0 keeps the address of the page.
+  const uint64_t Address = Text->here();
+  addFunction({a64::adrp(0, Address, caseAddress()),
+               a64::addImm(1, 0, casePageOffset()), a64::ret()});
+  EXPECT_EQ(enteredInside(), (std::vector<bool>{true, true, false}));
+}
+
+TEST_F(JumpTableInteriorAddressTest, PageAndAddOfAnotherRegister) {
+  // add x0, x1, place@PAGEOFF: the sum is not the address of the place.
+  const uint64_t Address = Text->here();
+  addFunction({a64::adrp(0, Address, caseAddress()),
+               a64::addImm(0, 1, casePageOffset()), a64::ret()});
+  EXPECT_EQ(enteredInside(), (std::vector<bool>{true, true, false}));
 }
 
 TEST_F(JumpTableRewriteTest, TableWithoutALimit) {
@@ -964,7 +1154,7 @@ TEST_F(JumpTableRewriteTest, TableAddressSetBeforeALoop) {
   EXPECT_EQ(Reasons[Address], std::nullopt);
   EXPECT_EQ(targets(Branch), std::vector<uint64_t>({Base, Base + 4}));
   EXPECT_EQ(instructions(block(Address, Branch)),
-            "ADRP ADDXri LDRSWroX ADDXrs LDRBBroX BR");
+            "ADRP ADDXri LDRSWroX ADDXrs BR");
 }
 
 TEST_F(JumpTableRewriteTest, TableAddressThatDependsOnTheWay) {
@@ -1534,6 +1724,87 @@ TEST_F(JumpTableRewriteTest, FunctionsNotRequestedForExamination) {
                 {C.Cases[0], C.Cases[1], C.Cases[1], C.Cases[0], C.Cases[1]}));
   EXPECT_TRUE(targets(B.Branch).empty());
   EXPECT_FALSE(usesTable(D.Branch));
+}
+
+/// Tests with a function that a case of another function calls, and that
+/// branches through a table of its own with other registers. Its cases do
+/// not read the registers of the caller's branch.
+class JumpTableCalleeTest : public JumpTableRewriteTest {
+protected:
+  /// Add the functions. Return the one with the call.
+  Switch addFunctions(bool CalleeIsSkipped) {
+    const uint64_t Table = Constants->emitBytes({0, 1, 0xff});
+    Callee = Text->here();
+    const uint64_t Base = Callee + 4 * 6;
+    Text->emit({a64::adrp(8, Callee, Table), a64::addImm(8, 8, Table & 0xfff),
+                a64::adr(11, Callee + 8, Base), a64::ldrbIndexed(12, 8, 1),
+                a64::addShifted(11, 11, 12, 2)});
+    CalleeBranch = Text->emit(a64::br(11));
+    Text->emit({a64::ret(), a64::ret()});
+    Functions.push_back({Callee, Text->here(), /*IsCode=*/true});
+    Functions.back().IsIgnored = CalleeIsSkipped;
+    return addSwitchOf(
+        {body({a64::ret()}), {call(Callee), {a64::ret(), std::nullopt}}},
+        /*Limit=*/2);
+  }
+
+  uint64_t Callee;
+  uint64_t CalleeBranch;
+};
+
+TEST_F(JumpTableCalleeTest, CalleeWithAConfirmedTable) {
+  // The graph of the function that is called confirms its table: where its
+  // branch goes is known, and nothing there reads the two registers.
+  const Switch S = addFunctions(/*CalleeIsSkipped=*/false);
+  rewrite();
+
+  EXPECT_EQ(targets(CalleeBranch),
+            std::vector<uint64_t>({CalleeBranch + 4, CalleeBranch + 8}));
+  EXPECT_EQ(Reasons[S.Address], std::nullopt);
+  EXPECT_EQ(dispatch(S), NewDispatch);
+  EXPECT_FALSE(setsInputAddresses(S));
+}
+
+TEST_F(JumpTableCalleeTest, CalleeThatIsEnteredInside) {
+  // The graph of the function that is called confirms its table, but code
+  // that was not examined enters the function after its start: where the
+  // branch goes for that code is not known, so a case that only it gets to
+  // can read the two registers.
+  const Switch S = addFunctions(/*CalleeIsSkipped=*/false);
+  EnteredInside = {Callee};
+  rewrite();
+
+  EXPECT_TRUE(usesTable(CalleeBranch));
+  EXPECT_TRUE(targets(CalleeBranch).empty());
+  EXPECT_EQ(Reasons[Callee], std::nullopt);
+  EXPECT_EQ(Reasons[S.Address], std::nullopt);
+  EXPECT_TRUE(setsInputAddresses(S));
+}
+
+TEST_F(JumpTableCalleeTest, SkippedCalleeNotRequestedForExamination) {
+  // No table ends at the table of the function that is called: the analysis
+  // does not request the function, and the destination of its branch stays
+  // unknown.
+  const Switch S = addFunctions(/*CalleeIsSkipped=*/true);
+  ExamineSkippedFunctions = true;
+  rewrite();
+
+  EXPECT_TRUE(RequestedForExamination.empty());
+  EXPECT_TRUE(targets(CalleeBranch).empty());
+  EXPECT_TRUE(setsInputAddresses(S));
+}
+
+TEST_F(JumpTableCalleeTest, SkippedCallee) {
+  // The function that is called is skipped: where its branch goes is
+  // not known, so the code there can read the two registers.
+  const Switch S = addFunctions(/*CalleeIsSkipped=*/true);
+  rewrite();
+
+  EXPECT_TRUE(usesTable(CalleeBranch));
+  EXPECT_TRUE(targets(CalleeBranch).empty());
+  EXPECT_EQ(Reasons[S.Address], std::nullopt);
+  EXPECT_EQ(dispatch(S), "ADRP ADDXri ADRP ADDXri LDRSWroX ADDXrs LDRBBroX BR");
+  EXPECT_TRUE(setsInputAddresses(S));
 }
 
 } // namespace

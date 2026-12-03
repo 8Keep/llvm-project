@@ -1,8 +1,8 @@
 ## Check what BOLT does with a function of an arm64 Mach-O executable whose jump
 ## table it cannot fully determine. If it does not know where the table is or
-## how many entries it has, the function is skipped. Code that is executed
-## after the branch can read the two registers that compute the destination:
-## the new code leaves the values of the input in them.
+## how many entries it has, the function is skipped. If code that is executed
+## after the branch could read one of the two registers that compute the
+## destination, the new code leaves the value of the input in that register.
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %clang %macho_cflags -c %S/Inputs/jump-tables-skipped-functions-main.c \
@@ -14,8 +14,13 @@
 # RUN: llvm-bolt %t.exe -o %t.reverse --reorder-blocks=reverse
 # RUN: llvm-bolt %t.exe -o %t.split --reorder-blocks=reverse \
 # RUN:   --split-functions --split-strategy=random2 --bolt-seed=2
+# RUN: llvm-bolt %t.exe -o %t.exact --macho-exact-jump-tables \
+# RUN:   | FileCheck %s --check-prefix=EXACT
+# RUN: llvm-bolt %t.exe -o %t.exact.split --macho-exact-jump-tables \
+# RUN:   --reorder-blocks=reverse --split-functions \
+# RUN:   --split-strategy=random2 --bolt-seed=5
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && \
-# RUN:   %t.bolt && %t.reverse && %t.split %}
+# RUN:   %t.bolt && %t.reverse && %t.split && %t.exact && %t.exact.split %}
 
 # CHECK-DAG: BOLT-INFO: cannot analyze the jump table of the branch at 0x{{[0-9a-f]+}} in _unknown_table: the address of the table is not known
 # CHECK-DAG: BOLT-INFO: cannot analyze the jump table of the branch at 0x{{[0-9a-f]+}} in _shared_table: the table has several users
@@ -24,20 +29,54 @@
 # CHECK-DAG: BOLT-INFO: cannot analyze the jump table of the branch at 0x{{[0-9a-f]+}} in _unknown_size: the size of the table is not known
 # CHECK-DAG: BOLT-INFO: cannot analyze the jump table of the branch at 0x{{[0-9a-f]+}} in _entry_to_end: an entry of the table refers to the end of the function
 # CHECK-DAG: BOLT-INFO: cannot analyze the jump table of the branch at 0x{{[0-9a-f]+}} in _limit_past_table: the table ends before the limit of its index
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _scratch_used leaves the value of the input in X11
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _call_at_end leaves the value of the input in X19
 # CHECK-DAG: BOLT-INFO: cannot use the jump table of the branch at 0x{{[0-9a-f]+}} in _ends_at_unknown_table: the size of the table is not known
 # CHECK-DAG: BOLT-INFO: cannot analyze the jump table of the branch at 0x{{[0-9a-f]+}} in _ends_in_entry: the size of the table is not known
 # CHECK-DAG: BOLT-INFO: cannot use the jump table of the branch at 0x{{[0-9a-f]+}} in _ends_at_unconfirmed_table: the size of the table is not known
 # CHECK-DAG: BOLT-INFO: cannot use the jump table of the branch at 0x{{[0-9a-f]+}} in _address_on_one_path: the address of the table is not known on all paths
 # CHECK-DAG: BOLT-INFO: cannot analyze the jump table of the branch at 0x{{[0-9a-f]+}} in _zero_entry: the table does not match what is known about the function
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _argument_used leaves the value of the input in X0
 # CHECK-DAG: BOLT-INFO: cannot analyze the jump table of the branch at 0x{{[0-9a-f]+}} in _supervisor_call: the function has an instruction with effects that are not known
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_returned leaves the value of the input in X0
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_passed leaves the value of the input in X0
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_after_call leaves the value of the input in X11
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_in_callee leaves the value of the input in X11
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_in_tail_callee leaves the value of the input in X11
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_after_pointer_call leaves the value of the input in X11
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _saved_register_in_callee leaves the value of the input in X19
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_after_set_branch leaves the value of the input in X11
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_in_callee_table leaves the value of the input in X11
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_in_unknown_table leaves the value of the input in X13 and X12
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_in_other_table leaves the value of the input in X11 and X10
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_in_set_callee leaves the value of the input in X11
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_in_set_callee_short leaves the value of the input in X11
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_in_shared_call leaves the value of the input in X11
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_after_debugger_trap leaves the value of the input in X11
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _saved_register_as_index leaves the value of the input in X20
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _saved_register_stored leaves the value of the input in X20
 # CHECK-DAG: BOLT-INFO: cannot use the jump table of the branch at 0x{{[0-9a-f]+}} in _chain_a: the size of the table is not known
 # CHECK-DAG: BOLT-INFO: cannot use the jump table of the branch at 0x{{[0-9a-f]+}} in _chain_b: the size of the table is not known
 # CHECK-DAG: BOLT-INFO: cannot use the jump table of the branch at 0x{{[0-9a-f]+}} in _chain_c: the size of the table is not known
 # CHECK-DAG: BOLT-INFO: cannot use the jump table of the branch at 0x{{[0-9a-f]+}} in _unchecked_path: the limit of the index does not hold on all paths
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _saved_register_saved leaves the value of the input in X20 and X19
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _returns_into_input leaves the value of the input in X11 and X10
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entered_in_middle leaves the value of the input in X11 and X10
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_as_result_address leaves the value of the input in X8
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_as_context leaves the value of the input in X20 and X19
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _return_address_changed leaves the value of the input in X11 and X10
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _saved_register_pushed leaves the value of the input in X20
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _saved_register_as_argument leaves the value of the input in X20
+# CHECK-DAG: BOLT-INFO: the jump table branch at 0x{{[0-9a-f]+}} in _entry_after_far_set_branch leaves the value of the input in X11 and X10
 # CHECK:      BOLT-INFO: 32 jump tables in 32 functions were analyzed, the limit of the index gives the number of entries of 32 of them
+# CHECK-NEXT: BOLT-INFO: 29 of the jump table branches leave the values of the input in the registers that compute the destination, 8 of them in the register of the branch
 # CHECK-NEXT: BOLT-INFO: 51 out of 72 functions ({{.*}}% of the code) were optimized
 # CHECK-DAG:  BOLT-INFO:   17 functions ({{.*}}% of the code) are skipped: jump table that could not be analyzed
 # CHECK-DAG:  BOLT-INFO:   2 functions ({{.*}}% of the code) are skipped: unsupported control flow
+
+# EXACT:      BOLT-INFO: 32 jump tables in 32 functions were analyzed
+# EXACT-NEXT: BOLT-INFO: 32 of the jump table branches leave the values of the input in the registers that compute the destination, 32 of them in the register of the branch
+# EXACT-NEXT: BOLT-INFO: 51 out of 72 functions ({{.*}}% of the code) were optimized
 
 ## The code that stays in place is not changed.
 # CODE:      <_unknown_table>:
@@ -62,6 +101,32 @@
 # CODE-NEXT:   mov w16, w0
 # CODE:      <_main>:
 # CODE-NEXT:   b 0x{{.*}} <_main>
+## The new code. In _entry_after_call the load of the input follows the new
+## instructions, so that the scratch register has the entry of the table of
+## the input. In _returns_into_input every destination of the branch also
+## starts with instructions that set the register of the branch to the
+## address of the destination in the input. The code that the destinations
+## of _entry_overwritten call gives both registers new values: nothing is
+## added.
+# CODE:      Disassembly of section __BOLT,__text:
+# CODE:      <_entry_after_call>:
+# CODE:        ldrsw x11, [x10, x8, lsl #2]
+# CODE-NEXT:   add x10, x10, x11
+# CODE-NEXT:   ldrb w11, [x9, x8]
+# CODE-NEXT:   br x10
+# CODE-NEXT:   bl 0x{{.*}} <_keeps_registers>
+# CODE:      <_returns_into_input>:
+# CODE:        ldrsw x11, [x10, x8, lsl #2]
+# CODE-NEXT:   add x10, x10, x11
+# CODE-NEXT:   ldrb w11, [x9, x8]
+# CODE-NEXT:   br x10
+# CODE-NEXT:   adrp x10, 0x
+# CODE-NEXT:   add x10, x10, #0x
+# CODE:      <_entry_overwritten>:
+# CODE:        ldrsw x11, [x10, x8, lsl #2]
+# CODE-NEXT:   add x10, x10, x11
+# CODE-NEXT:   br x10
+# CODE-NEXT:   bl 0x{{.*}} <_sets_entry>
 # CODE:      <_main>:
 # CODE-NOT:  br x
 

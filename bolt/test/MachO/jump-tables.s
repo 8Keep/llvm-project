@@ -71,9 +71,7 @@
 
 ## The new code takes the destination from the new table, which has entries
 ## of four bytes whatever the size of the entries of the input is. The
-## register that has the address of the table of the input is still set, and
-## the load of the input follows the new instructions: the register of the
-## entry has the entry of the table of the input.
+## register that has the address of the table of the input is still set.
 # CODE:      Disassembly of section __BOLT,__text:
 # CODE:      <_byte_entries>:
 # CODE:        adrp x9, 0x
@@ -82,7 +80,6 @@
 # CODE-NEXT:   add x10, x10, #0x
 # CODE-NEXT:   ldrsw x11, [x10, x8, lsl #2]
 # CODE-NEXT:   add x10, x10, x11
-# CODE-NEXT:   ldrb w11, [x9, x8]
 # CODE-NEXT:   br x10
 
 ## The table of the input is far from the new code: its address takes two
@@ -94,7 +91,6 @@
 # CODE-NEXT:   add x10, x10, #0x
 # CODE-NEXT:   ldrsw x11, [x10, x8, lsl #2]
 # CODE-NEXT:   add x10, x10, x11
-# CODE-NEXT:   ldrh w11, [x9, x8, lsl #1]
 # CODE-NEXT:   br x10
 
 # CODE:      <_word_entries>:
@@ -102,7 +98,6 @@
 # CODE-NEXT:   add x10, x10, #0x
 # CODE-NEXT:   ldrsw x11, [x10, x8, lsl #2]
 # CODE-NEXT:   add x10, x10, x11
-# CODE-NEXT:   ldrsw x11, [x9, x8, lsl #2]
 # CODE-NEXT:   br x10
 
 ## The instruction between the computation of the destination and the branch
@@ -112,7 +107,6 @@
 # CODE-NEXT:   add x10, x10, #0x
 # CODE-NEXT:   ldrsw x11, [x10, x8, lsl #2]
 # CODE-NEXT:   add x10, x10, x11
-# CODE-NEXT:   ldrb w11, [x9, x8]
 # CODE-NEXT:   mov w13, #0x1
 # CODE-NEXT:   br x10
 

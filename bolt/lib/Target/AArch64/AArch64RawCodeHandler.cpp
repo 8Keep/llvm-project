@@ -39,6 +39,7 @@ public:
   std::optional<PCRelativeLoad> matchPCRelativeLoad(uint32_t Word,
                                                     uint64_t PC) const override;
   uint64_t getPCRelativeLoadRange() const override { return 1ULL << 20; }
+  bool hasRegisterOffset(uint32_t Word) const override;
   void findLoads(ArrayRef<uint8_t> Code, uint64_t Address,
                  SmallVectorImpl<LoadedBytes> &Loads) const override;
   void
@@ -316,6 +317,10 @@ AArch64RawCodeHandler::matchPCRelativeLoad(uint32_t Word, uint64_t PC) const {
   return PCRelativeLoad{(Word & 31) == 31 ? DestKind::ZeroRegister
                                           : DestKind::AddressRegister,
                         Address, Opc == 1 ? 8u : 4u};
+}
+
+bool AArch64RawCodeHandler::hasRegisterOffset(uint32_t Word) const {
+  return (Word & 0x3b200c00) == 0x38200800;
 }
 
 void AArch64RawCodeHandler::findLoads(

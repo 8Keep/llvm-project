@@ -942,6 +942,35 @@ TEST_P(MCPlusBuilderTester, AArch64_isCleanReg) {
   ASSERT_FALSE(BC->MIB->isCleanReg(MOVZXiWithExpr));
 }
 
+TEST_P(MCPlusBuilderTester, AArch64_StopsExecution) {
+  if (GetParam() != Triple::aarch64)
+    GTEST_SKIP();
+
+  // The trap of __builtin_trap() ends the program and the path.
+  MCInst Trap = MCInstBuilder(AArch64::BRK).addImm(1);
+  EXPECT_TRUE(BC->MIB->isTrap(Trap));
+  EXPECT_TRUE(BC->MIB->stopsExecution(Trap));
+
+  // The trap of a check with an operand of its own, hlt and udf: execution
+  // does not continue with the next instruction, but they are not known to end
+  // the program whatever a handler does.
+  for (const MCInst &Inst : {MCInst(MCInstBuilder(AArch64::BRK).addImm(0x5501)),
+                             MCInst(MCInstBuilder(AArch64::HLT).addImm(0)),
+                             MCInst(MCInstBuilder(AArch64::UDF).addImm(0))}) {
+    EXPECT_FALSE(BC->MIB->isTrap(Inst));
+    EXPECT_TRUE(BC->MIB->stopsExecution(Inst));
+  }
+
+  // A debugger continues after the breakpoint of __builtin_debugtrap().
+  MCInst Breakpoint = MCInstBuilder(AArch64::BRK).addImm(0xf000);
+  EXPECT_FALSE(BC->MIB->isTrap(Breakpoint));
+  EXPECT_FALSE(BC->MIB->stopsExecution(Breakpoint));
+
+  MCInst Call = MCInstBuilder(AArch64::BLR).addReg(AArch64::X0);
+  EXPECT_FALSE(BC->MIB->isTrap(Call));
+  EXPECT_FALSE(BC->MIB->stopsExecution(Call));
+}
+
 #endif // AARCH64_AVAILABLE
 
 #ifdef RISCV_AVAILABLE

@@ -9,6 +9,7 @@ set(LLVM_LINK_COMPONENTS
 add_bolt_unittest(PassTests
   BinaryPassManager.cpp
   EntryRedirect.cpp
+  EntryValueAnalysis.cpp
   FarStubSafety.cpp
   Instrumentation.cpp
   InstructionRuns.cpp

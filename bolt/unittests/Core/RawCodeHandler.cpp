@@ -583,6 +583,25 @@ TEST(AArch64RawCodeHandlerTest, MatchPCRelativeLoad) {
   }
 }
 
+TEST(AArch64RawCodeHandlerTest, HasRegisterOffset) {
+  const RawCodeHandler &Handler = handler();
+  // ldr x0, [x1, x2, lsl #3]; ldrb w0, [x1, x2]; str x0, [x1, x2];
+  // ldr d0, [x1, x2]; prfm pldl1keep, [x1, x2]
+  for (uint32_t Word : {a64::ldrIndexed(0, 1, 2), a64::ldrbIndexed(0, 1, 2),
+                        0xf8226820u, 0xfc626820u, 0xf8a26820u})
+    EXPECT_TRUE(Handler.hasRegisterOffset(Word)) << Word;
+  // Loads with a number as the offset, among them one whose number has
+  // the bits that a load with a register as the offset has in that position
+  // (ldr x0, [x1, #16400]), of a pair, and PC-relative;
+  // ldtrb w0, [x1]; ldaddal x2, x0, [x1]; ldraa x0, [x1]; add x0, x1, x2
+  for (uint32_t Word :
+       {a64::ldr(0, 1, 8), a64::ldr(0, 1, 16400), a64::ldrb(0, 1, 2),
+        a64::ldur(0, 1, 8), a64::ldrPostIndex(0, 1, 8), 0xf8408c20u,
+        a64::ldp(0, 2, 1), a64::ldrLiteral(0, 0, 8), 0x38400820u, 0xf8e20020u,
+        0xf8200420u, a64::addReg(0, 1, 2)})
+    EXPECT_FALSE(Handler.hasRegisterOffset(Word)) << Word;
+}
+
 /// The first byte, the number of bytes and the table of a load.
 using Load = std::tuple<uint64_t, uint64_t, std::optional<uint64_t>>;
 using Loads = std::vector<Load>;

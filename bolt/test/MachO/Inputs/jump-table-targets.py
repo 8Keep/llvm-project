@@ -1,5 +1,5 @@
 """Print the instructions that the entries of the jump tables of a function
-that BOLT emitted lead to.
+that BOLT emitted refer to.
 
 usage: jump-table-targets.py <Mach-O file> <llvm-objdump -d output> <function>
            <number of entries of table 0> [<number of entries of table 1> ...]
@@ -69,31 +69,11 @@ for index in range(len(body) - 3):
         continue
     if body[index + 3] != f"add {reg}, {reg}, {ldrsw.group(1)}":
         continue
-    tables.append((int(adrp.group(2), 16) + int(add.group(3), 16), reg))
-
-
-# An entry refers to instructions that set the register of the branch to the
-# address that the destination has in the input:
-#   adrp xD, page ; add xD, xD, #offset
-# The destination follows them, or a branch to it does.
-def destination(target, reg):
-    adrp = re.fullmatch(
-        rf"adrp {reg}, 0x[0-9a-f]+( <.*>)?", instructions.get(target, "")
-    )
-    add = re.fullmatch(
-        rf"add {reg}, {reg}, #0x[0-9a-f]+", instructions.get(target + 4, "")
-    )
-    if not adrp or not add:
-        sys.exit(f"the code at 0x{target:x} does not set {reg} to an address")
-    branch = re.fullmatch(
-        r"b 0x([0-9a-f]+)( <.*>)?", instructions.get(target + 8, "")
-    )
-    return int(branch.group(1), 16) if branch else target + 8
-
+    tables.append(int(adrp.group(2), 16) + int(add.group(3), 16))
 
 if len(tables) != len(counts):
     sys.exit(f"{len(tables)} jump tables in {function}, {len(counts)} expected")
-for number, ((table, reg), count) in enumerate(zip(tables, counts)):
+for number, (table, count) in enumerate(zip(tables, counts)):
     for entry in range(count):
-        target = destination(table + read_entry(data, table + 4 * entry), reg)
+        target = table + read_entry(data, table + 4 * entry)
         print(f"table {number} entry {entry}: {instructions.get(target, 'no code')}")

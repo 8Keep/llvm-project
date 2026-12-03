@@ -3359,6 +3359,23 @@ public:
     }
   }
 
+  MCPhysReg getIndirectResultReg() const override { return AArch64::X8; }
+
+  bool stopsExecution(const MCInst &Inst) const override {
+    switch (Inst.getOpcode()) {
+    default:
+      return false;
+    case AArch64::BRK:
+      // Every operand but that of __builtin_debugtrap(), a breakpoint in the
+      // source after which a debugger can continue. isTrap() accepts the six
+      // operands that compilers end a program with.
+      return Inst.getOperand(0).getImm() != 0xf000;
+    case AArch64::HLT:
+    case AArch64::UDF:
+      return true;
+    }
+  }
+
   bool mayChangeFlags(const MCInst &Inst) const override {
     if (isCall(Inst) || hasDefOfPhysReg(Inst, AArch64::NZCV))
       return true;

@@ -97,6 +97,14 @@ cl::opt<bool> MachOReuseUnwindEntries(
         "can no longer unwind from there"),
     cl::init(true), cl::cat(BoltCategory));
 
+static cl::opt<bool> MachOExactJumpTables(
+    "macho-exact-jump-tables",
+    cl::desc("after a jump table branch of a Mach-O input file, leave "
+             "the two registers that compute the destination with the "
+             "values that the code of the input gives them, also where "
+             "no code that reads them was found"),
+    cl::cat(BoltCategory));
+
 static cl::opt<bool> MachOKeepUUID(
     "macho-keep-uuid",
     cl::desc("keep the UUID of a Mach-O input file instead of giving the "
@@ -204,6 +212,7 @@ StringRef MachORewriteInstance::findOwnOptionOnCommandLine() {
                                        &opts::MachOInstrumentPosixExit,
                                        &opts::MachOInstrumentPartial,
                                        &opts::MachOAllowSectionless,
+                                       &opts::MachOExactJumpTables,
                                        &opts::MachOIndirectTargetsReadX16,
                                        &opts::MachOKeepUUID,
                                        &opts::MachONoUnwindFunctions,
@@ -861,7 +870,10 @@ Error MachORewriteInstance::disassembleFunctions() {
   // Find the jump tables.
   JumpTableBoundsAnalysis::Policy JumpTablePolicy;
   JumpTablePolicy.RequireIndexBound = opts::MachOStrictJumpTables;
+  JumpTablePolicy.PreserveInputValues = opts::MachOExactJumpTables;
   JumpTables = std::make_unique<JumpTableBoundsAnalysis>(*BC, JumpTablePolicy);
+  EntryValues = std::make_unique<EntryValueAnalysis>(*BC, *JumpTables,
+                                                     getSystemCallNumberReg());
   std::vector<JumpTableBoundsAnalysis::Rejected> Rejected =
       JumpTables->analyze();
   // The tables are emitted with the code. They cannot be updated in place.
@@ -1089,7 +1101,7 @@ Error MachORewriteInstance::postProcessFunctions() {
 
     // Switch to the jump tables that are emitted with the function.
     if (const std::optional<JumpTableBoundsAnalysis::Obstacle> Obstacle =
-            JumpTables->rewriteDispatches(Function))
+            JumpTables->rewriteDispatches(Function, *EntryValues))
       skipFunction(Function, getSkipReason(*Obstacle));
   }
 

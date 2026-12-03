@@ -62,6 +62,7 @@
 
 #include "bolt/Core/BinaryBasicBlock.h"
 #include "bolt/Core/MCPlusBuilder.h"
+#include "bolt/Passes/EntryValueAnalysis.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -77,7 +78,7 @@ namespace bolt {
 class BinaryContext;
 class BinaryFunction;
 
-class JumpTableBoundsAnalysis {
+class JumpTableBoundsAnalysis final : public JumpTableTargets {
 public:
   /// The policy of the analysis: how conservative it is. A rewriter sets it
   /// from its options.
@@ -88,6 +89,10 @@ public:
     /// another jump table starts, which holds for code that a compiler
     /// generated.
     bool RequireIndexBound{false};
+    /// After a jump table branch, leave the two registers that compute the
+    /// destination with the values that the code of the input gives them, even
+    /// where no code that reads them was found.
+    bool PreserveInputValues{false};
   };
 
   JumpTableBoundsAnalysis(BinaryContext &BC, Policy P) : BC(BC), ThePolicy(P) {}
@@ -157,11 +162,13 @@ public:
   /// Make \p Function, which has a control flow graph, use the jump tables that
   /// are emitted with it: replace the instructions that compute the
   /// destinations. The new instructions leave other values in the two registers
-  /// that the original ones use, so both get the values that the original
-  /// instructions gave them. Return the reason why the function cannot be
-  /// emitted, if there is one: verifyTables() did not confirm its tables, or
-  /// its control flow graph does not match them.
-  std::optional<Obstacle> rewriteDispatches(BinaryFunction &Function);
+  /// that the original ones use. Where code that is executed after the branch
+  /// could read one of them, as determined with \p EntryValues, the register
+  /// gets the value that the original instructions gave it. Return the reason
+  /// why the function cannot be emitted, if there is one: verifyTables() did
+  /// not confirm its tables, or its control flow graph does not match them.
+  std::optional<Obstacle> rewriteDispatches(BinaryFunction &Function,
+                                            EntryValueAnalysis &EntryValues);
 
   /// Return true if analyze() registered a jump table with a function. Such
   /// a table is emitted with the code of its function: the table of the
@@ -178,11 +185,12 @@ public:
   /// was assumed about the table, or the code of the function can be entered at
   /// an address that is not an entry of that graph. Must be called after the
   /// tables are verified.
-  bool getBranchTargets(uint64_t Address, ArrayRef<uint64_t> &Targets) const;
+  bool getBranchTargets(uint64_t Address,
+                        ArrayRef<uint64_t> &Targets) const override;
 
   /// Return true if the instruction at \p Address sets the address that the
   /// entries of a jump table are relative to.
-  bool isTableBase(uint64_t Address) const {
+  bool isTableBase(uint64_t Address) const override {
     return TableBaseSetters.count(Address) != 0;
   }
 
@@ -351,6 +359,14 @@ private:
                              const BinaryBasicBlock &BB, const MCInst &Inst,
                              AddressStateCache &Cache) const;
 
+  /// Return true if the instructions of a jump table branch do not have to keep
+  /// the value of \p Reg: no instruction that can be executed after \p BB reads
+  /// the value that the register has at the end of it, in the function or in
+  /// the code that it calls. \p EntryValues determines what the code of the
+  /// input does with the values that registers have when it is entered.
+  bool isDeadAfter(const BinaryFunction &Function, const BinaryBasicBlock &BB,
+                   MCPhysReg Reg, EntryValueAnalysis &EntryValues);
+
   BinaryContext &BC;
 
   const Policy ThePolicy;
@@ -404,6 +420,9 @@ private:
   /// Functions that the unwind table shows to be code.
   DenseSet<const BinaryFunction *> CodeFunctions;
 
+  /// Functions with an interior address that the code of a function forms.
+  DenseSet<const BinaryFunction *> InteriorAddressFunctions;
+
   /// The addresses of the instructions that set the address which the
   /// entries of a jump table are relative to.
   DenseSet<uint64_t> TableBaseSetters;
@@ -429,10 +448,18 @@ private:
   /// Registers that a function preserves for its caller.
   BitVector CalleeSavedRegs;
 
+  /// Registers that pass arguments to a function and results to its caller.
+  BitVector ArgumentRegs;
+  BitVector ResultRegs;
+
   struct {
     uint64_t NumTables{0};
     uint64_t NumFunctions{0};
     uint64_t NumSizedByBound{0};
+    /// Branches after which a register has the value of the input, and
+    /// those of them after which the register of the branch has.
+    uint64_t NumExact{0};
+    uint64_t NumExactDest{0};
   } Stats;
 };
 

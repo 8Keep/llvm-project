@@ -2006,6 +2006,27 @@ public:
     return false;
   }
 
+  /// Return the register that passes the address of a result which a
+  /// function returns in memory, if this is not one of the registers of
+  /// getRegsUsedAsParams().
+  virtual MCPhysReg getIndirectResultReg() const { return getNoRegister(); }
+
+  /// Return true if the target recognizes \p Inst as an instruction that raises
+  /// an exception, so that execution never continues with the instruction that
+  /// follows it.
+  ///
+  /// This is not isTrap(), which is true only for the traps that a compiler is
+  /// known to emit to end the program at once, whatever a handler of signals
+  /// does: the scanner for gadgets of pointer authentication relies on that, so
+  /// it must not accept more. An analysis uses this method to find where a path
+  /// of execution ends: on "true" it does not examine the code after the
+  /// instruction. "False" does not show that the next instruction is executed:
+  /// it is the default, and a target returns true for the traps that it
+  /// recognizes, such as the trap of a check that a compiler inserts with an
+  /// operand of its own, and not for a breakpoint that a debugger continues
+  /// after.
+  virtual bool stopsExecution(const MCInst &Inst) const { return false; }
+
   /// Return false if \p Inst is known to leave the condition flags as they
   /// are.
   virtual bool mayChangeFlags(const MCInst &Inst) const { return true; }
