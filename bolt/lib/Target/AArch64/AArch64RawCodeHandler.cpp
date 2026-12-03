@@ -51,6 +51,7 @@ public:
   BranchRange getBranchRange() const override;
   std::optional<uint32_t> encodeBranch(uint64_t From,
                                        uint64_t To) const override;
+  const RedirectLayout &getRedirectLayout() const override;
 
 private:
   /// The addresses that instructions put into registers, and the positions of
@@ -463,6 +464,19 @@ namespace {
 /// Largest distances of b, backward and forward.
 constexpr uint64_t BranchBackward = 1ULL << 27;
 constexpr uint64_t BranchForward = (1ULL << 27) - 4;
+/// Largest distances of adrp in pages of 4 KiB.
+constexpr uint64_t AdrpBackward = 1ULL << 20;
+constexpr uint64_t AdrpForward = (1ULL << 20) - 1;
+
+constexpr RawCodeHandler::RedirectLayout Layout = {
+    /*IslandSize=*/16,
+    /*LandingSize=*/8,
+    /*LandingBranchOffset=*/4,
+    /*PageSize=*/4096,
+    /*IslandPageOffset=*/4,
+    /*PagesBackward=*/AdrpBackward,
+    /*PagesForward=*/AdrpForward};
+
 } // namespace
 
 RawCodeHandler::BranchRange AArch64RawCodeHandler::getBranchRange() const {
@@ -484,6 +498,11 @@ std::optional<uint32_t> AArch64RawCodeHandler::encodeBranch(uint64_t From,
     Words = 0 - (From - To) / 4;
   }
   return static_cast<uint32_t>(0x14000000 | (Words & 0x03ffffff));
+}
+
+const RawCodeHandler::RedirectLayout &
+AArch64RawCodeHandler::getRedirectLayout() const {
+  return Layout;
 }
 
 namespace llvm::bolt {

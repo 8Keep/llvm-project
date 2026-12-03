@@ -9,6 +9,7 @@ add_llvm_library(LLVMBOLTPasses
   CacheMetrics.cpp
   DataflowAnalysis.cpp
   DataflowInfoManager.cpp
+  EntryRedirect.cpp
   FarStubSafety.cpp
   FrameAnalysis.cpp
   FrameOptimizer.cpp

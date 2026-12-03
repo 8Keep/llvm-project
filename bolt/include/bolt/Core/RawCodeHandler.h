@@ -384,6 +384,30 @@ public:
   /// not accepted.
   virtual std::optional<uint32_t> encodeBranch(uint64_t From,
                                                uint64_t To) const = 0;
+
+  /// The sizes and the ranges of the code that leads from the entry of a
+  /// function in the input to new code that a branch at the entry does not
+  /// reach (see bolt/Passes/EntryRedirect.h): a branch island, which the branch
+  /// at the entry reaches, and a landing, which reaches the new code with a
+  /// branch.
+  struct RedirectLayout {
+    /// The sizes of an island and of a landing in bytes.
+    uint64_t IslandSize;
+    uint64_t LandingSize;
+    /// The offset in a landing of its branch to the new code.
+    uint64_t LandingBranchOffset;
+    /// An island has the address of its landing as the number of pages
+    /// between the page of one of its instructions and the page of the
+    /// landing, and the rest of the address. The size of a page in bytes,
+    /// the offset of that instruction in the island, and the largest
+    /// numbers of pages, backward and forward.
+    uint64_t PageSize;
+    uint64_t IslandPageOffset;
+    uint64_t PagesBackward;
+    uint64_t PagesForward;
+  };
+
+  virtual const RedirectLayout &getRedirectLayout() const = 0;
 };
 
 std::unique_ptr<RawCodeHandler> createAArch64RawCodeHandler();
