@@ -114,6 +114,24 @@ enum class MemoryContentsType : char {
   POSSIBLE_PIC_JUMP_TABLE, /// Possibly a PIC jump table.
 };
 
+/// Requirements of the input's personality routines on the exception tables
+/// that BOLT writes. The rewriter sets them. The defaults match what the
+/// routines of the C++ runtimes for ELF read.
+struct ExceptionTableConstraints {
+  /// The routines interpret a landing pad as an offset from the start of the
+  /// fragment that the table belongs to, where zero means no landing
+  /// pad. The landing pads of a fragment are in that fragment, and the code
+  /// of a split fragment with a landing pad is preceded by padding. A
+  /// context with this constraint has no fixed load address: with one, the
+  /// table of a fragment with landing pads in several fragments has their
+  /// absolute addresses.
+  bool LandingPadsInOwnFragment = false;
+
+  /// Every fragment of a function with an exception table gets a table,
+  /// also a fragment without a call site.
+  bool TableForEveryFragment = false;
+};
+
 /// The way in which the code that BOLT emits replaces the code of the input.
 enum class CodeMovementMode : uint8_t {
   /// A function is rewritten in the space that it takes in the input. Code
@@ -323,6 +341,9 @@ class BinaryContext {
 
   /// See getCodeEvidence().
   CodeEvidence Evidence;
+
+  /// See getExceptionTableConstraints().
+  ExceptionTableConstraints ExceptionTables;
 
 public:
   static Expected<std::unique_ptr<BinaryContext>>
@@ -1102,6 +1123,17 @@ public:
   /// disassembled. It is empty unless the rewriter fills it.
   CodeEvidence &getCodeEvidence() { return Evidence; }
   const CodeEvidence &getCodeEvidence() const { return Evidence; }
+
+  /// Return the requirements of the input's personality routines on the
+  /// exception tables that BOLT writes.
+  const ExceptionTableConstraints &getExceptionTableConstraints() const {
+    return ExceptionTables;
+  }
+
+  void
+  setExceptionTableConstraints(const ExceptionTableConstraints &Constraints) {
+    ExceptionTables = Constraints;
+  }
 
   const RelocationHandler &getRelocationHandler() const {
     assert(RelocHandler && "relocation handler is not initialized");

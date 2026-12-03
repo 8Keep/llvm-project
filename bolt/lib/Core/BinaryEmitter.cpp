@@ -460,6 +460,9 @@ void BinaryEmitter::emitFunctionBody(BinaryFunction &BF, FunctionFragment &FF,
     BF.duplicateConstantIslands();
   }
 
+  if (BF.hasLandingPadPadding(FF))
+    Streamer.emitBytes(BC.MIB->getTrapFillValue());
+
   LiteralCopyListType LiteralCopies;
   if (!EmitCodeOnly)
     LiteralCopies = assignLiteralCopies(BF, FF);
@@ -1009,8 +1012,26 @@ void BinaryEmitter::emitCFIInstruction(const MCCFIInstruction &Inst) const {
 void BinaryEmitter::emitLSDA(BinaryFunction &BF, const FunctionFragment &FF) {
   const BinaryFunction::CallSitesRange Sites =
       BF.getCallSites(FF.getFragmentNum());
-  if (Sites.empty())
+  if (Sites.empty()) {
+    // If the function has an exception table, an exception that reaches a
+    // call that no call-site entry covers terminates the program. A fragment
+    // without call sites gets a table without entries, so that this holds
+    // for the calls in the fragment.
+    MCSymbol *LSDASymbol =
+        BC.getExceptionTableConstraints().TableForEveryFragment
+            ? BF.getLSDASymbol(FF.getFragmentNum())
+            : nullptr;
+    if (!LSDASymbol)
+      return;
+    Streamer.switchSection(BC.MOFI->getLSDASection());
+    Streamer.emitValueToAlignment(Align(4));
+    Streamer.emitLabel(LSDASymbol);
+    Streamer.emitIntValue(dwarf::DW_EH_PE_omit, 1);    // LPStart format
+    Streamer.emitIntValue(dwarf::DW_EH_PE_omit, 1);    // TType format
+    Streamer.emitIntValue(dwarf::DW_EH_PE_uleb128, 1); // Call site format
+    Streamer.emitULEB128IntValue(0);                   // Call site table length
     return;
+  }
 
   Streamer.switchSection(BC.MOFI->getLSDASection());
 
@@ -1066,8 +1087,12 @@ void BinaryEmitter::emitLSDA(BinaryFunction &BF, const FunctionFragment &FF) {
   } else {
     std::optional<FragmentNum> LPFN = BF.getLPFragment(FF.getFragmentNum());
     const FunctionFragment &LPFragment = BF.getLayout().getFragment(*LPFN);
+    // If the landing pads have to be relative to the start of their fragment,
+    // the code of a fragment that starts with a landing pad is preceded by
+    // padding.
     NeedsLPAdjustment =
-        (!LPFragment.empty() && LPFragment.front()->isLandingPad());
+        !BC.getExceptionTableConstraints().LandingPadsInOwnFragment &&
+        !LPFragment.empty() && LPFragment.front()->isLandingPad();
 
     // Emit LPStart encoding and optionally LPStart.
     if (NeedsLPAdjustment || LPStartSymbol != StartSymbol) {
