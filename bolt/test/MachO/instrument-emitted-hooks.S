@@ -12,7 +12,7 @@
 // RUN: %{mc} -o %t.zero.o && llvm-ar crs %t.zero.a %t.zero.o
 // RUN: %{mc} --defsym=FILE_BACKED=1 -o %t.file.o && llvm-ar crs %t.file.a %t.file.o
 // RUN: %macho_bolt %t.exit -instrument --runtime-instrumentation-lib=%t.zero.a \
-// RUN:   -o %t.exit.out
+// RUN:   --instrumentation-dump-function=_flush -o %t.exit.out
 // RUN: %macho_bolt %t.cxa -instrument --runtime-instrumentation-lib=%t.file.a \
 // RUN:   -skip-funcs=_entry -o %t.cxa.out
 // DEFINE: %{inspect} = %python -B %S/Inputs/instrument-emitted-hooks.py llvm-objdump
@@ -33,7 +33,7 @@
 // HOOK-NEXT:  stp x4, x5, [sp, #32]
 // HOOK-NEXT:  stp x6, x7, [sp, #48]
 // HOOK-NEXT:  str x8, [sp, #64]
-// EXIT-NEXT:  bl setup
+// EXIT-NEXT:  bl fork_setup
 // CXA-NEXT:   bl setup
 // CXA-NEXT:   address x0, fini
 // CXA-NEXT:   mov x1, #0
@@ -83,7 +83,8 @@
 // CXA-NEXT:   +140: no frame record, stack of 0 bytes
 
 // The exit wrapper keeps the status and caller's frame through fini. It must
-// load the slot bound to exit(), not jump back into the patched stub.
+// load the slot bound to exit(), not jump back into the patched stub. The
+// manual hook instead tail-calls dump, so its result goes back to the caller.
 // EXIT-LABEL: exit wrapper:
 // EXIT-NEXT:  sub sp, sp, #32
 // EXIT-NEXT:  stp x29, x30, [sp, #16]
@@ -95,6 +96,8 @@
 // EXIT-NEXT:  add sp, sp, #32
 // EXIT-NEXT:  load x16, exit_slot
 // EXIT-NEXT:  br x16
+// EXIT-LABEL: manual wrapper:
+// EXIT-NEXT:  b dump
 
 // Before setup the handler pointer is null. The guarded indirect call must
 // return to the original call, without disturbing the arguments or LR.
@@ -105,6 +108,7 @@
 // EXIT-NEXT:  ldr x8, [sp], #16
 // EXIT-NEXT:  ldp x0, x30, [sp], #144
 // EXIT-NEXT:  blr x8
+// EXIT-NEXT:  bl flush
 // EXIT-LABEL: indirect handler:
 // EXIT-NEXT:  address x0, handler_ptr
 // EXIT-NEXT:  ldar x0, [x0]

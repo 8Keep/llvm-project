@@ -1,0 +1,92 @@
+## Check that the function named by --instrumentation-dump-function requests a
+## dump of the profile on each of the routes by which the test calls it. The
+## option turns one function that the program already has and already calls into
+## "write the profile now": the function returns 0 once a complete profile is
+## published, the process keeps running, and a later call publishes the counts
+## up to then. The test also makes requests that fail. The function stays where
+## it is, only its first instruction changes, so a caller that BOLT rewrote, a
+## caller that it skipped, a pointer taken at link time, a run-time lookup and a
+## call from another image all arrive there.
+##
+## Two programs. One has a strong, exported function with a side effect, which
+## shows whether any route still runs the original body. The other has the
+## eight-byte weak function without unwind information that a program without
+## a profiling runtime really contains, after 200 MiB of zero-fill.
+##
+## Inputs are cross-linked on every host and, on a Mac with Apple Silicon, also
+## linked by Apple's ld. Running them needs Apple Silicon.
+
+# REQUIRES: bolt-runtime-darwin-arm64
+# DEFINE: %{cc} = %clang %macho_cflags -O2 -fno-unroll-loops -fno-optimize-sibling-calls \
+# DEFINE:   -fno-jump-tables -fno-stack-protector
+# DEFINE: %{lld} = ld64.lld -arch arm64 -platform_version macos 13.0 13.0 \
+# DEFINE:   -syslibroot %S/Inputs/instrument-manual-dump.sdk -lSystem -headerpad 0x8000
+# DEFINE: %{apple} = xcrun --sdk macosx cc -arch arm64 -mmacosx-version-min=13.0 -Wl,-headerpad,0x8000
+# DEFINE: %{hook} = ___llvm_profile_write_file
+# DEFINE: %{check} = %python %S/Inputs/instrument-manual-dump-check.py
+# DEFINE: %{drive} = %python %S/Inputs/instrument-manual-dump.py
+# DEFINE: %{verify} = %python %S/Inputs/instrument-verify.py
+
+# RUN: rm -rf %t && mkdir %t
+# RUN: %{cc} -c %S/Inputs/instrument-manual-dump-daemon.c -o %t/near.o
+# RUN: %{cc} -DFAR_GAP -c %S/Inputs/instrument-manual-dump-daemon.c -o %t/gap.o
+# RUN: %{cc} -c %S/Inputs/instrument-manual-dump-hook.c -o %t/strong.o
+# RUN: %clang %macho_cflags -c %S/Inputs/instrument-manual-dump-stub.S -o %t/stub.o
+# RUN: %{lld} %t/near.o %t/strong.o -o %t/strong.lld
+# RUN: %{lld} %t/gap.o %t/stub.o -o %t/stub.lld
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{apple} %t/near.o %t/strong.o -o %t/strong.apple %}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{apple} %t/gap.o %t/stub.o -o %t/stub.apple %}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{apple} -O2 -dynamiclib -Wl,-undefined,dynamic_lookup \
+# RUN:   %S/Inputs/instrument-manual-dump-dylib.c -o %t/libcaller.dylib %}
+
+# DEFINE: %{in} = strong.lld
+# DEFINE: %{bolt} = %macho_bolt %t/%{in} -instrument -skip-funcs=_skipped_caller \
+# DEFINE:   --instrumentation-file=%t/%{in}.profile/prof.fdata
+
+## Without the option the function is an ordinary function: every caller gets
+## its -1 and its side effect, and there is no profile before the process ends.
+# DEFINE: %{off} = %{bolt} -o %t/%{in}.off > %t/%{in}.off.log 2>&1 && \
+# DEFINE:   FileCheck %s --check-prefix=OFF --implicit-check-not='manual dump' < %t/%{in}.off.log && \
+# DEFINE:   %{check} %t/%{in} %t/%{in}.off %{hook} untouched --wrapper __bolt_instr_dump_hook
+# DEFINE: %{off-run} = %{verify} %t/%{in}.off && \
+# DEFINE:   %{drive} %t/%{in}.off %t/%{in}.profile/prof.fdata --mode=disabled --fork
+
+## One profile name: the wrapper is reached directly, every process that calls
+## the function replaces the same file, and BOLT says so.
+# DEFINE: %{strong} = %{bolt} --instrumentation-dump-function=%{hook} -o %t/%{in}.on > %t/%{in}.on.log 2>&1 && \
+# DEFINE:   FileCheck %s --check-prefixes=ON,SHARED < %t/%{in}.on.log && \
+# DEFINE:   %{check} %t/%{in} %t/%{in}.on %{hook} direct --skipped _skipped_caller --wrapper __bolt_instr_dump_hook
+# DEFINE: %{strong-run} = %{verify} %t/%{in}.on && \
+# DEFINE:   %{drive} %t/%{in}.on %t/%{in}.profile/prof.fdata --mode=enabled \
+# DEFINE:   --styles=direct,tail,pointer,address,skipped,lookup,dylib --dylib=%t/libcaller.dylib
+
+## One profile per process: nothing to warn about. The new code is out of reach
+## of a direct branch, the process ends through POSIX _exit, and the last
+## snapshot is what remains.
+# DEFINE: %{stub} = %{bolt} --instrumentation-dump-function=%{hook} --instrumentation-file-append-pid \
+# DEFINE:   -o %t/%{in}.on > %t/%{in}.on.log 2>&1 && \
+# DEFINE:   FileCheck %s --check-prefix=ON --implicit-check-not='fork descendants' < %t/%{in}.on.log && \
+# DEFINE:   %{check} %t/%{in} %t/%{in}.on %{hook} island --skipped _skipped_caller --wrapper __bolt_instr_dump_hook
+# DEFINE: %{stub-run} = %{verify} %t/%{in}.on && \
+# DEFINE:   %{drive} %t/%{in}.on %t/%{in}.profile/prof.fdata --mode=enabled --append-pid --final=_exit
+
+# RUN: %{off}
+# RUN: %{strong}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{off-run} %}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{strong-run} %}
+# REDEFINE: %{in} = strong.apple
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{off} %}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{strong} %}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{off-run} %}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{strong-run} %}
+
+# REDEFINE: %{in} = stub.lld
+# RUN: %{stub}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{stub-run} %}
+# REDEFINE: %{in} = stub.apple
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{stub} %}
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{stub-run} %}
+
+# OFF: BOLT-INFO: entry redirects:
+# ON: BOLT-INFO: Mach-O manual dump function ___llvm_profile_write_file at 0x{{[0-9a-f]+}} redirects
+# SHARED: fork descendants can dump inherited counters; use --instrumentation-file-append-pid for separate process profiles

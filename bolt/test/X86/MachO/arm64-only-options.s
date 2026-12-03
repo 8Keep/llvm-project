@@ -12,6 +12,8 @@
 # RUN:   | FileCheck %s -DOPTION=macho-keep-uuid
 # RUN: %{elf} --macho-no-unwind-functions=called 2>&1 \
 # RUN:   | FileCheck %s -DOPTION=macho-no-unwind-functions
+# RUN: %{elf} -instrument --instrumentation-dump-function=f 2>&1 \
+# RUN:   | FileCheck %s -DOPTION=instrumentation-dump-function
 
 # DEFINE: %{macho} = not llvm-bolt %t.macho -o %t.out
 # RUN: %{macho} --macho-reuse-unwind-entries=0 2>&1 \

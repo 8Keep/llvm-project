@@ -423,6 +423,12 @@ Error MachORewriteInstance::selectFunctionsToProcess() {
 
   for (auto &BFI : BC->getBinaryFunctions()) {
     BinaryFunction &Function = BFI.second;
+    if (&Function == ManualDumpFunction) {
+      // Calls from relocated code must keep going to the original entry, too.
+      // Emitting an ordinary copy here would let direct calls bypass the dump.
+      skipFunction(Function, SkipReason::ReplacedByProfileDumpFunction);
+      continue;
+    }
     if (Function.isIgnored()) {
       skipFunction(Function, ProfileReader ? SkipReason::NotInProfileOrExcluded
                                            : SkipReason::Excluded);

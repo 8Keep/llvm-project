@@ -29,6 +29,24 @@
 # RUN: %python %S/Inputs/headerpad-value.py --none %t.stdout %t.stderr
 # ALONE: {{^}}BOLT-ERROR: Mach-O instrumentation: [[#MISSED]] out of 4161 functions with counters cannot have their original entry redirected to the new code: calls through these entries would run the original code, which has no counters. The lines of the instrumentation pass above count the functions and the counters that it prepared. Pass --macho-instrument-partial for a profile without the execution of that code{{$}}
 
+## With a function that writes the profile when it is called, the new
+## segment starts with a landing for it, which is in reach of the new code
+## of these entries and taken: they lack a landing. Room after the load
+## commands does not give them one here, which the message says.
+# DEFINE: %{dump} = %{bolt} --instrumentation-dump-function=_leaf3
+# RUN: not %{dump} %t.exe > %t.stdout 2> %t.stderr
+# RUN: cat %t.stdout %t.stderr | FileCheck %s --check-prefixes=TAKEN,TAKEN-VALUE
+# RUN: %python %S/Inputs/headerpad-value.py %t.stdout %t.stderr > %t.dump.pad
+# RUN: %macho_lld_nopad %t.o -headerpad %{readfile:%t.dump.pad} \
+# RUN:   -o %t.dump.relinked
+# RUN: not %{dump} %t.dump.relinked > %t.stdout 2> %t.stderr
+# RUN: cat %t.stdout %t.stderr | FileCheck %s --check-prefixes=TAKEN,TAKEN-ALONE
+# RUN: %python %S/Inputs/headerpad-value.py --none %t.stdout %t.stderr
+# TAKEN:       BOLT-INFO: entry redirects: 0 direct, {{[0-9]+}} via branch islands, [[#TAKEN:]] not redirected
+# TAKEN-NEXT:  BOLT-INFO:   [[#TAKEN]] entries: no room for a landing
+# TAKEN-VALUE: {{^}}BOLT-ERROR: Mach-O instrumentation: [[#TAKEN]] out of {{[0-9]+}} functions with counters cannot have their original entry redirected to the new code: calls through these entries would run the original code, which has no counters. The lines of the instrumentation pass above count the functions and the counters that it prepared. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions; [[#TAKEN]] entries can still lack a landing. Pass --macho-instrument-partial for a profile without the execution of that code{{$}}
+# TAKEN-ALONE: {{^}}BOLT-ERROR: Mach-O instrumentation: [[#TAKEN]] out of {{[0-9]+}} functions with counters cannot have their original entry redirected to the new code: calls through these entries would run the original code, which has no counters. The lines of the instrumentation pass above count the functions and the counters that it prepared. Pass --macho-instrument-partial for a profile without the execution of that code{{$}}
+
   .text
   .globl _main
   .p2align 2

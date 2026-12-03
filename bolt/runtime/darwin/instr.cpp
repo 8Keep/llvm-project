@@ -28,6 +28,8 @@ void __bolt_instr_setup();
 void __bolt_instr_setup_for_forks();
 // Called if no exit callback could be registered.
 void __bolt_instr_registration_failed();
+// Publishes a snapshot of the profile. Returns 0 if it wrote a complete file.
+int __bolt_instr_dump();
 // Publishes the final profile.
 void __bolt_instr_fini();
 
@@ -351,15 +353,21 @@ extern "C" void __bolt_instr_registration_failed() {
 
 namespace {
 
+// A finalizer announces itself before waiting: queued snapshots cannot starve
+// it. A request already holding the claim may finish and atomically publish;
+// the finalizer then writes its own last snapshot. Done closes the CAS gate
+// even to callers descheduled between checking State and claiming DumpThread.
 int requestProfile(bool Final) {
   ProcessWriter *W = getProcessWriter();
-  if (!W)
+  if (!W || (!Final && __atomic_load_n(&W->Finalizing, __ATOMIC_ACQUIRE)))
     return 1;
   uint64_t &DumpThread = W->DumpThread;
   const int64_t TID = darwinThreadID();
   if (TID <= 0)
     return 1;
   constexpr uint64_t Done = ~uint64_t(0);
+  if (__atomic_load_n(&DumpThread, __ATOMIC_ACQUIRE) == uint64_t(TID))
+    return 1; // Never wait on a snapshot interrupted on this thread.
   if (Final)
     __atomic_store_n(&W->Finalizing, true, __ATOMIC_RELEASE);
 
@@ -368,6 +376,8 @@ int requestProfile(bool Final) {
   unsigned Timeouts = 0;
   unsigned OtherWakes = 0;
   for (;;) {
+    if (!Final && __atomic_load_n(&W->Finalizing, __ATOMIC_ACQUIRE))
+      return 1;
     uint64_t Owner = 0;
     if (__atomic_compare_exchange_n(&DumpThread, &Owner, uint64_t(TID), false,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -406,5 +416,9 @@ int requestProfile(bool Final) {
 }
 
 } // namespace
+
+// Zero means this call published a complete cumulative fdata file. No counter
+// is cleared and no callback registration is required for these snapshots.
+extern "C" int __bolt_instr_dump() { return requestProfile(false); }
 
 extern "C" void __bolt_instr_fini() { requestProfile(true); }

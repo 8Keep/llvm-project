@@ -8,10 +8,10 @@
 //
 // This file implements the parts of MachORewriteInstance that are only for
 // instrumentation: the options and their requirements on the image, the plan
-// for what makes the runtime write the profile, the link with the runtime
-// library, and the code that calls the library: its addresses, the room for it
-// in the new segment, the entries of the input that are redirected to it, its
-// contents, and its symbols.
+// for what makes the runtime write the profile, the function that a dump of the
+// profile replaces, the link with the runtime library, and the code that calls
+// the library: its addresses, the room for it in the new segment, the entries
+// of the input that are redirected to it, its contents, and its symbols.
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,6 +26,7 @@
 #include "bolt/RuntimeLibs/InstrumentationRuntimeLibrary.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/BinaryFormat/MachO.h"
+#include "llvm/MC/MCDisassembler/MCDisassembler.h"
 #include "llvm/Object/Archive.h"
 #include "llvm/Object/MachO.h"
 #include "llvm/Support/Endian.h"
@@ -36,6 +37,19 @@ namespace opts {
 
 using namespace llvm;
 extern cl::opt<bool> InstrumentationFileAppendPID;
+
+cl::opt<std::string> MachOInstrumentationDumpFunction(
+    "instrumentation-dump-function", cl::value_desc("input symbol"),
+    cl::desc(
+        "replace an arm64 Mach-O int(void) function, by its exact input "
+        "symbol, with a repeatable cumulative profile dump (0 on success); "
+        "the function must have a dedicated entry address, not one shared by "
+        "linker folding or deduplication, and must not be entered by falling "
+        "through from the preceding code (including a return from a preceding "
+        "call). Use "
+        "--instrumentation-file-append-pid "
+        "for forked processes"),
+    cl::cat(BoltInstrCategory));
 
 cl::opt<bool> MachOInstrumentPosixExit(
     "macho-instrument-posix-exit",
@@ -70,6 +84,12 @@ void MachORewriteInstance::setInstrumentationRuntime() {
 }
 
 Error MachORewriteInstance::planInstrumentation() {
+  if (opts::MachOInstrumentationDumpFunction.getNumOccurrences()) {
+    if (!opts::Instrument || opts::MachOInstrumentationDumpFunction.empty())
+      return createStringError(errc::invalid_argument,
+                               "--instrumentation-dump-function requires "
+                               "--instrument and a nonempty input symbol");
+  }
   if (opts::MachOInstrumentPosixExit && !opts::Instrument)
     return createStringError(
         errc::invalid_argument,
@@ -120,24 +140,237 @@ Error MachORewriteInstance::planInstrumentation() {
   return Error::success();
 }
 
+// Linkers can discard N_ALT_ENTRY and give an epilogue a function start. A
+// straight-line entry block that restores LR from the stack before creating
+// its own frame is not an independently callable int(void) entry.
+static bool restoresIncomingFrame(const BinaryContext &BC,
+                                  const BinaryFunction &Hook) {
+  const auto Bytes = Hook.getData();
+  if (!Bytes)
+    return true;
+  for (uint64_t I = 0; I + 4 <= Hook.getSize(); I += 4) {
+    MCInst Inst;
+    uint64_t Size;
+    if (BC.DisAsm->getInstruction(Inst, Size, Bytes->slice(I, 4),
+                                  Hook.getAddress() + I,
+                                  nulls()) != MCDisassembler::Success ||
+        Size != 4)
+      return true;
+    auto defines = [&](MCRegister Reg) {
+      return llvm::any_of(BC.MIB->defOperands(Inst), [&](const MCOperand &Op) {
+        return Op.isReg() && Op.getReg() == Reg;
+      });
+    };
+    if (BC.MIB->isPop(Inst) && defines(BC.MRI->getRARegister()))
+      return true;
+    if (defines(BC.MIB->getStackPointer()) || BC.MIB->isPush(Inst) ||
+        BC.MIB->isCall(Inst) || BC.MIB->isBranch(Inst) ||
+        BC.MIB->isReturn(Inst))
+      break;
+  }
+  return false;
+}
+
+// A call can end a linker atom (e.g. a call to a panic handler). Its return
+// must not be a path into the hook: this is part of the option's contract,
+// not a noreturn property that the function-starts table can prove.
+static bool callEndsPrecedingAtom(const BinaryContext &BC,
+                                  const object::MachOObjectFile &Obj,
+                                  uint64_t ImageBase,
+                                  const BinaryFunction &Hook,
+                                  uint64_t CallAddress, bool KnownNoReturn) {
+  const uint64_t Entry = Hook.getAddress();
+  const auto Starts = Obj.getFunctionStarts();
+  if (!KnownNoReturn && !llvm::binary_search(Starts, Entry - ImageBase))
+    return false;
+  const BinaryFunction *Preceding =
+      BC.getBinaryFunctionContainingAddress(CallAddress);
+  if (!Preceding || Preceding->getAddress() % 4 ||
+      Preceding->getOriginSection() != Hook.getOriginSection() ||
+      restoresIncomingFrame(BC, Hook))
+    return false;
+  const uint64_t Start = Preceding->getAddress();
+  const auto Bytes = Preceding->getData();
+  if (!Bytes)
+    return false;
+  for (uint64_t PC = Start; PC < CallAddress; PC += 4) {
+    MCInst Inst;
+    uint64_t Size, Target;
+    if (BC.DisAsm->getInstruction(Inst, Size, Bytes->slice(PC - Start, 4), PC,
+                                  nulls()) != MCDisassembler::Success ||
+        Size != 4)
+      return false;
+    if (!BC.MIB->isBranch(Inst) || BC.MIB->isCall(Inst) ||
+        BC.MIB->isReturn(Inst))
+      continue;
+    if (!BC.MIB->evaluateBranch(Inst, PC, Size, Target) || Target == Entry)
+      return false;
+  }
+  // A linker can split the preceding function at an interior label. Look
+  // outside its atom too: a branch into the post-call nops, or past the
+  // hook's first word, is evidence of a shared body. Direct calls and tail
+  // calls from other functions to the primary entry are expected.
+  for (const BinarySection &S : BC.sections()) {
+    if (!S.isText() || S.isVirtual())
+      continue;
+    const StringRef Data = S.getContents();
+    for (uint64_t I = 0; I + 4 <= Data.size(); I += 4) {
+      const uint64_t PC = S.getAddress() + I;
+      if (Hook.containsAddress(PC))
+        continue;
+      const uint32_t Insn = support::endian::read32le(Data.data() + I);
+      auto To = BC.getRawCodeHandler().classify(Insn).getDirectTarget(PC);
+      if (To && ((*To > CallAddress && *To < Entry) ||
+                 (*To > Entry && Hook.containsAddress(*To))))
+        return false;
+    }
+  }
+  return true;
+}
+
+Error MachORewriteInstance::findManualDumpFunction() {
+  StringRef Requested = opts::MachOInstrumentationDumpFunction;
+  if (Requested.empty())
+    return Error::success();
+  auto reject = [&](const Twine &Why) {
+    return createStringError(errc::invalid_argument, "manual dump function '" +
+                                                         Requested +
+                                                         "': " + Why);
+  };
+  for (const auto &Symbol : InputFile->symbols()) {
+    auto Name = Symbol.getName();
+    if (!Name)
+      return Name.takeError();
+    if (*Name != Requested)
+      continue;
+    const auto N = InputFile->getSymbol64TableEntry(Symbol.getRawDataRefImpl());
+    if (N.n_type & MachO::N_STAB)
+      continue;
+    if (ManualDumpFunction)
+      return reject("ambiguous input symbol");
+    if ((N.n_type & MachO::N_TYPE) != MachO::N_SECT)
+      return reject("not a defined section symbol");
+    auto Section = Symbol.getSection();
+    if (!Section)
+      return Section.takeError();
+    if (*Section == InputFile->section_end() || !(*Section)->isText() ||
+        (InputFile->getSectionType(**Section) & MachO::SECTION_TYPE) !=
+            MachO::S_REGULAR)
+      return reject("not in a regular executable code section");
+    const uint64_t Address = N.n_value;
+    BinaryFunction *F = BC->getBinaryFunctionAtAddress(Address);
+    if (!F || F->getSize() < 4 || Address % 4 || !F->getOriginSection() ||
+        !F->getOriginSection()->hasSectionRef() ||
+        F->getOriginSection()->getSectionRef() != **Section)
+      return reject("not a primary function entry with four file-backed "
+                    "instruction bytes");
+    if (BC->StartFunctionAddress && Address == *BC->StartFunctionAddress)
+      return reject("cannot replace LC_MAIN");
+    if (F->getNames().size() != 1 || (N.n_desc & MachO::N_ALT_ENTRY) ||
+        F->isMultiEntry() || FunctionsWithInteriorPointers.count(F))
+      return reject("aliased or alternate function entry");
+    // A linker may list an alternate entry as a function start and discard
+    // N_ALT_ENTRY. Fall-through can reach it with the previous frame active.
+    // Unlike an ordinary direct call, that path cannot tail-call our runtime.
+    const StringRef Bytes = F->getOriginSection()->getContents();
+    uint64_t Before = Address - F->getOriginSection()->getAddress();
+    if (Before > Bytes.size() || Bytes.size() - Before < 4)
+      return reject("entry is outside the file-backed instruction bytes");
+    while (Before >= 4) {
+      Before -= 4;
+      const RawCodeHandler::InstInfo Prev = BC->getRawCodeHandler().classify(
+          support::endian::read32le(Bytes.data() + Before));
+      if (Prev.Kind == RawCodeHandler::InstKind::NoOp) // alignment nop
+        continue;
+      if (Prev.isEndOfExecution())
+        break;
+      if (Prev.Kind == RawCodeHandler::InstKind::Call ||
+          Prev.Kind == RawCodeHandler::InstKind::IndirectCall) { // BL or BLR
+        const uint64_t PC = F->getOriginSection()->getAddress() + Before;
+        const auto Target = Prev.getDirectTarget(PC);
+        const bool CallsExit =
+            Target && llvm::any_of(ExitHooks->ExitStubs, [&](const auto &S) {
+              return S.Address == *Target;
+            });
+        if (callEndsPrecedingAtom(*BC, *InputFile, ImageBase, *F, PC,
+                                  CallsExit))
+          break;
+      }
+      return reject("the preceding code can fall through into it");
+    }
+    if (LoadedCode.isLoaded(Address, Address + 4))
+      return reject("the first instruction is also read as data");
+    for (auto I = InputFile->begin_dices(), E = InputFile->end_dices(); I != E;
+         ++I) {
+      uint32_t O;
+      uint16_t L;
+      I->getOffset(O);
+      I->getLength(L);
+      uint64_t Begin = ImageBase + O;
+      if (Begin < Address + 4 && Address < Begin + L)
+        return reject("the entry overlaps linker-described data in code");
+    }
+    ManualDumpFunction = F;
+  }
+  if (!ManualDumpFunction)
+    return reject("input symbol not found");
+
+  // A compiler that sees the body of the function next to its callers can
+  // replace the calls with the value that the function returns.
+  const uint64_t Address = ManualDumpFunction->getAddress();
+  bool IsCalled = false;
+  for (const auto &[Start, Function] : BC->getBinaryFunctions()) {
+    const BinarySection *Section = Function.getOriginSection();
+    if (IsCalled || !Section || !Section->hasSectionRef() ||
+        Function.getSize() % 4)
+      continue;
+    const char *Code =
+        Section->getContents().data() + (Start - Section->getAddress());
+    for (uint64_t Offset = 0; Offset < Function.getSize(); Offset += 4) {
+      const RawCodeHandler::InstInfo Info = BC->getRawCodeHandler().classify(
+          support::endian::read32le(Code + Offset));
+      if (Info.Kind != RawCodeHandler::InstKind::Branch &&
+          Info.Kind != RawCodeHandler::InstKind::Call)
+        continue;
+      if (Info.getDirectTarget(Start + Offset) == Address) {
+        IsCalled = true;
+        break;
+      }
+    }
+  }
+  if (!IsCalled)
+    BC->errs() << "BOLT-WARNING: Mach-O instrumentation: no code of the image "
+                  "calls "
+               << Requested
+               << " directly. A compiler may inline the calls to a function "
+                  "whose body it sees: define the function in a source file "
+                  "of its own\n";
+  return Error::success();
+}
+
 uint64_t MachORewriteInstance::getExitWrapperAddress(size_t Index) const {
   return StartupAddress + macho_hooks::getStartupStubSize() +
          Index * macho_hooks::getExitWrapperSize();
 }
 
 bool MachORewriteInstance::hasFrontHooks() const {
-  return ExitHooks && !ExitHooks->ExitStubs.empty();
+  return ExitHooks && (ManualDumpFunction || !ExitHooks->ExitStubs.empty());
 }
 
 uint64_t MachORewriteInstance::reservedHookBytes() const {
-  return ExitHooks->getCodeSize();
+  return ExitHooks->getCodeSize() +
+         (ManualDumpFunction ? macho_hooks::ManualWrapperSize : 0);
+}
+
+uint64_t MachORewriteInstance::getManualWrapperAddress() const {
+  return StartupAddress + ExitHooks->getCodeSize();
 }
 
 void MachORewriteInstance::countInstrumentationEntries(uint64_t &Count,
                                                        bool &Far) const {
   const uint64_t Reach = BC->getRawCodeHandler().getBranchRange().Backward;
   if (ExitHooks) {
-    Count += ExitHooks->ExitStubs.size();
+    Count += ExitHooks->ExitStubs.size() + (ManualDumpFunction != nullptr);
     for (const auto &S : ExitHooks->ExitStubs)
       Far |= NewSegmentAddress >= S.Address &&
              NewSegmentAddress - S.Address >= Reach;
@@ -158,6 +391,11 @@ MachORewriteInstance::placeFrontInstrumentationHooks(uint64_t &Front) {
   const RawCodeHandler &RawCode = BC->getRawCodeHandler();
   for (auto [I, Stub] : enumerate(ExitHooks->ExitStubs))
     FarHooks += !RawCode.encodeBranch(Stub.Address, getExitWrapperAddress(I))
+                     .has_value();
+  if (ManualDumpFunction)
+    FarHooks += !RawCode
+                     .encodeBranch(ManualDumpFunction->getAddress(),
+                                   getManualWrapperAddress())
                      .has_value();
   return FarHooks;
 }
@@ -206,9 +444,10 @@ Error MachORewriteInstance::linkInstrumentationRuntime(
 
 Error MachORewriteInstance::installInstrumentationHooks(
     MachOWriter::Segment &Code, MachOWriter::Segment &Data) {
-  auto Setup = Linker->lookupSymbolInfo(opts::MachOInstrumentPosixExit
-                                            ? "__bolt_instr_setup_for_forks"
-                                            : "__bolt_instr_setup");
+  auto Setup = Linker->lookupSymbolInfo(
+      (opts::MachOInstrumentPosixExit || ManualDumpFunction)
+          ? "__bolt_instr_setup_for_forks"
+          : "__bolt_instr_setup");
   auto Fini = Linker->lookupSymbolInfo("__bolt_instr_fini");
   auto RegFailed = Linker->lookupSymbolInfo("__bolt_instr_registration_failed");
   if (!Setup || !Fini || !RegFailed)
@@ -252,6 +491,20 @@ Error MachORewriteInstance::installInstrumentationHooks(
             placeHook(Address, *Wrapper, macho_hooks::getExitWrapperSize()))
       return E;
   }
+  if (ManualDumpFunction) {
+    auto Dump = Linker->lookupSymbolInfo("__bolt_instr_dump");
+    if (!Dump)
+      return createStringError(
+          errc::invalid_argument,
+          "missing __bolt_instr_dump in the Darwin instrumentation runtime");
+    auto Wrapper = macho_hooks::buildManualWrapper(getManualWrapperAddress(),
+                                                   Dump->Address);
+    if (!Wrapper)
+      return Wrapper.takeError();
+    if (Error E = placeHook(getManualWrapperAddress(), *Wrapper,
+                            macho_hooks::ManualWrapperSize))
+      return E;
+  }
   auto Word = Linker->lookupSymbolInfo(
       InstrumentationRuntimeLibrary::get(*BC).getABI().SlideWord);
   if (!Word || Word->Address < Data.Address ||
@@ -293,7 +546,14 @@ size_t MachORewriteInstance::addInstrumentationEntries(
       NeedsIslands |= !RawCode.encodeBranch(S.Address, To).has_value();
     }
   }
-  return Entries.size();
+  const size_t ExitEnd = Entries.size();
+  if (ManualDumpFunction) {
+    const uint64_t From = ManualDumpFunction->getAddress(),
+                   To = getManualWrapperAddress();
+    Entries.push_back({From, To, UINT64_MAX});
+    NeedsIslands |= !RawCode.encodeBranch(From, To).has_value();
+  }
+  return ExitEnd;
 }
 
 Expected<MachORewriteInstance::InstrumentationRedirects>
@@ -322,7 +582,10 @@ MachORewriteInstance::checkInstrumentationRedirects(
           Advice.Text.empty() ? std::string() : ". " + Advice.Text;
       return createStringError(
           errc::not_supported,
-          "cannot redirect requested POSIX _exit stub: " + Why + Hint);
+          (S ? Twine("cannot redirect requested POSIX _exit stub")
+             : Twine("cannot redirect manual dump function '") +
+                   opts::MachOInstrumentationDumpFunction.getValue() + "'") +
+              ": " + Why + Hint);
     }
     const bool Direct = R.Kind == RouteKind::Direct;
     Hooks.DirectHooks += Direct;
@@ -342,7 +605,9 @@ MachORewriteInstance::checkInstrumentationRedirects(
 }
 
 void MachORewriteInstance::printInstrumentationRedirects(
-    const InstrumentationRedirects &Hooks) const {
+    const InstrumentationRedirects &Hooks, const EntryRedirect::Plan &Routes,
+    size_t ExitEnd) const {
+  using namespace EntryRedirect;
   auto Active = *ExitHooks;
   Active.ExitStubs.assign(Hooks.ActiveExits.begin(), Hooks.ActiveExits.end());
   if (Active.ExitStubs.empty() && !Active.Import.isUsable())
@@ -360,8 +625,14 @@ void MachORewriteInstance::printInstrumentationRedirects(
           "when main returns";
     if (Hooks.DirectPosix || Hooks.IslandPosix)
       OS << ", or the image calls _exit() through a redirected stub";
+    if (ManualDumpFunction)
+      OS << ", or the program calls " << opts::MachOInstrumentationDumpFunction;
     OS << ": no atexit import or exit() stub is usable, so exit() itself "
           "will not write a final profile";
+    // Only name what is not in use yet and what this image can use.
+    if (!ManualDumpFunction)
+      OS << ". --instrumentation-dump-function=<symbol> replaces a dedicated "
+            "int(void) function with a profile dump";
     if (!opts::MachOInstrumentPosixExit &&
         llvm::any_of(macho_hooks::planExitHook(*InputFile, true).ExitStubs,
                      [](const macho_hooks::ExitStub &S) {
@@ -372,12 +643,24 @@ void MachORewriteInstance::printInstrumentationRedirects(
             "calls _exit()";
     OS << '\n';
   }
+  if (ManualDumpFunction)
+    BC->outs() << "BOLT-INFO: Mach-O manual dump function "
+               << opts::MachOInstrumentationDumpFunction << " at 0x"
+               << Twine::utohexstr(ManualDumpFunction->getAddress())
+               << " redirects "
+               << (Routes.Routes[ExitEnd].Kind == RouteKind::Direct
+                       ? "directly"
+                       : "via a branch island")
+               << " to a repeatable cumulative profile snapshot; this replaces "
+                  "the entry address, including any folded aliases removed "
+                  "from the symbol table\n";
   if (opts::MachOInstrumentPosixExit) {
     BC->outs() << "BOLT-INFO: Mach-O POSIX _exit stub redirects: "
                << Hooks.DirectPosix << " direct, " << Hooks.IslandPosix
                << " via branch islands\n";
   }
-  if (opts::MachOInstrumentPosixExit && !opts::InstrumentationFileAppendPID) {
+  if ((opts::MachOInstrumentPosixExit || ManualDumpFunction) &&
+      !opts::InstrumentationFileAppendPID) {
     BC->outs()
         << "BOLT-INFO: fork descendants can dump inherited counters; use "
            "--instrumentation-file-append-pid for separate process profiles. "
@@ -393,9 +676,13 @@ void MachORewriteInstance::registerInstrumentationHooks() {
   Writer->addFunctionStart(StartupAddress);
   for (size_t I = 0; I != ExitHooks->ExitStubs.size(); ++I)
     Writer->addFunctionStart(getExitWrapperAddress(I));
+  if (ManualDumpFunction)
+    Writer->addFunctionStart(getManualWrapperAddress());
   // The code has symbols if it has a section.
   if (CodeSections != 0) {
     Writer->addSymbol("__bolt_instr_startup", StartupAddress);
+    if (ManualDumpFunction)
+      Writer->addSymbol("__bolt_instr_dump_hook", getManualWrapperAddress());
     for (size_t I = 0; I != ExitHooks->ExitStubs.size(); ++I)
       Writer->addSymbol(("__bolt_instr_exit_stub." + Twine(I)).str(),
                         getExitWrapperAddress(I));

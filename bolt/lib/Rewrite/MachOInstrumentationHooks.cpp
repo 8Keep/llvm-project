@@ -1467,3 +1467,16 @@ Expected<ExitWrapper> macho_hooks::buildExitWrapper(const ExitStub &Stub,
 
   return Asm.finish<ExitWrapper>(WrapperSize);
 }
+
+Expected<ExitWrapper> macho_hooks::buildManualWrapper(uint64_t Address,
+                                                      uint64_t Runtime) {
+  if (!isAddressRange(Address, ManualWrapperSize) || Address % 4 ||
+      !isAddressRange(Runtime, 4) || Runtime % 4 ||
+      overlaps(Address, ManualWrapperSize, Runtime, 4))
+    return createStringError(errc::invalid_argument,
+                             "invalid manual profile hook address");
+  StubAssembler Asm(Address, "the manual dump wrapper");
+  Asm.setUnwindState(UnwindNoStack);
+  Asm.branch(Runtime, /*IsCall=*/false, "the profile snapshot routine");
+  return Asm.finish<ExitWrapper>(ManualWrapperSize);
+}
