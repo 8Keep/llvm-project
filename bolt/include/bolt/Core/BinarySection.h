@@ -109,11 +109,20 @@ class BinarySection {
   BinarySection &operator=(const BinarySection &) = delete;
   BinarySection &operator=(BinarySection &&) = delete;
 
-  static StringRef getName(SectionRef Section) {
-    return cantFail(Section.getName());
+  static std::string getName(SectionRef Section);
+  /// Return the name by which \p Section of the input file is known to \p BC.
+  static std::string getName(const BinaryContext &BC, SectionRef Section);
+  /// Return true if \p Section has no bytes in the input file. In a Mach-O
+  /// file these are the sections of the three zero-fill types; libObject
+  /// does not count the thread-local zero-fill type among them.
+  static bool isVirtual(SectionRef Section) {
+    const auto *File = dyn_cast<MachOObjectFile>(Section.getObject());
+    if (!File)
+      return Section.isVirtual();
+    return MachO::isVirtualSection(File->getSectionType(Section));
   }
   static StringRef getContentsOrQuit(SectionRef Section) {
-    if (Section.isVirtual())
+    if (isVirtual(Section))
       return StringRef();
 
     Expected<StringRef> ContentsOrErr = Section.getContents();
@@ -131,8 +140,11 @@ class BinarySection {
   /// reflect the new data locations.
   RelocationSetType reorderRelocations(bool Inplace) const;
 
-  void initFromELF();
+  /// Describe a section of a Mach-O input file in terms of the ELF section
+  /// type and flags, which is what the properties of a section are derived
+  /// from.
   void initFromMachO();
+  void initFromELF();
 
   /// Set output info for this section.
   void update(uint8_t *NewData, uint64_t NewSize, unsigned NewAlignment,
@@ -234,8 +246,6 @@ public:
   /// Basic property access.
   ///
   BinaryContext &getBinaryContext() { return BC; }
-  bool isELF() const;
-  bool isMachO() const;
   StringRef getName() const { return Name; }
   uint64_t getAddress() const { return Address; }
   uint64_t getEndAddress() const { return Address + Size; }
@@ -243,16 +253,10 @@ public:
   uint64_t getInputFileOffset() const { return InputFileOffset; }
   Align getAlign() const { return Align(Alignment); }
   uint64_t getAlignment() const { return Alignment; }
-  bool isText() const {
-    if (isELF())
-      return (ELFFlags & ELF::SHF_EXECINSTR);
-    return hasSectionRef() && getSectionRef().isText();
-  }
+  bool isText() const { return (ELFFlags & ELF::SHF_EXECINSTR); }
   bool isData() const {
-    if (isELF())
-      return (ELFType == ELF::SHT_PROGBITS &&
-              (ELFFlags & (ELF::SHF_ALLOC | ELF::SHF_WRITE)));
-    return hasSectionRef() && getSectionRef().isData();
+    return (ELFType == ELF::SHT_PROGBITS &&
+            (ELFFlags & (ELF::SHF_ALLOC | ELF::SHF_WRITE)));
   }
   bool isBSS() const {
     return (ELFType == ELF::SHT_NOBITS &&
@@ -265,14 +269,9 @@ public:
   bool isRelr() const { return ELFType == ELF::SHT_RELR; }
   bool isWritable() const { return (ELFFlags & ELF::SHF_WRITE); }
   bool isAllocatable() const {
-    if (isELF()) {
-      return (ELFFlags & ELF::SHF_ALLOC) && !isTBSS();
-    } else {
-      // On non-ELF assume all sections are allocatable.
-      return true;
-    }
+    return (ELFFlags & ELF::SHF_ALLOC) && !isTBSS();
   }
-  bool isNote() const { return isELF() && ELFType == ELF::SHT_NOTE; }
+  bool isNote() const { return ELFType == ELF::SHT_NOTE; }
   bool isReordered() const { return IsReordered; }
   bool isAnonymous() const { return IsAnonymous; }
   bool isRelro() const { return IsRelro; }

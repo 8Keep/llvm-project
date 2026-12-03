@@ -38,8 +38,27 @@ void BinarySection::addDynamicRelocation(const Relocation &Reloc) {
   DynamicRelocations.emplace(Reloc);
 }
 
+std::string BinarySection::getName(SectionRef Section) {
+  StringRef Name = cantFail(Section.getName());
+  // Names of Mach-O sections are unique only within their segment.
+  if (const auto *MachO = dyn_cast<MachOObjectFile>(Section.getObject()))
+    return (MachO->getSectionFinalSegmentName(Section.getRawDataRefImpl()) +
+            "," + Name)
+        .str();
+  return Name.str();
+}
+
+std::string BinarySection::getName(const BinaryContext &BC,
+                                   SectionRef Section) {
+  // A Mach-O object carries the segment and section names separately. When
+  // emitting ELF for the same input, qualify the name with its segment.
+  if (!BC.emitsELF())
+    return cantFail(Section.getName()).str();
+  return getName(Section);
+}
+
 BinarySection::BinarySection(BinaryContext &BC, SectionRef Section)
-    : BC(BC), Name(getName(Section)), Section(Section),
+    : BC(BC), Name(getName(BC, Section)), Section(Section),
       Contents(getContentsOrQuit(Section)), Address(Section.getAddress()),
       Size(Section.getSize()), Alignment(Section.getAlignment().value()),
       OutputName(Name), SectionNumber(++Count) {
@@ -62,7 +81,7 @@ void BinarySection::initFromMachO() {
   InputFileOffset = MachO->is64Bit() ? MachO->getSection64(Ref).offset
                                      : MachO->getSection(Ref).offset;
 
-  ELFType = Section.isVirtual() ? ELF::SHT_NOBITS : ELF::SHT_PROGBITS;
+  ELFType = isVirtual(Section) ? ELF::SHT_NOBITS : ELF::SHT_PROGBITS;
   ELFFlags = ELF::SHF_ALLOC;
   if (Section.isText())
     ELFFlags |= ELF::SHF_EXECINSTR;
@@ -95,10 +114,6 @@ void BinarySection::initFromMachO() {
     break;
   }
 }
-
-bool BinarySection::isELF() const { return BC.isELF(); }
-
-bool BinarySection::isMachO() const { return BC.isMachO(); }
 
 uint64_t
 BinarySection::hash(const BinaryData &BD,

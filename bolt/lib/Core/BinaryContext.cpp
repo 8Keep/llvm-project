@@ -2723,10 +2723,8 @@ BinaryContext::registerOrUpdateSection(const Twine &Name, unsigned ELFType,
     (void)Flag;
     Section->update(Data, Size, Alignment, ELFType, ELFFlags);
     LLVM_DEBUG(dbgs() << *Section << "\n");
-    // FIXME: Fix section flags/attributes for MachO.
-    if (isELF())
-      assert(Flag == Section->isAllocatable() &&
-             "can't change section allocation status");
+    assert(Flag == Section->isAllocatable() &&
+           "can't change section allocation status");
     return *Section;
   }
 
