@@ -42,6 +42,7 @@ enum MachONoUnwindFunctionsType : char {
 // Options of the rewriter. MachORewriteInstance.cpp and
 // MachORewriteSelection.cpp define them.
 extern llvm::cl::opt<MachONoUnwindFunctionsType> MachONoUnwindFunctions;
+extern llvm::cl::opt<bool> MachOReuseUnwindEntries;
 } // namespace opts
 
 namespace llvm {

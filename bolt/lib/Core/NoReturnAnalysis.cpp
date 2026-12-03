@@ -179,5 +179,57 @@ bool NoReturnAnalysis::isNoReturn(uint64_t Address) {
   return NoReturnAddresses[Address];
 }
 
+bool NoReturnAnalysis::isNoReturnCallee(const MCSymbol &Callee) {
+  uint64_t EntryID = 0;
+  if (const BinaryFunction *Function =
+          BC.getFunctionForSymbol(&Callee, &EntryID)) {
+    if (Function->isInjected())
+      return false;
+    if (!EntryID)
+      return isNoReturn(Function->getAddress());
+    // An address inside a function: a linker can put the code that it inserts
+    // for a far call after a function without naming it.
+    ErrorOr<uint64_t> Address = BC.getSymbolValue(Callee);
+    return Address && isNoReturn(*Address);
+  }
+  const BinaryData *Data = BC.getBinaryDataByName(Callee.getName());
+  return Data && isNoReturn(Data->getAddress());
+}
+
+NoReturnAnalysis::ReachedBlocksTy
+NoReturnAnalysis::findReachedBlocks(const BinaryFunction &Function) {
+  // The execution of a block ends at a call to code that does not return.
+  // Return the instruction after the first such call, if the block has one.
+  auto findNoReturnEnd = [&](const BinaryBasicBlock &BB)
+      -> std::optional<BinaryBasicBlock::const_iterator> {
+    for (auto It = BB.begin(); It != BB.end(); ++It) {
+      if (!BC.MIB->isCall(*It))
+        continue;
+      const MCSymbol *Callee = BC.MIB->getTargetSymbol(*It);
+      if (Callee && isNoReturnCallee(*Callee))
+        return std::next(It);
+    }
+    return std::nullopt;
+  };
+  ReachedBlocksTy Reached;
+  SmallVector<const BinaryBasicBlock *, 16> Worklist;
+  auto reach = [&](const BinaryBasicBlock &BB) {
+    if (Reached.try_emplace(&BB, findNoReturnEnd(BB)).second)
+      Worklist.push_back(&BB);
+  };
+  for (const BinaryBasicBlock &BB : Function)
+    if (Function.isEntryPoint(BB) || BB.isLandingPad())
+      reach(BB);
+  while (!Worklist.empty()) {
+    const BinaryBasicBlock *BB = Worklist.pop_back_val();
+    // A call that does not return has no normal fallthrough.
+    if (Reached.find(BB)->second)
+      continue;
+    for (const BinaryBasicBlock *Successor : BB->successors())
+      reach(*Successor);
+  }
+  return Reached;
+}
+
 } // namespace bolt
 } // namespace llvm

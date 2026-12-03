@@ -430,14 +430,17 @@ TEST(AArch64RawCodeHandlerTest, MatchAddImmediate) {
   EXPECT_EQ(Add->Rd, 1);
   EXPECT_EQ(Add->Rn, 2);
   EXPECT_EQ(Add->Imm, 0x123u);
+  EXPECT_FALSE(Add->IsShifted);
   // add x1, x2, #0xfff, lsl #12
   Add = Handler.matchAddImmediate(a64::addImm(1, 2, 0xfff) | 0x00400000);
   ASSERT_TRUE(Add);
   EXPECT_EQ(Add->Imm, 0xfff000u);
+  EXPECT_TRUE(Add->IsShifted);
   // add x1, x2, #0, lsl #12
   Add = Handler.matchAddImmediate(a64::addImm(1, 2, 0) | 0x00400000);
   ASSERT_TRUE(Add);
   EXPECT_EQ(Add->Imm, 0u);
+  EXPECT_TRUE(Add->IsShifted);
   // add sp, sp, #16 and add x29, sp, #16: 31 is the stack pointer here.
   Add = Handler.matchAddImmediate(a64::addImm(31, 31, 16));
   ASSERT_TRUE(Add);

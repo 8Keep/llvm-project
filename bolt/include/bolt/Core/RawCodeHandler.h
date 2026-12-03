@@ -246,6 +246,10 @@ public:
     uint8_t Rd;
     uint8_t Rn;
     uint64_t Imm;
+    /// True if the instruction has the number in units of the size of a
+    /// page. The instruction that adds the rest of an address to the
+    /// address of its page has the number as it is.
+    bool IsShifted;
   };
 
   /// If the instruction \p Word adds a number to a register that can hold

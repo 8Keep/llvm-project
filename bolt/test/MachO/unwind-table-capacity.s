@@ -5,21 +5,41 @@
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld %t.o -o %t.exe
-# RUN: llvm-bolt %t.exe -o %t.bolt | FileCheck %s
+# RUN: llvm-bolt %t.exe -o %t.bolt --macho-reuse-unwind-entries=0 \
+# RUN:   | FileCheck %s
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
 
 # CHECK: BOLT-INFO: the unwind table has room for the new code of [[#MOVED:]] out of 8001 functions that have unwind information. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} for a table that describes all of them
 # CHECK: BOLT-INFO: [[#MOVED]] out of 8001 functions
 # CHECK: BOLT-INFO:   [[#8001-MOVED]] functions ({{.*}}% of the code) are skipped: no room in the unwind table
 
+## The table has room for all functions if it leaves out the entries of the
+## code of the input that no longer runs: every function is emitted
+## and no code enters one of them at another address than its start.
+# RUN: llvm-bolt %t.exe -o %t.reuse | FileCheck %s --check-prefix=REUSE
+# RUN: llvm-objdump --macho --unwind-info %t.reuse \
+# RUN:   | FileCheck %s --check-prefix=REUSE-TABLE
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.reuse %}
+# REUSE-NOT: BOLT-INFO: the unwind table has room
+# REUSE:     BOLT-INFO: the plan of the unwind table reuses the table entries of 8001 moved functions: BOLT expects their original code not to run
+# REUSE:     BOLT-INFO: 8001 out of 8001 functions (100.0% of the code) were optimized
+# REUSE:     BOLT-INFO: entry redirects: 8001 direct, 0 via branch islands, 0 not redirected
+## One entry without unwind information is left for the code of the input,
+## before the one that ends it.
+# REUSE-TABLE:      Second level index[0]
+# REUSE-TABLE:      [0]: function offset={{.*}}, encoding[{{.*}}]=0x00000000
+# REUSE-TABLE-NEXT: [1]: function offset={{.*}}, encoding[{{.*}}]=0x00000000
+# REUSE-TABLE-NEXT: [2]: function offset={{.*}}, encoding[{{.*}}]=0x0{{[24]}}
+
 ## --macho-allow-sectionless is for a file without room for the header of a
 ## section. In this link the table is in the header padding and would
 ## describe 20 more functions without the header. The file has
 ## room for the header: the new code keeps its section.
 # RUN: %macho_lld_nopad -headerpad 0xc000 %t.o -o %t.room.exe
-# RUN: llvm-bolt %t.room.exe -o %t.room.bolt | FileCheck %s
-# RUN: llvm-bolt %t.room.exe -o %t.room.allow --macho-allow-sectionless \
+# RUN: llvm-bolt %t.room.exe -o %t.room.bolt --macho-reuse-unwind-entries=0 \
 # RUN:   | FileCheck %s
+# RUN: llvm-bolt %t.room.exe -o %t.room.allow --macho-reuse-unwind-entries=0 \
+# RUN:   --macho-allow-sectionless | FileCheck %s
 # RUN: cmp %t.room.bolt %t.room.allow
 
 ## The space that the linker reserves after the load commands is in the

@@ -10,7 +10,8 @@
 # RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 16
 # RUN: %python -c "import sys; print('\n'.join('_main' if g == r == 0 else f'_f{g}_{r}' for r in range(4) for g in range(8)))" > %t.order
 # DEFINE: %{rewrite} = %macho_bolt --no-threads --reorder-functions=user --function-order=%t.order --split-functions --split-eh --split-strategy=random2 --bolt-seed=7
-# RUN: %{rewrite} %t.exe -o %t.out | FileCheck %s
+# DEFINE: %{keep} = %{rewrite} --macho-reuse-unwind-entries=0
+# RUN: %{keep} %t.exe -o %t.out | FileCheck %s
 # RUN: llvm-nm -nm %t.out | FileCheck %s --check-prefix=FAMILY
 # CHECK: the unwind table has room for the new code of 4 out of 32 functions that have unwind information.
 # CHECK: entry redirects: 4 direct, 0 via branch islands, 0 not redirected
@@ -22,7 +23,7 @@
 ## A single hot function takes priority over a larger but colder family.
 # RUN: echo 'no_lbr cycles' > %t.fdata
 # RUN: echo '1 _f7_3 0 1000' >> %t.fdata
-# RUN: %{rewrite} %t.exe -lite=0 -data %t.fdata -o %t.hot | FileCheck %s --check-prefix=HOT
+# RUN: %{keep} %t.exe -lite=0 -data %t.fdata -o %t.hot | FileCheck %s --check-prefix=HOT
 # RUN: llvm-nm -nm %t.hot | FileCheck %s --check-prefix=HOT-SYM
 # HOT: entry redirects: 1 direct, 0 via branch islands, 0 not redirected
 # HOT-SYM: (__BOLT,__text) {{.*}}_f7_3{{$}}

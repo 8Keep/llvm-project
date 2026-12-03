@@ -72,6 +72,10 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// their start.
   DenseSet<const BinaryFunction *> FunctionsWithInteriorPointers;
 
+  /// Functions with instructions that their entry does not lead to. Empty
+  /// with --macho-reuse-unwind-entries=0, which does not read it.
+  DenseSet<const BinaryFunction *> FunctionsWithUnreachedCode;
+
   /// The number and the size of the functions that are skipped, by reason.
   SkippedFunctions Skipped;
 
@@ -142,6 +146,20 @@ class MachORewriteInstance : public RewriteInstanceBase {
 
   using BankRanges = MachOUnwindRewriter::BankRanges;
 
+  /// Return the functions that have an instruction which no path from an
+  /// entry of the function leads to, and that is not a trap: code that
+  /// something else enters.
+  DenseSet<const BinaryFunction *> findFunctionsWithUnreachedCode() const;
+
+  /// Return the functions whose code in the input can be entered at another
+  /// address than its start, as far as the image shows: a symbol, an exported
+  /// symbol or an initializer of the image is inside it, code outside of it
+  /// branches there, code forms an address inside it, an exception table of
+  /// another function has a landing pad there, or it has code that its entry
+  /// does not lead to. BOLT expects that the original code of any other
+  /// function that is emitted does not run once its entry is redirected.
+  DenseSet<const BinaryFunction *> findFunctionsEnteredInside() const;
+
   /// Skip functions if the unwind table of the output has no room to describe
   /// their new code. Reject an input whose header cannot describe the new code.
   Error limitUnwindInfo();
@@ -156,6 +174,9 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// is entered, or if a caller of the function can read x16 after the call.
   /// Set FarStubsAreSafe.
   void checkFarBranches();
+
+  /// Bound the space for landings and alignment before the new functions.
+  uint64_t getMaxFrontBytes() const;
 
   /// True if checkFarBranches() has checked the branches of the functions of
   /// the output: their branches can go through a stub that changes x16. False
@@ -202,6 +223,10 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// Reject the input if a function is emitted, the new code gets no section
   /// header and the output has to have one.
   Error requireCodeSection(const CodeSectionPlan &Plan) const;
+
+  /// Return true if requireCodeSection() allows a run that emits functions to
+  /// continue.
+  bool canEmitCode() const;
 
   /// Return the linker option that makes room in the load commands of the
   /// input for an unwind table that describes all functions, if there is

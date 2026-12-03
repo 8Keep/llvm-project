@@ -154,6 +154,16 @@ public:
   /// Return the functions of the entries of the unwind table of the input.
   EntryFunctions getEntryFunctions() const;
 
+  /// Call \p Callback for each landing pad of the exception tables of the
+  /// input, with the address of the code that the table is for and the
+  /// address of the landing pad. Add the pointers to the personality
+  /// routines of the tables to \p Personalities. Return false if a table,
+  /// its call sites or the pointer to its routine cannot be read, or if a
+  /// table has its landing pads or its call sites in an encoding that
+  /// compilers do not use.
+  bool forEachInputLandingPad(function_ref<void(uint64_t, uint64_t)> Callback,
+                              DenseSet<uint64_t> &Personalities) const;
+
   /// Return the entries of the unwind table of the input for the code that
   /// can still run. An entry is left out if \p IsDead returns true for all
   /// the \p Functions of the entry: the entry before it then covers
@@ -195,6 +205,11 @@ public:
   /// blocks that are aligned. Without the bound no code of the input counts
   /// as dead.
   static bool canBoundNewCode(const BinaryContext &BC);
+
+  /// Return true if \p Name is the name of a personality routine of a
+  /// language runtime that reads exception tables in the format of the C++
+  /// runtime.
+  static bool isCxxPersonalityName(StringRef Name);
 
   /// Return those of getPersonalitiesWithTables() whose routine is not
   /// known to read exception tables in the format that BOLT writes. \p Names
@@ -307,6 +322,16 @@ public:
   /// Return true if the table of the output leaves out the entry of the code
   /// of the input of \p Function, which was emitted.
   bool isInputCodeDead(const BinaryFunction &Function) const;
+
+  /// Return the number of functions whose entry of the input the table
+  /// was planned to leave out, see reuseDeadEntries(), and whose new code
+  /// no direct branch reaches from their entry: the new code is farther
+  /// than the bound of its address that the plan had. Only the direct
+  /// branch is tested. A branch island can still redirect such an entry;
+  /// without a redirect the original code still runs. The table has to
+  /// keep the entry in both cases. An entry that functions share is only
+  /// left out if the code of all of them is dead.
+  uint64_t countLiveCodeWithoutEntry() const;
 
   /// Return the unwind table for the input and for the new code of the
   /// functions that were emitted, whose exception tables \p Linker placed.

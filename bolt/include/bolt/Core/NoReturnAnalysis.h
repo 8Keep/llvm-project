@@ -17,17 +17,23 @@
 #ifndef BOLT_CORE_NO_RETURN_ANALYSIS_H
 #define BOLT_CORE_NO_RETURN_ANALYSIS_H
 
+#include "bolt/Core/BinaryBasicBlock.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
 #include <cstdint>
+#include <optional>
 
 namespace llvm {
+
+class MCSymbol;
+
 namespace bolt {
 
 class BinaryContext;
+class BinaryFunction;
 
 class NoReturnAnalysis {
 public:
@@ -47,6 +53,26 @@ public:
   /// return, or a function without a return that ends in a call to such code or
   /// in a trap. Such functions can end in calls to each other.
   bool isNoReturn(uint64_t Address);
+
+  /// Return true if a call to the code that \p Callee stands for does not
+  /// return. A call can reach a function of another image through code that the
+  /// linker put in between, and a function of the image does not return either
+  /// if it ends in such a call.
+  bool isNoReturnCallee(const MCSymbol &Callee);
+
+  /// The blocks of a function that are reached, each with the position where
+  /// its execution ends if it ends in the block: the instruction after the
+  /// first call that does not return.
+  using ReachedBlocksTy =
+      DenseMap<const BinaryBasicBlock *,
+               std::optional<BinaryBasicBlock::const_iterator>>;
+
+  /// Return the blocks of \p Function, which has a control flow graph, that
+  /// its entry points and its landing pads lead to. A call that does not
+  /// return has no normal fallthrough: the instructions after it are not
+  /// reached from it. An exception leaves such a call by unwinding to a
+  /// landing pad, and the landing pads are starts of their own.
+  ReachedBlocksTy findReachedBlocks(const BinaryFunction &Function);
 
 private:
   /// A summary of what the code at an address shows by itself about whether it

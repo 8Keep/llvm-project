@@ -555,6 +555,93 @@ MachOUnwindRewriter::getEntryFunctions() const {
   return Result;
 }
 
+bool MachOUnwindRewriter::forEachInputLandingPad(
+    function_ref<void(uint64_t, uint64_t)> Callback,
+    DenseSet<uint64_t> &Personalities) const {
+  // The tables that the unwind table names, and those of the FDEs.
+  std::vector<std::pair<uint64_t, uint64_t>> Tables;
+  for (const CompactUnwindEntry &Entry : UnwindInfo.entries()) {
+    if (!Entry.LSDA)
+      continue;
+    Tables.emplace_back(Entry.Address, Entry.LSDA);
+    if (Entry.Personality)
+      Personalities.insert(Entry.Personality);
+  }
+  if (EHFrame) {
+    const auto EHFrameSections = BC->getSectionByName("__TEXT,__eh_frame");
+    DWARFDataExtractor EHFrameData(
+        EHFrameSections.begin()->second->getContents(),
+        /*IsLittleEndian=*/true, /*AddressSize=*/8);
+    for (const dwarf::FrameEntry &Entry : EHFrame->entries()) {
+      const auto *FDE = dyn_cast<dwarf::FDE>(&Entry);
+      if (!FDE)
+        continue;
+      const std::optional<uint64_t> LSDA = FDE->getLSDAAddress();
+      if (!LSDA)
+        continue;
+      // A pointer to the table or to the routine that the parser does not
+      // read as the unwinder does.
+      const dwarf::CIE *CIE = FDE->getLinkedCIE();
+      if (!CIE || !isReadableAddressEncoding(CIE->getLSDAPointerEncoding()))
+        return false;
+      // An FDE without an exception table has a pointer of 0, which the
+      // parser returns as an address like any other pointer. The pointer
+      // is after the length of the FDE, the 4 bytes that lead to its CIE,
+      // the address and the size of the code, and the size of what follows.
+      uint64_t Offset = FDE->getOffset();
+      EHFrameData.getInitialLength(&Offset);
+      Offset += 4;
+      EHFrameData.getEncodedPointer(&Offset, CIE->getFDEPointerEncoding(), 0);
+      EHFrameData.getEncodedPointer(&Offset, CIE->getFDEPointerEncoding(), 0);
+      EHFrameData.getULEB128(&Offset);
+      if (!EHFrameData
+               .getEncodedPointer(&Offset, CIE->getLSDAPointerEncoding() & 0x0f,
+                                  0)
+               .value_or(0))
+        continue;
+      if (CIE->getPersonalityAddress()) {
+        if (!(CIE->getPersonalityEncoding().value_or(0) &
+              dwarf::DW_EH_PE_indirect))
+          return false;
+        Personalities.insert(*CIE->getPersonalityAddress());
+      }
+      Tables.emplace_back(FDE->getInitialLocation(), *LSDA);
+    }
+  }
+
+  for (const auto &[Address, LSDA] : Tables) {
+    ErrorOr<BinarySection &> Section = BC->getSectionForAddress(LSDA);
+    if (!Section || Section->isVirtual())
+      return false;
+    DWARFDataExtractor Data(Section->getContents(), /*IsLittleEndian=*/true,
+                            /*AddressSize=*/8);
+    Expected<LSDATable> Table = LSDATable::parse(
+        Data, LSDA - Section->getAddress(), Section->getAddress(), Address);
+    if (!Table) {
+      consumeError(Table.takeError());
+      return false;
+    }
+    if (Error E = Table->checkCallSites()) {
+      consumeError(std::move(E));
+      return false;
+    }
+    // The encodings that the reader reads the way the runtime does: landing
+    // pads relative to the start of the function, and call sites that are
+    // numbers.
+    const uint8_t CallSiteEncoding = Table->getCallSiteEncoding();
+    if (Table->getLPStartEncoding() != dwarf::DW_EH_PE_omit ||
+        (CallSiteEncoding != dwarf::DW_EH_PE_uleb128 &&
+         CallSiteEncoding != dwarf::DW_EH_PE_udata2 &&
+         CallSiteEncoding != dwarf::DW_EH_PE_udata4 &&
+         CallSiteEncoding != dwarf::DW_EH_PE_udata8))
+      return false;
+    for (const LSDATable::CallSite &CS : Table->getCallSites())
+      if (CS.LandingPad)
+        Callback(Address, CS.LandingPad);
+  }
+  return true;
+}
+
 std::vector<CompactUnwindEntry> MachOUnwindRewriter::getLiveInputEntries(
     const EntryFunctions &Functions,
     function_ref<bool(const BinaryFunction &)> IsDead) const {
@@ -684,6 +771,11 @@ bool MachOUnwindRewriter::canBoundNewCode(const BinaryContext &BC) {
          !BC.PreserveBlocksAlignment;
 }
 
+bool MachOUnwindRewriter::isCxxPersonalityName(StringRef Name) {
+  return Name == "___gxx_personality_v0" || Name == "___objc_personality_v0" ||
+         Name == "___gcc_personality_v0" || Name == "_rust_eh_personality";
+}
+
 DenseSet<uint64_t> MachOUnwindRewriter::findUnknownPersonalities(
     const DenseMap<uint64_t, StringRef> &Names) const {
   // The pointers to the personality routines of functions with an exception
@@ -691,10 +783,7 @@ DenseSet<uint64_t> MachOUnwindRewriter::findUnknownPersonalities(
   DenseMap<uint64_t, bool> IsKnown;
   for (const uint64_t Pointer : getPersonalitiesWithTables()) {
     // The routines of the language runtimes, which are in other images.
-    const StringRef Name = Names.lookup(Pointer);
-    IsKnown[Pointer] =
-        Name == "___gxx_personality_v0" || Name == "___objc_personality_v0" ||
-        Name == "___gcc_personality_v0" || Name == "_rust_eh_personality";
+    IsKnown[Pointer] = isCxxPersonalityName(Names.lookup(Pointer));
   }
 
   // Another routine, like the one that a Rust program has a copy of, is assumed
@@ -1211,7 +1300,14 @@ MachOUnwindRewriter::buildLinkedUnwindInfo(const BOLTLinker &Linker,
       Ranges.push_back({Address, Address + Size, Entry});
     }
   }
-  return buildUnwindInfo(std::move(Ranges), NewSegmentAddress, Banks);
+  if (!ReusedDeadCode)
+    return buildUnwindInfo(std::move(Ranges), NewSegmentAddress, Banks);
+  const std::vector<CompactUnwindEntry> LiveEntries = getLiveInputEntries(
+      getEntryFunctions(), [&](const BinaryFunction &Function) {
+        return isInputCodeDead(Function);
+      });
+  return buildUnwindInfo(std::move(Ranges), NewSegmentAddress, Banks,
+                         &LiveEntries);
 }
 
 bool MachOUnwindRewriter::isInputCodeDead(
@@ -1222,6 +1318,29 @@ bool MachOUnwindRewriter::isInputCodeDead(
          Function.isEmitted() && FunctionUnwindInfo.count(&Function) &&
          BC->getRawCodeHandler().encodeBranch(Function.getAddress(),
                                               Function.getOutputAddress());
+}
+
+uint64_t MachOUnwindRewriter::countLiveCodeWithoutEntry() const {
+  if (!ReusedDeadCode)
+    return 0;
+  // The table was planned without an entry of the input if the code of all
+  // functions of the entry was to be dead.
+  auto wasToBeDead = [&](const BinaryFunction *Function) {
+    return ReusedDeadCode->count(Function) && Function->isEmitted() &&
+           FunctionUnwindInfo.count(Function);
+  };
+  const EntryFunctions Input = getEntryFunctions();
+  DenseSet<const BinaryFunction *> Live;
+  for (const auto &[First, Last] : Input.Ranges) {
+    const ArrayRef<const BinaryFunction *> Functions =
+        ArrayRef(Input.Functions).slice(First, Last - First);
+    if (Functions.empty() || !llvm::all_of(Functions, wasToBeDead))
+      continue;
+    for (const BinaryFunction *Function : Functions)
+      if (!isInputCodeDead(*Function))
+        Live.insert(Function);
+  }
+  return Live.size();
 }
 
 } // namespace bolt

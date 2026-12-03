@@ -1218,6 +1218,148 @@ std::array<uint64_t, 4> row(unsigned I, uint32_t Encoding,
 }
 std::array<uint64_t, 4> none(unsigned I) { return row(I, 0); }
 
+/// The results of forEachInputLandingPad() for an image.
+struct InputLandingPads {
+  bool AreRead = false;
+  std::vector<std::pair<uint64_t, uint64_t>> LandingPads;
+  DenseSet<uint64_t> Personalities;
+};
+
+/// Read the landing pads of an image with the function \p F, whose FDE
+/// names the exception table \p Table, and with a second FDE that has no
+/// exception table. With \p IsTableInEHFrame the FDE names a copy of the
+/// table that is in the section of the FDEs, after the entry that ends
+/// them.
+InputLandingPads readLandingPads(const DwarfFunction &F,
+                                 const std::string &Table,
+                                 bool IsTableInEHFrame = false) {
+  AArch64TestImage Image;
+  AArch64TestImage::Section &Text =
+      Image.addSection("__TEXT,__text", TextAddress);
+  for (const uint32_t Word : F.Code)
+    Text.emit(Word);
+  while (Text.here() < TextAddress + 64)
+    Text.emit(a64::brk(1));
+  Text.emit(a64::ret());
+  addData(Image, "__DATA,__got", GotAddress, std::string(16, '\0'));
+  addData(Image, "__TEXT,__gcc_except_tab", TablesAddress, Table);
+  auto getEHFrame = [&](uint64_t LSDA) {
+    EHFrameBuilder EHFrame;
+    const uint64_t CIE = EHFrame.add(F.CIE);
+    const bool HasLSDA = StringRef(F.CIE.Augmentation).contains('L');
+    EHFrame.addFDE(CIE, TextAddress, 4 * F.Code.size(), F.Program, HasLSDA,
+                   LSDA);
+    EHFrame.addFDE(CIE, TextAddress + 64, 4, "", HasLSDA);
+    return EHFrame.get();
+  };
+  std::string EHFrame = getEHFrame(F.LSDA);
+  if (IsTableInEHFrame)
+    EHFrame = getEHFrame(EHFrameAddress + EHFrame.size()) + Table;
+  addData(Image, "__TEXT,__eh_frame", EHFrameAddress, EHFrame);
+  InputLandingPads Result;
+  if (!Image.create()) {
+    ADD_FAILURE() << "no image";
+    return Result;
+  }
+  Image.addFunction("function", TextAddress, F.Code.size());
+  MachOUnwindRewriter Unwind;
+  if (Error E = Unwind.read(Image.getBC(), ImageBase)) {
+    ADD_FAILURE() << toString(std::move(E));
+    return Result;
+  }
+  Result.AreRead = Unwind.forEachInputLandingPad(
+      [&](uint64_t Address, uint64_t LandingPad) {
+        Result.LandingPads.emplace_back(Address, LandingPad);
+      },
+      Result.Personalities);
+  return Result;
+}
+
+TEST(MachOUnwindRewriter, InputLandingPads) {
+  using LandingPads = std::vector<std::pair<uint64_t, uint64_t>>;
+  // Two call sites: the first instruction, with a landing pad 12 bytes
+  // after the start of the function, and the second one, without one.
+  const std::string Table("\xff\xff\x01\x08\x00\x04\x0c\x00\x04\x04\x00\x00",
+                          12);
+  DwarfFunction F;
+  F.CIE.Augmentation = "zPLR";
+  F.CIE.Personality = GotAddress;
+  F.LSDA = TablesAddress;
+  {
+    const InputLandingPads Found = readLandingPads(F, Table);
+    EXPECT_TRUE(Found.AreRead);
+    EXPECT_EQ(Found.LandingPads,
+              LandingPads({{TextAddress, TextAddress + 12}}));
+    EXPECT_EQ(Found.Personalities, DenseSet<uint64_t>({GotAddress}));
+  }
+  // A table in the section of the FDEs: the pointer to it is not that of an FDE
+  // without a table, which is 0.
+  {
+    const InputLandingPads Found =
+        readLandingPads(F, Table, /*IsTableInEHFrame=*/true);
+    EXPECT_TRUE(Found.AreRead);
+    EXPECT_EQ(Found.LandingPads,
+              LandingPads({{TextAddress, TextAddress + 12}}));
+  }
+  // Bytes that are not an exception table: call sites in no encoding, and a
+  // base of the landing pads in none.
+  EXPECT_FALSE(readLandingPads(F, std::string(16, '\xff')).AreRead);
+  EXPECT_FALSE(readLandingPads(F, "\x50" + std::string(15, '\0')).AreRead);
+  // Landing pads relative to an address that the table has a pointer to,
+  // and call sites that are not unsigned numbers: the reader does not read
+  // these as the runtime does.
+  EXPECT_FALSE(
+      readLandingPads(
+          F,
+          std::string("\x9b\x00\x10\x00\x00\xff\x01\x04\x00\x04\x0c\x00", 12))
+          .AreRead);
+  EXPECT_FALSE(readLandingPads(F, std::string("\xff\xff\x0b\x0d", 4) +
+                                      std::string("\x00\x00\x00\x00", 4) +
+                                      std::string("\x04\x00\x00\x00", 4) +
+                                      std::string("\x0c\x00\x00\x00", 4) +
+                                      std::string("\x00", 1))
+                   .AreRead);
+  // An exception table that is in no section.
+  {
+    DwarfFunction Outside = F;
+    Outside.LSDA = ImageBase + 0x20000;
+    EXPECT_FALSE(readLandingPads(Outside, Table).AreRead);
+  }
+  // A pointer to the exception table that the reader does not follow.
+  {
+    DwarfFunction Indirect = F;
+    Indirect.CIE.LSDAEncoding = dwarf::DW_EH_PE_indirect | PCRel8;
+    EXPECT_FALSE(readLandingPads(Indirect, Table).AreRead);
+  }
+  // The address of the personality routine instead of the address of a
+  // pointer to it.
+  {
+    DwarfFunction Direct = F;
+    Direct.CIE.PersonalityEncoding =
+        dwarf::DW_EH_PE_pcrel | dwarf::DW_EH_PE_sdata4;
+    EXPECT_FALSE(readLandingPads(Direct, Table).AreRead);
+  }
+  // No personality routine.
+  {
+    DwarfFunction Plain = F;
+    Plain.CIE.Augmentation = "zLR";
+    const InputLandingPads Found = readLandingPads(Plain, Table);
+    EXPECT_TRUE(Found.AreRead);
+    EXPECT_EQ(Found.LandingPads,
+              LandingPads({{TextAddress, TextAddress + 12}}));
+    EXPECT_TRUE(Found.Personalities.empty());
+  }
+  // No exception table: nothing to read.
+  {
+    DwarfFunction Without = F;
+    Without.LSDA = 0;
+    const InputLandingPads Found = readLandingPads(Without, Table);
+    EXPECT_TRUE(Found.AreRead);
+    EXPECT_TRUE(Found.LandingPads.empty());
+    EXPECT_TRUE(Found.Personalities.empty());
+  }
+}
+
 TEST(MachOUnwindRewriter, EntryFunctions) {
   // An entry for two functions, one that starts inside a function and
   // one for the rest of the code.
@@ -2133,6 +2275,80 @@ TEST(MachOUnwindRewriter, InputCodeIsDead) {
   EXPECT_TRUE(Image.Unwind.isInputCodeDead(Function));
   Image.Unwind.forgetFunction(Function);
   EXPECT_FALSE(Image.Unwind.isInputCodeDead(Function));
+}
+
+TEST(MachOUnwindRewriter, LiveCodeWithoutEntry) {
+  // An entry for the function 0, one for the functions 1 and 2, and one for
+  // the other functions.
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7},
+                   {{UnwindImage::getAddress(0), ModeFrame | 1, 0, 0},
+                    {UnwindImage::getAddress(1), ModeFrame | 2, 0, 0},
+                    {UnwindImage::getAddress(3), ModeFrame | 3, 0, 0}},
+                   8);
+  ASSERT_TRUE(Image.IsValid);
+  auto setReached = [&](unsigned I, bool IsReached) {
+    BinaryFunction &Function = *Image.Functions[I];
+    Function.setOutputAddress(IsReached ? NewSegmentAddress + 64 * I
+                                        : Function.getAddress() + 0x8000000);
+    Function.setEmitted();
+  };
+  for (unsigned I = 0; I < 8; ++I)
+    setReached(I, false);
+  // The table keeps the entries of the input.
+  EXPECT_EQ(Image.Unwind.countLiveCodeWithoutEntry(), 0u);
+
+  // A table that was planned without the entries of the functions 0, 1 and
+  // 2: no branch reaches the new code of any of them.
+  Image.Unwind.reuseDeadEntries(Image.getSet({0, 1, 2}));
+  EXPECT_EQ(Image.Unwind.countLiveCodeWithoutEntry(), 3u);
+  setReached(0, true);
+  EXPECT_EQ(Image.Unwind.countLiveCodeWithoutEntry(), 2u);
+  // The functions 1 and 2 keep their entry if the code of one of them is
+  // in use.
+  setReached(1, true);
+  EXPECT_EQ(Image.Unwind.countLiveCodeWithoutEntry(), 1u);
+  setReached(2, true);
+  EXPECT_EQ(Image.Unwind.countLiveCodeWithoutEntry(), 0u);
+
+  // The entry of the functions 1 and 2 was never to go if the code of the
+  // function 2 was not to be dead: the function 1 counts no more.
+  setReached(1, false);
+  EXPECT_EQ(Image.Unwind.countLiveCodeWithoutEntry(), 1u);
+  Image.Unwind.reuseDeadEntries(Image.getSet({0, 1}));
+  EXPECT_EQ(Image.Unwind.countLiveCodeWithoutEntry(), 0u);
+  setReached(0, false);
+  EXPECT_EQ(Image.Unwind.countLiveCodeWithoutEntry(), 1u);
+}
+
+TEST(MachOUnwindRewriter, LiveCodeWithoutSharedEntry) {
+  // An entry for the function 0, one for the functions 1 and 2, and one for
+  // the other functions. The table was planned without the entry of the
+  // functions 1 and 2.
+  ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7},
+                   {{UnwindImage::getAddress(0), ModeFrame | 1, 0, 0},
+                    {UnwindImage::getAddress(1), ModeFrame | 2, 0, 0},
+                    {UnwindImage::getAddress(3), ModeFrame | 3, 0, 0}},
+                   8);
+  ASSERT_TRUE(Image.IsValid);
+  Image.Unwind.reuseDeadEntries(Image.getSet({1, 2}));
+  // No direct branch reaches the new code of the function 1.
+  BinaryFunction &Far = *Image.Functions[1];
+  Far.setOutputAddress(Far.getAddress() + 0x8000000);
+  Far.setEmitted();
+
+  // The function 2 is not emitted after all: the table keeps the entry for
+  // its original code, so the original code of the function 1 has it too.
+  BinaryFunction &Other = *Image.Functions[2];
+  Other.setOutputAddress(NewSegmentAddress);
+  EXPECT_EQ(Image.Unwind.countLiveCodeWithoutEntry(), 0u);
+  // The function 2 is emitted and a direct branch reaches its new code:
+  // only the original code of the function 1 still needs the entry.
+  Other.setEmitted();
+  EXPECT_EQ(Image.Unwind.countLiveCodeWithoutEntry(), 1u);
+  // The function 2 is forgotten, as a function that is skipped after the
+  // plan is: the table keeps the entry for its original code.
+  Image.Unwind.forgetFunction(Other);
+  EXPECT_EQ(Image.Unwind.countLiveCodeWithoutEntry(), 0u);
 }
 
 } // namespace

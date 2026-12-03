@@ -14,6 +14,8 @@
 # RUN:   | FileCheck %s -DOPTION=macho-no-unwind-functions
 
 # DEFINE: %{macho} = not llvm-bolt %t.macho -o %t.out
+# RUN: %{macho} --macho-reuse-unwind-entries=0 2>&1 \
+# RUN:   | FileCheck %s -DOPTION=macho-reuse-unwind-entries
 # RUN: %{macho} --macho-indirect-targets-read-x16=all 2>&1 \
 # RUN:   | FileCheck %s -DOPTION=macho-indirect-targets-read-x16
 # RUN: %{macho} --macho-allow-sectionless 2>&1 \
