@@ -33,6 +33,8 @@ StringRef getSkipReasonText(SkipReason Reason) {
     return "code or data with the address of the end of its section";
   case SkipReason::NoUnwindInfo:
     return "no unwind information";
+  case SkipReason::DwarfUnwindInfoWithoutTableEntry:
+    return "DWARF unwind information without an entry of the unwind table";
   case SkipReason::DwarfUnwindInfoNotCompact:
     return "DWARF unwind information that has no compact encoding";
   case SkipReason::UnwindInfoOfOtherFunction:
@@ -47,6 +49,8 @@ StringRef getSkipReasonText(SkipReason Reason) {
     return "unsupported exception table";
   case SkipReason::UnknownPersonality:
     return "exception table for an unknown personality routine";
+  case SkipReason::TooManyPersonalities:
+    return "too many personality routines";
   case SkipReason::NoInstructions:
     return "no instructions";
   case SkipReason::UnsupportedInstruction:

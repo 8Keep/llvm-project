@@ -52,6 +52,18 @@ Error MachORewriteInstance::checkPersonalities() {
   return Error::success();
 }
 
+void MachORewriteInstance::limitPersonalities() {
+  const auto &FunctionUnwindInfo = Unwind.getFunctionEntries();
+  const SmallVector<uint64_t, MachOUnwindRewriter::MaxPersonalities>
+      Personalities = Unwind.selectPersonalities();
+  for (auto &BFI : BC->getBinaryFunctions()) {
+    auto It = FunctionUnwindInfo.find(&BFI.second);
+    if (It != FunctionUnwindInfo.end() && It->second.Personality &&
+        !is_contained(Personalities, It->second.Personality))
+      skipFunction(BFI.second, SkipReason::TooManyPersonalities);
+  }
+}
+
 Error MachORewriteInstance::limitUnwindInfo() {
   // An input without an unwind section still needs a legal segment layout.
   // It has no table capacity to budget, and its ordinary copies need none.

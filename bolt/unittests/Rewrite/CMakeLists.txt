@@ -20,6 +20,7 @@ endif()
 add_bolt_unittest_with_input_files(RewriteTests
   ${section_tests}
   MachODyldInfoTest.cpp
+  MachOFDEsTest.cpp
   MachOTestUtils.cpp
   MachOUnsupportedOptionsTest.cpp
   MachOUnwindInfoTest.cpp
