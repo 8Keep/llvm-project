@@ -27,8 +27,10 @@ using namespace bolt;
 
 void RuntimeLibrary::anchor() {}
 
-std::string RuntimeLibrary::getLibPathByToolPath(StringRef ToolPath,
-                                                 StringRef LibFileName) {
+/// Return the path at which \p LibFileName is searched for among the libraries
+/// of the tool at \p ToolPath.
+static SmallString<128> getLibPathNextToTool(StringRef ToolPath,
+                                             StringRef LibFileName) {
   StringRef Dir = llvm::sys::path::parent_path(ToolPath);
   SmallString<128> LibPath = llvm::sys::path::parent_path(Dir);
   llvm::sys::path::append(LibPath, "lib" LLVM_LIBDIR_SUFFIX);
@@ -39,6 +41,12 @@ std::string RuntimeLibrary::getLibPathByToolPath(StringRef ToolPath,
     llvm::sys::path::append(LibPath, "lib" LLVM_LIBDIR_SUFFIX);
   }
   llvm::sys::path::append(LibPath, LibFileName);
+  return LibPath;
+}
+
+std::string RuntimeLibrary::getLibPathByToolPath(StringRef ToolPath,
+                                                 StringRef LibFileName) {
+  SmallString<128> LibPath = getLibPathNextToTool(ToolPath, LibFileName);
   if (!llvm::sys::fs::exists(LibPath)) {
     // If it is a symlink, check the directory that the symlink points to.
     if (llvm::sys::fs::is_symlink_file(ToolPath)) {

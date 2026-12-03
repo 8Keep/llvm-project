@@ -44,11 +44,14 @@ extern cl::opt<JumpTableSupportLevel> JumpTables;
 
 std::string
 InstrumentationRuntimeLibrary::getRuntimePath(StringRef ToolPath) const {
-  return getLibPath(ToolPath,
-                    ABI.ArchiveName.empty() ||
-                            opts::RuntimeInstrumentationLib.getNumOccurrences()
-                        ? StringRef(opts::RuntimeInstrumentationLib)
-                        : ABI.ArchiveName);
+  return getLibPath(ToolPath, getRuntimeFileName());
+}
+
+StringRef InstrumentationRuntimeLibrary::getRuntimeFileName() const {
+  return ABI.ArchiveName.empty() ||
+                 opts::RuntimeInstrumentationLib.getNumOccurrences()
+             ? StringRef(opts::RuntimeInstrumentationLib)
+             : StringRef(ABI.ArchiveName);
 }
 
 Error InstrumentationRuntimeLibrary::adjustCommandLineOptions(
