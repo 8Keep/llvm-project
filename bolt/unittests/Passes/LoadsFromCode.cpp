@@ -128,6 +128,36 @@ TEST_F(LoadsFromCodeTest, PCRelativeLoads) {
   EXPECT_FALSE(Loads.isLoaded(Address, K));
 }
 
+TEST_F(LoadsFromCodeTest, LoadsAcrossABranch) {
+  // A function forms the address of another one and branches to a load
+  // after the first instruction of a third one.
+  const uint64_t Victim = addFunction({a64::nop(), a64::ret()});
+  const uint64_t Former = here();
+  const uint64_t Loader = Former + 4 * 3;
+  addFunction({a64::adr(8, Former, Victim), a64::nop(),
+               a64::b(Former + 8, Loader + 4)});
+  ASSERT_EQ(addFunction({a64::nop(), a64::ldr(0, 8), a64::ret()}), Loader);
+  // The same inside one function, with the load more than four
+  // instructions after the one that forms the address.
+  const uint64_t Second = addFunction({a64::nop(), a64::ret()});
+  const uint64_t Far = here();
+  addFunction({a64::adr(8, Far, Second), a64::cbz(0, Far + 4, Far + 28),
+               a64::nop(), a64::nop(), a64::nop(), a64::nop(), a64::ret(),
+               a64::ldrb(0, 8), a64::ret()});
+  // The code at the target of the branch loads another value into the
+  // register before the load through it: nothing but its age ends
+  // the address of a register, as inside a function.
+  const uint64_t Third = addFunction({a64::nop(), a64::ret()});
+  const uint64_t Other = here();
+  addFunction({a64::adr(8, Other, Third), a64::cbz(0, Other + 4, Other + 28),
+               a64::nop(), a64::nop(), a64::nop(), a64::nop(), a64::ret(),
+               a64::ldr(8, 9), a64::ldr(0, 8), a64::ret()});
+  scan();
+  EXPECT_EQ(
+      loaded(),
+      Ranges({{Victim, Victim + 8}, {Second, Second + 1}, {Third, Third + 8}}));
+}
+
 TEST_F(LoadsFromCodeTest, LoadsThroughAnAddress) {
   const uint64_t Address = here();
   const uint64_t K = Address + 4 * 13;

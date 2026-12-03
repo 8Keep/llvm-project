@@ -230,6 +230,25 @@ public:
   virtual void findLoads(ArrayRef<uint8_t> Code, uint64_t Address,
                          SmallVectorImpl<LoadedBytes> &Loads) const = 0;
 
+  /// Find the loads in the code \p TargetCode at \p TargetAddress through the
+  /// addresses that the code \p BranchCode at \p BranchCodeAddress leaves in
+  /// registers, and append them to \p Loads. \p BranchCode ends with a branch
+  /// to an address in its word, and \p TargetCode is the code at that address:
+  /// it is executed after \p BranchCode if the branch is taken.
+  ///
+  /// The loads are the ones that findLoads() reports for the two pieces as one
+  /// piece of code, without the loads in \p BranchCode. As in findLoads(), an
+  /// instruction that gives a register another value does not make the handler
+  /// forget the address that the register had: a branch can skip the
+  /// instruction, and the value can be the address again. An address that the
+  /// target follows into the register replaces the one that the register had,
+  /// and an address expires with its age.
+  virtual void
+  findLoadsAcrossBranch(ArrayRef<uint8_t> BranchCode,
+                        uint64_t BranchCodeAddress,
+                        ArrayRef<uint8_t> TargetCode, uint64_t TargetAddress,
+                        SmallVectorImpl<LoadedBytes> &Loads) const = 0;
+
   /// The padding at the end of code: bytes that assemblers and linkers fill
   /// the space between the code of a function and the next function with,
   /// which is never executed.

@@ -56,6 +56,8 @@ class BinarySection {
   unsigned ELFType;            // ELF section type
   unsigned ELFFlags;           // ELF section flags
   bool IsRelro{false};         // GNU RELRO section (read-only after relocation)
+  bool HasSomeInstructions{false}; // Mach-O section that is marked as having
+                                   // instructions next to other contents
 
   // Relocations associated with this section. Relocation offsets are
   // wrt. to the original section address and size.
@@ -254,6 +256,15 @@ public:
   Align getAlign() const { return Align(Alignment); }
   uint64_t getAlignment() const { return Alignment; }
   bool isText() const { return (ELFFlags & ELF::SHF_EXECINSTR); }
+  /// Return true if the section can have instructions: a code section, or a
+  /// section of a Mach-O file that is marked as having some instructions
+  /// (S_ATTR_SOME_INSTRUCTIONS), which an assembler sets for a section with
+  /// instructions that is not declared as code. BOLT finds no functions in a
+  /// section of the second kind and leaves it as it is, but its instructions
+  /// can refer to the code that BOLT moves. A search for references to code, in
+  /// which finding more references causes more functions to be skipped, uses
+  /// this and not isText(): see bolt/Passes/InstructionRuns.h.
+  bool canHaveInstructions() const { return isText() || HasSomeInstructions; }
   bool isData() const {
     return (ELFType == ELF::SHT_PROGBITS &&
             (ELFFlags & (ELF::SHF_ALLOC | ELF::SHF_WRITE)));
