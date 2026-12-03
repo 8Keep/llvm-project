@@ -21,9 +21,11 @@ extern const uint8_t __bolt_instr_tables[];
 // Not a pointer or dyld fixup. BOLT patches this word with its own unslid VA.
 extern const uint64_t __bolt_instr_linktime_address;
 
-// Looked up by BOLT. The code it places at the entry of the image calls the
-// setup function before the program starts.
+// Looked up by BOLT. The code it places at the entry of the image calls one
+// of the two setup functions before the program starts: the second one if
+// the descendants of a fork are to write profiles of their own.
 void __bolt_instr_setup();
+void __bolt_instr_setup_for_forks();
 // Called if no exit callback could be registered.
 void __bolt_instr_registration_failed();
 // Publishes the final profile.
@@ -40,6 +42,7 @@ namespace {
 
 enum DarwinState : uint8_t { Cold, Starting, Collecting };
 DarwinState State;
+bool ProfileForks;
 struct ProcessWriter {
   uint64_t PID;
   alignas(8) uint64_t DumpThread;
@@ -48,6 +51,9 @@ struct ProcessWriter {
 ProcessWriter InitialWriter;
 ProcessWriter *Writer;
 
+// A fork child inherits counters and immutable, fully-published target nodes,
+// not ownership of a write in progress on a possibly vanished thread. Publish
+// an initialized replacement in one CAS, with no transient reset-owner lock.
 ProcessWriter *getProcessWriter() {
   if (__atomic_load_n(&State, __ATOMIC_ACQUIRE) != Collecting)
     return nullptr;
@@ -55,7 +61,22 @@ ProcessWriter *getProcessWriter() {
   auto *W = __atomic_load_n(&Writer, __ATOMIC_ACQUIRE);
   if (W->PID == PID)
     return W;
-  return nullptr;
+  if (!ProfileForks)
+    return nullptr;
+  // A first-time fork adopter may be interrupted inside mmap. Its mapping
+  // stays private until CAS; do not retain a pointer to another writer's
+  // request-local recovery/allocator state.
+  auto *Fresh = static_cast<ProcessWriter *>(
+      __mmap(0, sizeof(ProcessWriter), PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (Fresh == MAP_FAILED)
+    return nullptr;
+  Fresh->PID = PID; // anonymous mapping has an unclaimed (zero) DumpThread
+  if (__atomic_compare_exchange_n(&Writer, &W, Fresh, false, __ATOMIC_ACQ_REL,
+                                  __ATOMIC_ACQUIRE))
+    return Fresh;
+  __munmap(Fresh, sizeof(ProcessWriter));
+  return W; // another caller adopted this process
 }
 
 // Every indirect call site has an append-only list, with its head stored in
@@ -290,7 +311,7 @@ extern "C" __attribute__((naked)) void __bolt_instr_indirect_tailcall() {
 }
 #endif
 
-static void setupDarwin() {
+static void setupDarwin(bool Forks) {
   DarwinState Expected = Cold;
   if (!__atomic_compare_exchange_n(&State, &Expected, Starting, false,
                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
@@ -307,6 +328,7 @@ static void setupDarwin() {
     return;
   }
   InitialWriter.PID = __getpid();
+  ProfileForks = Forks;
   __atomic_store_n(&Writer, &InitialWriter, __ATOMIC_RELEASE);
   TextBaseAddress = reinterpret_cast<uint64_t>(&__bolt_instr_linktime_address) -
                     __bolt_instr_linktime_address;
@@ -319,7 +341,8 @@ static void setupDarwin() {
                    __bolt_instr_indirect_tailcall, __ATOMIC_RELEASE);
 }
 
-extern "C" void __bolt_instr_setup() { setupDarwin(); }
+extern "C" void __bolt_instr_setup() { setupDarwin(false); }
+extern "C" void __bolt_instr_setup_for_forks() { setupDarwin(true); }
 
 extern "C" void __bolt_instr_registration_failed() {
   report("BOLT: exit callback registration failed; the profile will be "

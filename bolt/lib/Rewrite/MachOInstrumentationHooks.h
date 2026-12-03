@@ -201,10 +201,13 @@ Expected<StartupStub> buildStartupStub(const ExitImport &Import,
 enum class ExitStubKind : uint8_t {
   /// exit() of the C library, the symbol _exit. It runs the exit handlers.
   Exit,
+  /// _exit() of POSIX, the symbol __exit. It ends the process at once.
+  PosixExit,
 };
 
-/// A stub of the image for the C function exit() of the system library, and
-/// the pointer that the stub loads the address of exit() from.
+/// A stub of the image for the function exit() or _exit() of the system
+/// library, and the pointer that the stub loads the address of the function
+/// from.
 struct ExitStub {
   /// Unslid address of the stub: adrp x16; ldr x16; br x16. Replacing its first
   /// instruction with a branch redirects the calls to exit().
@@ -238,18 +241,24 @@ enum class ExitHookMode : uint8_t {
 };
 
 /// The way in which the exit routine of the runtime is called, decided from the
-/// image alone. The modes exclude each other: the exit routine is never
-/// registered and called by a wrapper as well.
+/// image and from whether a wrapper of _exit() is requested. The modes exclude
+/// each other: the exit routine is never registered and called by a wrapper of
+/// exit() as well. A wrapper of _exit() is used with a registered exit routine
+/// too, as _exit() does not run it.
 struct ExitHookPlan {
   ExitHookMode Mode = ExitHookMode::ReturnFromMain;
   /// The import for buildStartupStub(), in every mode. It is usable in the
   /// mode Registration only.
   ExitImport Import;
-  /// The stubs that need a wrapper each. Not empty in the mode ExitWrappers
-  /// only.
+  /// The stubs for which a wrapper is planned, one each. Only a stub that is
+  /// redirected reaches its wrapper. In the mode ExitWrappers these are the
+  /// stubs of exit() and, if they were requested, of _exit(): at least one. In
+  /// the mode Registration these are the stubs of _exit() that were requested,
+  /// and there can be none. Empty in the mode ReturnFromMain.
   std::vector<ExitStub> ExitStubs;
-  /// What was found about exit() but is not used and why, and which calls of
-  /// exit() the wrappers do not see. Import.Notes has the same for the
+  /// Notes on what was found about exit() and _exit() but is not used and why,
+  /// and on the calls to them that the wrappers do not see. Nothing about
+  /// exit() in the mode Registration. Import.Notes has the same for the
   /// registration.
   std::vector<std::string> Notes;
 
@@ -278,7 +287,22 @@ struct ExitHookPlan {
 /// The wrappers see the calls to exit() that the image makes through these
 /// stubs. They do not see exit() called by another image, through a pointer to
 /// exit(), or by the system when the last thread ends.
-ExitHookPlan planExitHook(object::MachOObjectFile &Obj);
+///
+/// With \p IncludePosixExit the stubs of _exit(), the symbol __exit, are
+/// searched for in the same way and added to the stubs of the plan, even when
+/// the exit routine is registered: neither a registered exit routine nor a
+/// wrapper of exit() runs when the image calls _exit(). The wrapper cannot
+/// distinguish _exit() in ordinary code from _exit() in a signal handler or a
+/// vfork() child before exec. Profile dumps are not async-signal-safe and must
+/// not run in a child that shares its parent's address space.
+///
+/// An ordinary fork() child inherits the counters. Use
+/// --instrumentation-file-append-pid to preserve a separate snapshot for each
+/// process; otherwise the last successful dump replaces the same file. The
+/// file is published atomically, but sampling its counters is not a
+/// transaction. Without \p IncludePosixExit the symbol __exit is ignored.
+ExitHookPlan planExitHook(object::MachOObjectFile &Obj,
+                          bool IncludePosixExit = false);
 
 /// Size of a wrapper of a stub of exit() in bytes. It does not depend on the
 /// addresses.
@@ -297,10 +321,10 @@ struct ExitWrapper {
   SmallVector<StubUnwindRange, 8> Unwind;
 };
 
-/// Create the wrapper of \p Stub for the address \p Address. \p Fini is the
-/// exit routine, void fini(void). Both are unslid addresses of the output
-/// image, multiples of 4, and \p Fini and the pointer of the stub have to be
-/// less than 4 GiB away from the wrapper.
+/// Create the wrapper of \p Stub, a stub of exit() or of _exit(), for the
+/// address \p Address. \p Fini is the exit routine, void fini(void). Both are
+/// unslid addresses of the output image, multiples of 4, and \p Fini and the
+/// pointer of the stub have to be less than 4 GiB away from the wrapper.
 ///
 /// The caller redirects the stub by replacing its first instruction with a
 /// branch to the wrapper, directly or through code that enters the wrapper

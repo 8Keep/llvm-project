@@ -27,7 +27,7 @@ namespace bolt {
 /// exit functions.
 struct MachORewriteInstance::InstrumentationRedirects {
   uint64_t DirectHooks = 0, IslandHooks = 0;
-  uint64_t DirectExit = 0, IslandExit = 0;
+  uint64_t DirectPosix = 0, IslandPosix = 0, DirectExit = 0, IslandExit = 0;
   SmallVector<macho_hooks::ExitStub, 2> ActiveExits;
 };
 

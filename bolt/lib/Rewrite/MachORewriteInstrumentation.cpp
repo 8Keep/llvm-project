@@ -35,6 +35,16 @@
 namespace opts {
 
 using namespace llvm;
+extern cl::opt<bool> InstrumentationFileAppendPID;
+
+cl::opt<bool> MachOInstrumentPosixExit(
+    "macho-instrument-posix-exit",
+    cl::desc(
+        "dump the Mach-O instrumentation profile before the executable's "
+        "verified POSIX _exit stub; do not use if the stub can run in a "
+        "signal handler or a vfork child before exec. Use "
+        "--instrumentation-file-append-pid for separate fork-child profiles"),
+    cl::init(false), cl::cat(BoltInstrCategory));
 
 cl::opt<bool> MachOInstrumentPartial(
     "macho-instrument-partial",
@@ -60,6 +70,10 @@ void MachORewriteInstance::setInstrumentationRuntime() {
 }
 
 Error MachORewriteInstance::planInstrumentation() {
+  if (opts::MachOInstrumentPosixExit && !opts::Instrument)
+    return createStringError(
+        errc::invalid_argument,
+        "--macho-instrument-posix-exit requires --instrument");
   if (opts::MachOInstrumentPartial && !opts::Instrument)
     return createStringError(
         errc::invalid_argument,
@@ -83,7 +97,7 @@ Error MachORewriteInstance::planInstrumentation() {
       return createStringError(errc::not_supported,
                                "Mach-O instrumentation requires LC_MAIN");
     ExitHooks = std::make_unique<macho_hooks::ExitHookPlan>(
-        macho_hooks::planExitHook(*InputFile));
+        macho_hooks::planExitHook(*InputFile, opts::MachOInstrumentPosixExit));
     // Nothing of a program runs after _Exit().
     for (const object::SymbolRef &Symbol : InputFile->symbols()) {
       Expected<uint32_t> Flags = Symbol.getFlags();
@@ -192,7 +206,9 @@ Error MachORewriteInstance::linkInstrumentationRuntime(
 
 Error MachORewriteInstance::installInstrumentationHooks(
     MachOWriter::Segment &Code, MachOWriter::Segment &Data) {
-  auto Setup = Linker->lookupSymbolInfo("__bolt_instr_setup");
+  auto Setup = Linker->lookupSymbolInfo(opts::MachOInstrumentPosixExit
+                                            ? "__bolt_instr_setup_for_forks"
+                                            : "__bolt_instr_setup");
   auto Fini = Linker->lookupSymbolInfo("__bolt_instr_fini");
   auto RegFailed = Linker->lookupSymbolInfo("__bolt_instr_registration_failed");
   if (!Setup || !Fini || !RegFailed)
@@ -270,7 +286,10 @@ size_t MachORewriteInstance::addInstrumentationEntries(
     for (auto [I, S] : enumerate(ExitHooks->ExitStubs)) {
       // The exit hooks have priority when branch islands are scarce.
       const uint64_t To = getExitWrapperAddress(I);
-      Entries.push_back({S.Address, To, UINT64_MAX});
+      Entries.push_back({S.Address, To,
+                         S.Kind == macho_hooks::ExitStubKind::PosixExit
+                             ? UINT64_MAX
+                             : UINT64_MAX - 1});
       NeedsIslands |= !RawCode.encodeBranch(S.Address, To).has_value();
     }
   }
@@ -298,6 +317,12 @@ MachORewriteInstance::checkInstrumentationRedirects(
                    << Why << '\n';
         continue;
       }
+      const RoomAdvice Advice = getAdviceForAll(/*ForTable=*/false);
+      const std::string Hint =
+          Advice.Text.empty() ? std::string() : ". " + Advice.Text;
+      return createStringError(
+          errc::not_supported,
+          "cannot redirect requested POSIX _exit stub: " + Why + Hint);
     }
     const bool Direct = R.Kind == RouteKind::Direct;
     Hooks.DirectHooks += Direct;
@@ -305,8 +330,13 @@ MachORewriteInstance::checkInstrumentationRedirects(
     if (!S)
       continue;
     Hooks.ActiveExits.push_back(*S);
-    Hooks.DirectExit += Direct;
-    Hooks.IslandExit += !Direct;
+    if (S->Kind == macho_hooks::ExitStubKind::PosixExit) {
+      Hooks.DirectPosix += Direct;
+      Hooks.IslandPosix += !Direct;
+    } else {
+      Hooks.DirectExit += Direct;
+      Hooks.IslandExit += !Direct;
+    }
   }
   return Hooks;
 }
@@ -324,10 +354,35 @@ void MachORewriteInstance::printInstrumentationRedirects(
                << " direct, " << Hooks.IslandExit << " via branch islands\n";
   // Without a registration and without a redirected stub of exit(), a return
   // from main is the only exit of the program that llvm-bolt hooked by default.
-  if (!Active.Import.isUsable() && !Hooks.DirectExit && !Hooks.IslandExit)
-    BC->errs() << "BOLT-WARNING: Mach-O instrumentation: profiles are written "
-                  "only when main returns: no atexit import or exit() stub is "
-                  "usable, so exit() itself will not write a final profile\n";
+  if (!Active.Import.isUsable() && !Hooks.DirectExit && !Hooks.IslandExit) {
+    raw_ostream &OS = BC->errs();
+    OS << "BOLT-WARNING: Mach-O instrumentation: profiles are written only "
+          "when main returns";
+    if (Hooks.DirectPosix || Hooks.IslandPosix)
+      OS << ", or the image calls _exit() through a redirected stub";
+    OS << ": no atexit import or exit() stub is usable, so exit() itself "
+          "will not write a final profile";
+    if (!opts::MachOInstrumentPosixExit &&
+        llvm::any_of(macho_hooks::planExitHook(*InputFile, true).ExitStubs,
+                     [](const macho_hooks::ExitStub &S) {
+                       return S.Kind == macho_hooks::ExitStubKind::PosixExit;
+                     }))
+      OS << ". --macho-instrument-posix-exit also writes one at _exit(); do "
+            "not use it if a signal handler or a vfork child before exec "
+            "calls _exit()";
+    OS << '\n';
+  }
+  if (opts::MachOInstrumentPosixExit) {
+    BC->outs() << "BOLT-INFO: Mach-O POSIX _exit stub redirects: "
+               << Hooks.DirectPosix << " direct, " << Hooks.IslandPosix
+               << " via branch islands\n";
+  }
+  if (opts::MachOInstrumentPosixExit && !opts::InstrumentationFileAppendPID) {
+    BC->outs()
+        << "BOLT-INFO: fork descendants can dump inherited counters; use "
+           "--instrumentation-file-append-pid for separate process profiles. "
+           "A shared path can overwrite another process's profile\n";
+  }
   if (ExitHooks->Import.isUsable())
     for (const auto &Note : ExitHooks->Import.Notes)
       BC->outs() << "BOLT-INFO: " << Note << '\n';

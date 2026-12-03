@@ -47,8 +47,10 @@ enum MachONoUnwindFunctionsType : char {
 // MachORewriteInstrumentation.cpp and MachORewriteSelection.cpp define them.
 extern llvm::cl::opt<bool> MachOAllowSectionless;
 extern llvm::cl::opt<bool> MachOInstrumentPartial;
+extern llvm::cl::opt<bool> MachOInstrumentPosixExit;
 extern llvm::cl::opt<MachONoUnwindFunctionsType> MachONoUnwindFunctions;
 extern llvm::cl::opt<bool> MachOReuseUnwindEntries;
+
 } // namespace opts
 
 namespace llvm {
