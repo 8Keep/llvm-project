@@ -76,10 +76,17 @@ void reassignSectionAddress(jitlink::LinkGraph &LG,
 struct JITLinkLinker::Context : jitlink::JITLinkContext {
   JITLinkLinker &Linker;
   JITLinkLinker::SectionsMapper MapSections;
+  /// The destination of the failure of the link, and the flag that says whether
+  /// the link is over: both are read when jitlink::link() returns.
+  Error &Failure;
+  bool &Done;
 
-  Context(JITLinkLinker &Linker, JITLinkLinker::SectionsMapper MapSections)
+  Context(JITLinkLinker &Linker, JITLinkLinker::SectionsMapper Mapper,
+          Error &Failure, bool &Done)
       : JITLinkContext(&Linker.Dylib), Linker(Linker),
-        MapSections(MapSections) {}
+        MapSections(std::move(Mapper)), Failure(Failure), Done(Done) {}
+
+  ~Context() { Done = true; }
 
   jitlink::JITLinkMemoryManager &getMemoryManager() override {
     return *Linker.MM;
@@ -112,8 +119,7 @@ struct JITLinkLinker::Context : jitlink::JITLinkContext {
   }
 
   void notifyFailed(Error Err) override {
-    errs() << "BOLT-ERROR: JITLink failed: " << Err << '\n';
-    exit(1);
+    Failure = joinErrors(std::move(Failure), std::move(Err));
   }
 
   void
@@ -204,8 +210,25 @@ void JITLinkLinker::loadObject(MemoryBufferRef Obj,
     exit(1);
   }
 
-  auto Ctx = std::make_unique<Context>(*this, MapSections);
-  jitlink::link(std::move(*LG), std::move(Ctx));
+  Error Failure = linkGraph(std::move(*LG), std::move(MapSections));
+  if (Failure) {
+    errs() << "BOLT-ERROR: JITLink failed: " << Failure << '\n';
+    // It is printed. Destroy it: a leak checker reports the payload of a
+    // live Error, which is after a tagged pointer, as possibly lost.
+    consumeError(std::move(Failure));
+    exit(1);
+  }
+}
+
+Error JITLinkLinker::linkGraph(std::unique_ptr<jitlink::LinkGraph> G,
+                               SectionsMapper MapSections) {
+  Error Failure = Error::success();
+  bool Done = false;
+  jitlink::link(
+      std::move(G),
+      std::make_unique<Context>(*this, std::move(MapSections), Failure, Done));
+  assert(Done && "the link continues after jitlink::link() has returned");
+  return Failure;
 }
 
 std::optional<JITLinkLinker::SymbolInfo>
