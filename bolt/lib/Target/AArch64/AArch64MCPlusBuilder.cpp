@@ -22,6 +22,7 @@
 #include "bolt/Core/BinaryFunction.h"
 #include "bolt/Core/MCInstUtils.h"
 #include "bolt/Core/MCPlusBuilder.h"
+#include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCDisassembler/MCDisassembler.h"
@@ -41,7 +42,7 @@ using namespace bolt;
 
 namespace opts {
 extern cl::OptionCategory BoltInstrCategory;
-static cl::opt<bool> NoLSEAtomics(
+cl::opt<bool> NoLSEAtomics(
     "no-lse-atomics",
     cl::desc("generate instrumentation code sequence without using LSE atomic "
              "instruction"),
@@ -64,7 +65,12 @@ namespace {
   Inst.addOperand(MCOperand::createReg(RegName));
 }
 
-static void createPushRegisters(MCInst &Inst, MCPhysReg Reg1, MCPhysReg Reg2) {
+/// Push \p Reg1 and \p Reg2 after moving the stack pointer down by \p Slots
+/// 8-byte slots. The registers take the two lowest slots.
+static void createPushRegisters(MCInst &Inst, MCPhysReg Reg1, MCPhysReg Reg2,
+                                int Slots = 2) {
+  assert(Slots >= 2 && Slots <= 64 && Slots % 2 == 0 &&
+         "Invalid size of the stack adjustment");
   Inst.clear();
   unsigned NewOpcode = AArch64::STPXpre;
   Inst.setOpcode(NewOpcode);
@@ -72,10 +78,14 @@ static void createPushRegisters(MCInst &Inst, MCPhysReg Reg1, MCPhysReg Reg2) {
   Inst.addOperand(MCOperand::createReg(Reg1));
   Inst.addOperand(MCOperand::createReg(Reg2));
   Inst.addOperand(MCOperand::createReg(AArch64::SP));
-  Inst.addOperand(MCOperand::createImm(-2));
+  Inst.addOperand(MCOperand::createImm(-Slots));
 }
 
-static void createPopRegisters(MCInst &Inst, MCPhysReg Reg1, MCPhysReg Reg2) {
+/// Mirrors createPushRegisters().
+static void createPopRegisters(MCInst &Inst, MCPhysReg Reg1, MCPhysReg Reg2,
+                               int Slots = 2) {
+  assert(Slots >= 2 && Slots <= 63 && Slots % 2 == 0 &&
+         "Invalid size of the stack adjustment");
   Inst.clear();
   unsigned NewOpcode = AArch64::LDPXpost;
   Inst.setOpcode(NewOpcode);
@@ -83,7 +93,7 @@ static void createPopRegisters(MCInst &Inst, MCPhysReg Reg1, MCPhysReg Reg2) {
   Inst.addOperand(MCOperand::createReg(Reg1));
   Inst.addOperand(MCOperand::createReg(Reg2));
   Inst.addOperand(MCOperand::createReg(AArch64::SP));
-  Inst.addOperand(MCOperand::createImm(2));
+  Inst.addOperand(MCOperand::createImm(Slots));
 }
 
 static void loadReg(MCInst &Inst, MCPhysReg To, MCPhysReg From) {
@@ -204,9 +214,24 @@ static InstructionListType createMOVImm(MCPhysReg DstReg, unsigned BitSize,
 
 class AArch64MCPlusBuilder : public MCPlusBuilder {
 public:
-  using MCPlusBuilder::MCPlusBuilder;
+  AArch64MCPlusBuilder(const MCInstrAnalysis *Analysis, const MCInstrInfo *Info,
+                       const MCRegisterInfo *RegInfo,
+                       const MCSubtargetInfo *STI, AArch64PCS PCS)
+      : MCPlusBuilder(Analysis, Info, RegInfo, STI), PCS(PCS) {}
 
   BinaryFunction *InstrCounterIncrFunc{nullptr};
+
+  /// The procedure call standard of the code that instrumentation code is
+  /// inserted into. Apple's arm64 ABI differs from AAPCS64 in ways that matter
+  /// to code inserted in the middle of a function.
+  const AArch64PCS PCS;
+
+  /// The size, in 8-byte slots, of the first push of an instrumentation
+  /// snippet. Under Apple's ABI a function may keep data in the 128 bytes
+  /// below the stack pointer (the red zone), so the push steps over them.
+  int getInstrFirstPushSlots() const {
+    return PCS == AArch64PCS::Darwin ? 2 + 128 / 8 : 2;
+  }
 
   std::unique_ptr<MCSymbolizer>
   createTargetSymbolizer(BinaryFunction &Function,
@@ -3360,6 +3385,10 @@ public:
   //     cbnz   w2, <helper>
   //     ldp    x1, x2, [sp], #0x10
   //     ret
+  //
+  // Under Apple's ABI the first push and the last pop of either sequence move
+  // the stack pointer by 144 bytes, which keeps the red zone of the function
+  // intact. Neither sequence changes the flags.
 
   void createInstrCounterIncrFunc(BinaryContext &BC) override {
     assert(InstrCounterIncrFunc == nullptr &&
@@ -3425,12 +3454,13 @@ public:
                                            unsigned CodePointerSize) override {
     unsigned int I = 0;
     InstructionListType Instrs(opts::NoLSEAtomics ? 8 : 6);
+    const int FrameSlots = getInstrFirstPushSlots();
 
     if (opts::NoLSEAtomics) {
-      createPushRegisters(Instrs[I++], AArch64::X0, AArch64::LR);
+      createPushRegisters(Instrs[I++], AArch64::X0, AArch64::LR, FrameSlots);
       createPushRegisters(Instrs[I++], AArch64::X1, AArch64::X2);
     } else {
-      createPushRegisters(Instrs[I++], AArch64::X0, AArch64::X1);
+      createPushRegisters(Instrs[I++], AArch64::X0, AArch64::X1, FrameSlots);
     }
 
     InstructionListType Addr = materializeAddress(Target, Ctx, AArch64::X0);
@@ -3453,7 +3483,8 @@ public:
       I += Insts.size();
     }
     createPopRegisters(Instrs[I++], AArch64::X0,
-                       opts::NoLSEAtomics ? AArch64::LR : AArch64::X1);
+                       opts::NoLSEAtomics ? AArch64::LR : AArch64::X1,
+                       FrameSlots);
     return Instrs;
   }
 
@@ -3941,8 +3972,9 @@ namespace bolt {
 MCPlusBuilder *createAArch64MCPlusBuilder(const MCInstrAnalysis *Analysis,
                                           const MCInstrInfo *Info,
                                           const MCRegisterInfo *RegInfo,
-                                          const MCSubtargetInfo *STI) {
-  return new AArch64MCPlusBuilder(Analysis, Info, RegInfo, STI);
+                                          const MCSubtargetInfo *STI,
+                                          AArch64PCS PCS) {
+  return new AArch64MCPlusBuilder(Analysis, Info, RegInfo, STI, PCS);
 }
 
 } // namespace bolt

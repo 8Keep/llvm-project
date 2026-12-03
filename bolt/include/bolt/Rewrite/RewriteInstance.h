@@ -621,11 +621,14 @@ private:
 
 #undef ELF_FUNCTION
 
+/// Create the MCPlusBuilder of the architecture \p Arch. \p PCS is the
+/// procedure call standard of the code to rewrite if that is AArch64 code.
 MCPlusBuilder *createMCPlusBuilder(const Triple::ArchType Arch,
                                    const MCInstrAnalysis *Analysis,
                                    const MCInstrInfo *Info,
                                    const MCRegisterInfo *RegInfo,
-                                   const MCSubtargetInfo *STI);
+                                   const MCSubtargetInfo *STI,
+                                   AArch64PCS PCS = AArch64PCS::AAPCS64);
 
 std::unique_ptr<RelocationHandler>
 createRelocationHandler(Triple::ArchType Arch);

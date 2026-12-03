@@ -2601,6 +2601,18 @@ public:
   std::vector<uint8_t> SizeMap;
 };
 
+/// The procedure call standards of AArch64 code. The rewriter names the one
+/// that the code of its input follows when it creates the MCPlusBuilder. The
+/// triple of the code that BOLT emits does not name it: BOLT assembles ELF
+/// objects for a Mach-O image as well.
+enum class AArch64PCS : uint8_t {
+  /// Procedure Call Standard for the Arm 64-bit Architecture.
+  AAPCS64,
+  /// The standard of Apple's platforms. Among other differences, a function
+  /// may keep data in the 128 bytes below the stack pointer (the red zone).
+  Darwin,
+};
+
 MCPlusBuilder *createX86MCPlusBuilder(const MCInstrAnalysis *,
                                       const MCInstrInfo *,
                                       const MCRegisterInfo *,
@@ -2609,7 +2621,8 @@ MCPlusBuilder *createX86MCPlusBuilder(const MCInstrAnalysis *,
 MCPlusBuilder *createAArch64MCPlusBuilder(const MCInstrAnalysis *,
                                           const MCInstrInfo *,
                                           const MCRegisterInfo *,
-                                          const MCSubtargetInfo *);
+                                          const MCSubtargetInfo *,
+                                          AArch64PCS = AArch64PCS::AAPCS64);
 
 MCPlusBuilder *createRISCVMCPlusBuilder(const MCInstrAnalysis *,
                                         const MCInstrInfo *,
