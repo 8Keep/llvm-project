@@ -157,6 +157,21 @@ void boltMode(int argc, char **argv) {
     fail(ToolName + ": expected -o=<output file> option.");
 }
 
+static std::unique_ptr<RewriteInstanceBase>
+createRewriter(Binary &Bin, int Argc, char **Argv, StringRef ToolPath,
+               raw_ostream &Out, raw_ostream &Err) {
+  auto take = [&](auto Result) -> std::unique_ptr<RewriteInstanceBase> {
+    if (!Result)
+      report_error(opts::InputFilename, Result.takeError());
+    return std::move(*Result);
+  };
+  if (auto *ELF = dyn_cast<ELFObjectFileBase>(&Bin))
+    return take(RewriteInstance::create(ELF, Argc, Argv, ToolPath, Out, Err));
+  if (auto *MachO = dyn_cast<MachOObjectFile>(&Bin))
+    return take(MachOX86RewriteInstance::create(MachO, ToolPath, Out, Err));
+  report_error(opts::InputFilename, object_error::invalid_file_type);
+}
+
 int main(int argc, char **argv) {
   const auto StartTime = std::chrono::steady_clock::now();
 
@@ -217,52 +232,30 @@ int main(int argc, char **argv) {
         createBinary(opts::InputFilename);
     if (Error E = BinaryOrErr.takeError())
       report_error(opts::InputFilename, std::move(E));
-    Binary &Binary = *BinaryOrErr.get().getBinary();
-
-    if (auto *e = dyn_cast<ELFObjectFileBase>(&Binary)) {
-      auto RIOrErr = RewriteInstance::create(e, argc, argv, ToolPath,
-                                             *BOLTJournalOut, *BOLTJournalErr);
-      if (Error E = RIOrErr.takeError())
-        report_error(opts::InputFilename, std::move(E));
-      RewriteInstance &RI = *RIOrErr.get();
-
-      if (opts::AggregateOnly && !RI.getBinaryContext().isAArch64() &&
-          opts::ArmSPE) {
+    Binary &Bin = *BinaryOrErr->getBinary();
+    std::unique_ptr<RewriteInstanceBase> RI = createRewriter(
+        Bin, argc, argv, ToolPath, *BOLTJournalOut, *BOLTJournalErr);
+    if ((opts::AggregateOnly || !opts::PerfData.empty()) &&
+        isa<ELFObjectFileBase>(&Bin)) {
+      if (opts::AggregateOnly && !RI->getBinaryContext().isAArch64() &&
+          opts::ArmSPE)
         fail(ToolName + ": -spe is available only on AArch64.");
-      }
-
-      if (!opts::PerfData.empty()) {
-        for (StringRef Filename : opts::PerfData)
-          if (Error E = RI.setProfile(Filename))
-            report_error(Filename, std::move(E));
-      } else if (opts::AggregateOnly) {
+      if (opts::PerfData.empty() && opts::AggregateOnly)
         fail(ToolName + ": missing required -perfdata option.");
-      }
-      if (!opts::InputDataFilename.empty()) {
-        if (Error E = RI.setProfile(opts::InputDataFilename))
-          report_error(opts::InputDataFilename, std::move(E));
-      }
-
-      if (Error E = RI.run())
-        report_error(opts::InputFilename, std::move(E));
-
-      if (!opts::ReportJSON.empty())
-        if (Error E = RI.writeReportJSON(opts::ReportJSON, StartTime))
-          report_error(opts::ReportJSON, std::move(E));
-    } else if (auto *O = dyn_cast<MachOObjectFile>(&Binary)) {
-      auto MachORIOrErr = MachOX86RewriteInstance::create(O, ToolPath);
-      if (Error E = MachORIOrErr.takeError())
-        report_error(opts::InputFilename, std::move(E));
-      MachOX86RewriteInstance &MachORI = *MachORIOrErr.get();
-
-      if (!opts::InputDataFilename.empty())
-        if (Error E = MachORI.setProfile(opts::InputDataFilename))
-          report_error(opts::InputDataFilename, std::move(E));
-
-      MachORI.run();
-    } else {
-      report_error(opts::InputFilename, object_error::invalid_file_type);
+      for (StringRef File : opts::PerfData)
+        if (Error E = RI->setProfile(File))
+          report_error(File, std::move(E));
     }
+    if (!opts::InputDataFilename.empty())
+      if (Error E = RI->setProfile(opts::InputDataFilename))
+        report_error(opts::InputDataFilename, std::move(E));
+    if (Error E = RI->run())
+      report_error(opts::InputFilename, std::move(E));
+
+    if (!opts::ReportJSON.empty() && isa<ELFObjectFileBase>(&Bin))
+      if (Error E = static_cast<RewriteInstance &>(*RI).writeReportJSON(
+              opts::ReportJSON, StartTime))
+        report_error(opts::ReportJSON, std::move(E));
 
     return EXIT_SUCCESS;
   }

@@ -32,8 +32,6 @@ protected:
   RewriteInstanceBase(const object::ObjectFile *File, StringRef ToolPath,
                       raw_ostream &Stdout, raw_ostream &Stderr);
 
-  ~RewriteInstanceBase();
-
   StringRef ToolPath;
   std::unique_ptr<ProfileReaderBase> ProfileReader;
   std::unique_ptr<BinaryContext> BC;
@@ -85,6 +83,16 @@ protected:
   static bool shouldDisassemble(const BinaryFunction &BF);
 
 public:
+  virtual ~RewriteInstanceBase();
+
+  /// Attach a profile to the rewriter.
+  virtual Error setProfile(StringRef Filename) = 0;
+
+  /// Run the format's rewrite pipeline. The caller reports an error that is
+  /// returned. A rewriter may also terminate llvm-bolt itself where it finds an
+  /// error, after it has printed it.
+  virtual Error run() = 0;
+
   /// Return binary context.
   const BinaryContext &getBinaryContext() const { return *BC; }
 
