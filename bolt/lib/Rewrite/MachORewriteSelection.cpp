@@ -100,11 +100,25 @@ void MachORewriteInstance::removeSkippedFromOutput() {
 }
 
 Error MachORewriteInstance::collectCodeReferences() {
+  // A function is evidently code if the unwind table describes it. The compiler
+  // describes a function with one entry and the linker places it at the start
+  // of the function, hence an entry that describes code and starts between two
+  // addresses shows that they belong to different functions.
+  std::vector<CodeEvidence::Range> Ranges;
+  const MachOUnwindInfo &UnwindInfo = Unwind.getInputTable();
+  for (const CompactUnwindEntry &Entry : UnwindInfo.entries()) {
+    if (!Ranges.empty() && Entry.Address < Ranges.back().Address)
+      return createRejection("compact unwind entries are not in address order");
+    const bool IsCode = Entry.Encoding != 0;
+    Ranges.push_back({Entry.Address, IsCode, IsCode});
+  }
+  BC->getCodeEvidence().setRanges(std::move(Ranges),
+                                  UnwindInfo.getEndAddress());
+
   auto isCode = [&](uint64_t Address) {
     ErrorOr<BinarySection &> Section = BC->getSectionForAddress(Address);
     return Section && Section->isText();
   };
-
   auto isCodeEnd = [&](uint64_t Address) {
     ErrorOr<BinarySection &> Section = BC->getSectionForAddress(Address - 1);
     return Section && Section->isText() && Section->getEndAddress() == Address;

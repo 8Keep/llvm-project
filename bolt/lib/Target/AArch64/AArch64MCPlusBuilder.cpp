@@ -3061,6 +3061,330 @@ public:
     return AdrpReg == AddReg;
   }
 
+  /// Return the 64-bit general-purpose register that \p Reg is, or is the
+  /// lower half of.
+  MCPhysReg getGPR64(MCPhysReg Reg) const {
+    const MCRegisterClass &GPR64 =
+        RegInfo->getRegClass(AArch64::GPR64allRegClassID);
+    if (GPR64.contains(Reg))
+      return Reg;
+    if (RegInfo->getRegClass(AArch64::GPR32allRegClassID).contains(Reg))
+      return RegInfo->getMatchingSuperReg(Reg, AArch64::sub_32, &GPR64);
+    return AArch64::NoRegister;
+  }
+
+  /// Match the instructions that the compiler emits for a jump table with
+  /// entries of 1, 2 or 4 bytes (AArch64AsmPrinter::LowerJumpTableDest):
+  ///
+  ///   adr   xDest, Base
+  ///   ldrb  wScratch, [xTable, xIndex]
+  ///   add   xDest, xDest, xScratch, lsl #2
+  ///
+  /// with `ldrh wScratch, [xTable, xIndex, lsl #1]` for entries of 2 bytes, and
+  /// with `ldrsw xScratch, [xTable, xIndex, lsl #2]` and an addition without a
+  /// shift for entries of 4 bytes.
+  bool matchJumpTableDispatch(const MCInst &BaseInst, const MCInst &LoadInst,
+                              const MCInst &AddInst,
+                              JumpTableDispatch &Dispatch) const override {
+    if (BaseInst.getOpcode() != AArch64::ADR ||
+        AddInst.getOpcode() != AArch64::ADDXrs)
+      return false;
+
+    switch (LoadInst.getOpcode()) {
+    default:
+      return false;
+    case AArch64::LDRBBroX:
+      Dispatch.EntrySize = 1;
+      break;
+    case AArch64::LDRHHroX:
+      Dispatch.EntrySize = 2;
+      break;
+    case AArch64::LDRSWroX:
+      Dispatch.EntrySize = 4;
+      break;
+    }
+    // The index is not sign-extended. It is scaled by the size of an entry.
+    if (LoadInst.getOperand(3).getImm() != 0 ||
+        LoadInst.getOperand(4).getImm() != (Dispatch.EntrySize == 1 ? 0 : 1))
+      return false;
+
+    // Entries of 1 and 2 bytes count instructions.
+    const unsigned Shift = AddInst.getOperand(3).getImm();
+    if (AArch64_AM::getShiftType(Shift) != AArch64_AM::LSL ||
+        AArch64_AM::getShiftValue(Shift) != (Dispatch.EntrySize == 4 ? 0 : 2))
+      return false;
+
+    Dispatch.DestReg = BaseInst.getOperand(0).getReg();
+    Dispatch.ScratchReg = getGPR64(LoadInst.getOperand(0).getReg());
+    Dispatch.TableReg = LoadInst.getOperand(1).getReg();
+    Dispatch.IndexReg = LoadInst.getOperand(2).getReg();
+    if (AddInst.getOperand(0).getReg() != Dispatch.DestReg ||
+        AddInst.getOperand(1).getReg() != Dispatch.DestReg ||
+        AddInst.getOperand(2).getReg() != Dispatch.ScratchReg)
+      return false;
+
+    // The compiler uses four different registers.
+    const MCPhysReg Regs[] = {Dispatch.DestReg, Dispatch.ScratchReg,
+                              Dispatch.TableReg, Dispatch.IndexReg};
+    for (unsigned I = 0; I < 4; ++I) {
+      if (Regs[I] == AArch64::XZR || Regs[I] == AArch64::SP)
+        return false;
+      for (unsigned J = 0; J < I; ++J)
+        if (Regs[I] == Regs[J])
+          return false;
+    }
+    return true;
+  }
+
+  MCPhysReg getIndirectBranchReg(const MCInst &Inst) const override {
+    if (Inst.getOpcode() != AArch64::BR)
+      return getNoRegister();
+    return Inst.getOperand(0).getReg();
+  }
+
+  /// Match `adr Reg, Target` and `adrp Reg, Page; add Reg, Reg, #Offset`.
+  bool matchAddressMaterialization(const MCInst *PrevInst, const MCInst &Inst,
+                                   uint64_t InstAddress, MCPhysReg &Reg,
+                                   uint64_t &Target,
+                                   bool &UsesPrevInst) const override {
+    if (Inst.getOpcode() == AArch64::ADR) {
+      if (!Inst.getOperand(1).isImm())
+        return false;
+      Reg = Inst.getOperand(0).getReg();
+      Target = InstAddress + Inst.getOperand(1).getImm();
+      UsesPrevInst = false;
+      return true;
+    }
+
+    if (Inst.getOpcode() != AArch64::ADDXri || !PrevInst ||
+        PrevInst->getOpcode() != AArch64::ADRP)
+      return false;
+    if (!PrevInst->getOperand(1).isImm() || !Inst.getOperand(2).isImm() ||
+        Inst.getOperand(3).getImm() != 0)
+      return false;
+    Reg = Inst.getOperand(0).getReg();
+    if (Reg == AArch64::SP || Inst.getOperand(1).getReg() != Reg ||
+        PrevInst->getOperand(0).getReg() != Reg)
+      return false;
+    Target = ((InstAddress - 4) & ~0xfffULL) +
+             PrevInst->getOperand(1).getImm() * 0x1000 +
+             Inst.getOperand(2).getImm();
+    UsesPrevInst = true;
+    return true;
+  }
+
+  /// Match moves between registers and extractions of the low bits of a
+  /// register.
+  bool matchRegisterMask(const MCInst &Inst, MCPhysReg &From, MCPhysReg &To,
+                         uint64_t &Mask) const override {
+    unsigned FromOp;
+    switch (Inst.getOpcode()) {
+    default:
+      return false;
+    case AArch64::ORRWrs:
+    case AArch64::ORRXrs: {
+      // mov To, From
+      const bool Is64Bit = Inst.getOpcode() == AArch64::ORRXrs;
+      if (Inst.getOperand(1).getReg() !=
+              (Is64Bit ? AArch64::XZR : AArch64::WZR) ||
+          Inst.getOperand(3).getImm() != 0)
+        return false;
+      Mask = Is64Bit ? ~0ULL : 0xffffffffULL;
+      FromOp = 2;
+      break;
+    }
+    case AArch64::ANDWri:
+      Mask =
+          AArch64_AM::decodeLogicalImmediate(Inst.getOperand(2).getImm(), 32);
+      FromOp = 1;
+      break;
+    case AArch64::ANDXri:
+      Mask =
+          AArch64_AM::decodeLogicalImmediate(Inst.getOperand(2).getImm(), 64);
+      FromOp = 1;
+      break;
+    case AArch64::UBFMWri:
+    case AArch64::UBFMXri: {
+      // An extraction that starts at bit 0, such as uxtb and uxth.
+      const unsigned Width = Inst.getOperand(3).getImm() + 1;
+      if (Inst.getOperand(2).getImm() != 0 || Width >= 32)
+        return false;
+      Mask = (1ULL << Width) - 1;
+      FromOp = 1;
+      break;
+    }
+    }
+    To = getGPR64(Inst.getOperand(0).getReg());
+    From = getGPR64(Inst.getOperand(FromOp).getReg());
+    return To != AArch64::NoRegister && From != AArch64::NoRegister &&
+           To != AArch64::XZR && From != AArch64::XZR && To != AArch64::SP &&
+           From != AArch64::SP;
+  }
+
+  /// Return the bits that can be set in the result of an unsigned bitfield
+  /// move, which is what a shift to the right and the extraction of a field
+  /// are.
+  uint64_t getBitfieldMask(const MCInst &Inst, unsigned RegSize) const {
+    const unsigned ImmR = Inst.getOperand(2).getImm();
+    const unsigned ImmS = Inst.getOperand(3).getImm();
+    const uint64_t RegMask = RegSize == 64 ? ~0ULL : 0xffffffffULL;
+    if (ImmS >= ImmR) {
+      // The bits ImmR to ImmS, moved to bit 0.
+      const unsigned Width = ImmS - ImmR + 1;
+      return Width >= 64 ? ~0ULL : (1ULL << Width) - 1;
+    }
+    // The bits 0 to ImmS, moved to the left.
+    return (((1ULL << (ImmS + 1)) - 1) << (RegSize - ImmR)) & RegMask;
+  }
+
+  uint64_t getWrittenBitsMask(const MCInst &Inst,
+                              MCPhysReg Reg) const override {
+    const MCInstrDesc &Desc = Info->get(Inst.getOpcode());
+    uint64_t Mask = 0;
+    bool IsWritten = false;
+    for (unsigned I = 0, E = Desc.getNumDefs(); I != E; ++I) {
+      const MCOperand &Operand = Inst.getOperand(I);
+      if (!Operand.isReg() || getGPR64(Operand.getReg()) != Reg)
+        continue;
+      IsWritten = true;
+      if (Operand.getReg() == Reg) {
+        Mask |= Inst.getOpcode() == AArch64::UBFMXri ? getBitfieldMask(Inst, 64)
+                                                     : ~0ULL;
+        continue;
+      }
+      // Writing a 32-bit register clears the upper half of the 64-bit one.
+      switch (Inst.getOpcode()) {
+      default:
+        Mask |= 0xffffffffULL;
+        break;
+      case AArch64::UBFMWri:
+        Mask |= getBitfieldMask(Inst, 32);
+        break;
+      case AArch64::LDRBBui:
+      case AArch64::LDRBBroX:
+      case AArch64::LDRBBroW:
+      case AArch64::LDURBBi:
+        Mask |= 0xffULL;
+        break;
+      case AArch64::LDRHHui:
+      case AArch64::LDRHHroX:
+      case AArch64::LDRHHroW:
+      case AArch64::LDURHHi:
+        Mask |= 0xffffULL;
+        break;
+      }
+    }
+    return IsWritten ? Mask : ~0ULL;
+  }
+
+  /// Match `cmp Reg, #Imm` and `cmp Reg, LimitReg` followed by a branch that
+  /// depends on Reg being higher than the other operand.
+  bool matchUnsignedBound(const MCInst &Compare, const MCInst &Branch,
+                          bool IsTaken, MCPhysReg &Reg, uint64_t &Mask,
+                          uint64_t &Limit, MCPhysReg &LimitReg) const override {
+    if (Branch.getOpcode() != AArch64::Bcc)
+      return false;
+
+    bool Is64Bit;
+    uint64_t Value = 0;
+    LimitReg = getNoRegister();
+    switch (Compare.getOpcode()) {
+    default:
+      return false;
+    case AArch64::SUBSWri:
+    case AArch64::SUBSXri:
+      Is64Bit = Compare.getOpcode() == AArch64::SUBSXri;
+      if (!Compare.getOperand(2).isImm())
+        return false;
+      Value = static_cast<uint64_t>(Compare.getOperand(2).getImm())
+              << Compare.getOperand(3).getImm();
+      break;
+    case AArch64::SUBSWrs:
+    case AArch64::SUBSXrs:
+      Is64Bit = Compare.getOpcode() == AArch64::SUBSXrs;
+      if (Compare.getOperand(3).getImm() != 0)
+        return false;
+      LimitReg = getGPR64(Compare.getOperand(2).getReg());
+      if (LimitReg == AArch64::NoRegister || LimitReg == AArch64::XZR)
+        return false;
+      break;
+    }
+    if (Compare.getOperand(0).getReg() !=
+        (Is64Bit ? AArch64::XZR : AArch64::WZR))
+      return false;
+    Reg = getGPR64(Compare.getOperand(1).getReg());
+    if (Reg == AArch64::NoRegister || Reg == AArch64::SP || Reg == AArch64::XZR)
+      return false;
+    Mask = Is64Bit ? ~0ULL : 0xffffffffULL;
+
+    // The condition under which the value is known not to be higher.
+    AArch64CC::CondCode CC =
+        static_cast<AArch64CC::CondCode>(Branch.getOperand(0).getImm());
+    if (!IsTaken)
+      CC = AArch64CC::getInvertedCondCode(CC);
+    switch (CC) {
+    default:
+      return false;
+    case AArch64CC::LS:
+      Limit = Value + 1;
+      return true;
+    case AArch64CC::LO:
+      Limit = Value;
+      return true;
+    }
+  }
+
+  bool mayChangeFlags(const MCInst &Inst) const override {
+    if (isCall(Inst) || hasDefOfPhysReg(Inst, AArch64::NZCV))
+      return true;
+    switch (Inst.getOpcode()) {
+    default:
+      return false;
+    // The flags are a system register, and a read of some system registers
+    // sets them. A supervisor call returns with flags of its own.
+    case AArch64::MSR:
+    case AArch64::MRS:
+    case AArch64::MSRpstateImm1:
+    case AArch64::MSRpstateImm4:
+    case AArch64::SYSxt:
+    case AArch64::SYSLxt:
+    case AArch64::SVC:
+    case AArch64::HVC:
+    case AArch64::SMC:
+      return true;
+    }
+  }
+
+  bool matchConstantMove(const MCInst &Inst, MCPhysReg &Reg,
+                         uint64_t &Value) const override {
+    switch (Inst.getOpcode()) {
+    default:
+      return false;
+    case AArch64::MOVZWi:
+    case AArch64::MOVZXi:
+      if (!Inst.getOperand(1).isImm())
+        return false;
+      Value = static_cast<uint64_t>(Inst.getOperand(1).getImm())
+              << Inst.getOperand(2).getImm();
+      break;
+    case AArch64::ORRWri:
+      if (Inst.getOperand(1).getReg() != AArch64::WZR)
+        return false;
+      Value =
+          AArch64_AM::decodeLogicalImmediate(Inst.getOperand(2).getImm(), 32);
+      break;
+    case AArch64::ORRXri:
+      if (Inst.getOperand(1).getReg() != AArch64::XZR)
+        return false;
+      Value =
+          AArch64_AM::decodeLogicalImmediate(Inst.getOperand(2).getImm(), 64);
+      break;
+    }
+    Reg = getGPR64(Inst.getOperand(0).getReg());
+    return Reg != AArch64::NoRegister && Reg != AArch64::XZR &&
+           Reg != AArch64::SP;
+  }
+
   bool replaceImmWithSymbolRef(MCInst &Inst, const MCSymbol *Symbol,
                                int64_t Addend, MCContext *Ctx, int64_t &Value,
                                uint32_t RelType) const override {

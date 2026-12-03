@@ -88,6 +88,8 @@ public:
     OtherIndirect,
     /// A system call.
     SystemCall,
+    /// A call to a hypervisor or to the firmware.
+    HypervisorCall,
     /// A trap that ends the execution.
     Trap,
     /// The trap of a breakpoint, after which a debugger can continue.
@@ -95,6 +97,8 @@ public:
     /// A word that is defined not to be an instruction. It ends the
     /// execution like a trap.
     Undefined,
+    /// A system instruction that writes a register.
+    SystemResult,
     /// An instruction that sets a register to a PC-relative address:
     /// matchAddress() gives the details.
     Address,

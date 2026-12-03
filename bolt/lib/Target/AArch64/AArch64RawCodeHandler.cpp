@@ -178,6 +178,9 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE InstInfo classifyBranchOrSystem(uint32_t Word) {
   switch (Word & 0xffe0001f) {
   case 0xd4000001: // svc
     return makeInfo(InstKind::SystemCall);
+  case 0xd4000002: // hvc
+  case 0xd4000003: // smc
+    return makeInfo(InstKind::HypervisorCall);
   case 0xd4200000: // brk
     return makeInfo(Word == DebuggerTrap ? InstKind::DebuggerTrap
                                          : InstKind::Trap);
@@ -186,6 +189,9 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE InstInfo classifyBranchOrSystem(uint32_t Word) {
   }
   if (Word == Nop)
     return makeInfo(InstKind::NoOp);
+  // sysl.
+  if ((Word & 0xfff80000) == 0xd5280000)
+    return makeInfo(InstKind::SystemResult);
   return makeInfo(InstKind::Other);
 }
 
