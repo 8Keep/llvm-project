@@ -113,6 +113,11 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// has the address of the end of the section.
   void checkSectionBounds();
 
+  /// Skip the functions that have an exception table for a personality routine
+  /// other than the ones that are known to read the format of the tables that
+  /// BOLT writes. Reject an image whose bound pointers cannot be read.
+  Error checkPersonalities();
+
   /// Skip functions if the unwind table of the output has no room to describe
   /// their new code. Reject an input whose header cannot describe the new code.
   Error limitUnwindInfo();

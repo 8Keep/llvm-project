@@ -3982,16 +3982,6 @@ void RewriteInstance::disassembleFunctions() {
   CFIRdWrt->releaseFrameData();
 }
 
-void RewriteInstance::readExceptionTable(BinaryFunction &Function) {
-  ErrorOr<BinarySection &> LSDASection =
-      BC->getSectionForAddress(Function.getLSDAAddress());
-  check_error(LSDASection.getError(), "failed to get LSDA section");
-  ArrayRef<uint8_t> LSDAData = ArrayRef<uint8_t>(
-      LSDASection->getData(), LSDASection->getContents().size());
-  BC->logBOLTErrorsAndQuitOnFatal(
-      Function.parseLSDA(LSDAData, LSDASection->getAddress()));
-}
-
 void RewriteInstance::buildFunctionsCFG() {
   NamedRegionTimer T("buildCFG", "buildCFG", "buildfuncs",
                      "Build Binary Functions", opts::TimeBuild);

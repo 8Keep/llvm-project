@@ -17,7 +17,9 @@
 #include "bolt/Rewrite/MachOUnwindInfo.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Error.h"
 #include <cstdint>
 #include <string>
@@ -28,6 +30,7 @@ namespace bolt {
 
 class BinaryContext;
 class BinaryFunction;
+class BOLTLinker;
 
 class MachOUnwindRewriter {
 public:
@@ -67,6 +70,20 @@ public:
     return FunctionUnwindInfo;
   }
 
+  /// Return true if the bytes at \p Address are an exception table in the
+  /// format of the C++ runtime for a function of \p FunctionSize bytes. Set
+  /// \p HasLandingPad if it has a landing pad.
+  bool isCxxExceptionTable(uint64_t Address, uint64_t FunctionSize,
+                           bool &HasLandingPad) const;
+
+  /// Check that the exception table of \p Function is one that BOLT can read
+  /// and write again: well-formed, in the encodings of a linked image, and
+  /// with references to the code of the function only. Add the offsets of
+  /// the code that the table refers to, which have to be instructions, to
+  /// \p CodeOffsets.
+  bool isLSDASupported(const BinaryFunction &Function,
+                       SmallVectorImpl<uint64_t> &CodeOffsets) const;
+
   /// Return the unwind table for the input and the new code in \p Ranges.
   Expected<std::string> buildUnwindInfo(std::vector<UnwindRange> Ranges) const;
 
@@ -79,6 +96,17 @@ public:
       ArrayRef<std::pair<const BinaryFunction *, UnwindRange>> Ranges,
       function_ref<bool(const BinaryFunction &)> IsEmitted,
       uint64_t NewSegmentAddress) const;
+
+  /// Return the addresses of the pointers to the personality routines of
+  /// the functions that have an exception table.
+  DenseSet<uint64_t> getPersonalitiesWithTables() const;
+
+  /// Return those of getPersonalitiesWithTables() whose routine is not
+  /// known to read exception tables in the format that BOLT writes. \p Names
+  /// has the names of the symbols of other images that the image binds the
+  /// pointers to.
+  DenseSet<uint64_t>
+  findUnknownPersonalities(const DenseMap<uint64_t, StringRef> &Names) const;
 
   /// The functions that are emitted and need an entry of the unwind table
   /// for their new code, and the size of the table for some of them.
@@ -110,8 +138,9 @@ public:
     std::vector<std::pair<const BinaryFunction *, UnwindRange>> Ranges;
   };
 
-  /// Build the compact unwind table for the input and the new code.
-  Expected<std::string> buildLinkedUnwindInfo() const;
+  /// Return the unwind table for the input and for the new code of the
+  /// functions that were emitted, whose exception tables \p Linker placed.
+  Expected<std::string> buildLinkedUnwindInfo(const BOLTLinker &Linker) const;
 
 private:
   BinaryContext *BC{nullptr};

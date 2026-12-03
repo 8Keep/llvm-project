@@ -720,6 +720,12 @@ Error MachORewriteInstance::disassembleFunctions() {
       continue;
     }
 
+    SmallVector<uint64_t, 16> ExceptionTableOffsets;
+    if (!Unwind.isLSDASupported(Function, ExceptionTableOffsets)) {
+      skipFunction(Function, SkipReason::UnsupportedExceptionTable);
+      continue;
+    }
+
     bool DisasmFailed = false;
     if (Error Fatal = handleErrors(Function.disassemble(),
                                    [&](std::unique_ptr<BOLTError> E) -> Error {
@@ -749,6 +755,13 @@ Error MachORewriteInstance::disassembleFunctions() {
       skipFunction(Function, SkipReason::UnsupportedInstruction);
       continue;
     }
+    if (llvm::any_of(ExceptionTableOffsets, [&](uint64_t Offset) {
+          return !Function.getInstructionAtOffset(Offset);
+        })) {
+      skipFunction(Function, SkipReason::UnsupportedExceptionTable);
+      continue;
+    }
+
     if (opts::PrintAll || opts::PrintDisasm)
       Function.print(BC->outs(), "after disassembly");
   }
@@ -763,8 +776,14 @@ Error MachORewriteInstance::disassembleFunctions() {
     if (!shouldDisassemble(Function))
       continue;
 
-    if (!Function.isSimple())
+    if (!Function.isSimple()) {
       skipFunction(Function, SkipReason::UnsupportedControlFlow);
+      continue;
+    }
+
+    // Parse LSDA.
+    if (Function.getLSDAAddress() != 0)
+      readExceptionTable(Function);
   }
   return Error::success();
 }
@@ -1128,15 +1147,23 @@ Error MachORewriteInstance::chooseCodeSections(uint64_t NumEmitted,
 void MachORewriteInstance::addCodeSections(MachOWriter::Segment &Code) const {
   if (!CodeSections)
     return;
+  // One section for all of the segment, or one for the code and one for the
+  // read-only data after it, which are exception tables.
+  const uint64_t TextEndAddress =
+      CodeSections == 2 ? NewCodeEndAddress : NewSegmentEndAddress;
   MachOWriter::Section Text;
   Text.Name = "__text";
   Text.Address = NewSegmentAddress;
-  Text.Size = NewSegmentEndAddress - NewSegmentAddress;
+  Text.Size = TextEndAddress - NewSegmentAddress;
   Text.Align = 2;
   Text.Flags = MachO::S_REGULAR | MachO::S_ATTR_SOME_INSTRUCTIONS;
-  if (NewSegmentEndAddress == NewCodeEndAddress)
+  if (TextEndAddress == NewCodeEndAddress)
     Text.Flags |= MachO::S_ATTR_PURE_INSTRUCTIONS;
   Code.Sections.push_back(Text);
+  if (CodeSections == 2)
+    Code.Sections.push_back({"__gcc_except_tab", NewCodeEndAddress,
+                             NewSegmentEndAddress - NewCodeEndAddress, 2,
+                             MachO::S_REGULAR});
 }
 
 Error MachORewriteInstance::finalizeLinkedCode() {
@@ -1153,7 +1180,7 @@ Error MachORewriteInstance::finalizeLinkedCode() {
 
   std::string BaseTable;
   if (NumEmitted && Unwind.hasInputTable()) {
-    Expected<std::string> Table = Unwind.buildLinkedUnwindInfo();
+    Expected<std::string> Table = Unwind.buildLinkedUnwindInfo(*Linker);
     if (!Table)
       return Table.takeError();
     BaseTable = std::move(*Table);
@@ -1163,11 +1190,20 @@ Error MachORewriteInstance::finalizeLinkedCode() {
 
   uint64_t NumRedirected = 0;
   if (NumEmitted) {
+    if (CodeSections && NewCodeEndAddress < NewSegmentEndAddress) {
+      auto Split = planLayout(2, BaseTable.size());
+      if (!Split)
+        return Split.takeError();
+      if (Split->Fits)
+        CodeSections = 2;
+    }
     if (Error E = redirectEntries(NumRedirected))
       return E;
     if (!BaseTable.empty())
       Writer->setUnwindInfo(std::move(BaseTable));
     addCodeSections(Code);
+    // The exception tables have a section of their own.
+    Writer->setMatchImageOffset(CodeSections == 2);
     NewSegments.push_back(std::move(Code));
   }
 

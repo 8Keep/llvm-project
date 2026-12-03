@@ -1,0 +1,17 @@
+## Check that the sections of the segment that llvm-bolt adds to an arm64 Mach-O
+## executable cover the new exception tables. The test maps each relocated LSDA
+## through its section, as an external editor must.
+# DEFINE: %{dump} = llvm-objdump --macho --private-headers --unwind-info
+# DEFINE: %{check} = %python %S/Inputs/check-rx-sections.py
+
+## With just one virtual page of BSS, file and image-relative LSDA offsets
+## can coincide without enlarging any original mapping. Unwinddump's check is
+## intentionally on the raw executable, not a re-signed or postprocessed copy.
+# RUN: echo '.zerofill __DATA,__bss,_exception_bss,16384,4' > %t.bss.s
+# RUN: %clang %macho_cflags -c %t.bss.s -o %t.bss.o
+# RUN: %clang %macho_cflags -O2 -c %S/exceptions.cpp -o %t.eh.o
+# RUN: %macho_lld %t.bss.o %t.eh.o -lc++abi -o %t.onepage
+# RUN: %macho_bolt %t.onepage -o %t.onepage.opt
+# RUN: %{dump} %t.onepage.opt | %{check} split %t.onepage.opt 0
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ xcrun unwinddump %t.onepage.opt > %t.unwind 2>&1 && FileCheck %s --check-prefix=APPLE --implicit-check-not='BAD LSDA' < %t.unwind %}
+# APPLE: LSDA

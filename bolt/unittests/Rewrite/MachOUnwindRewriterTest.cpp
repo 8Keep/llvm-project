@@ -7,8 +7,9 @@
 //===----------------------------------------------------------------------===//
 //
 // Tests of what MachOUnwindRewriter decides from the unwind information of an
-// image: the functions that the table has room for. The images are code and
-// data at chosen addresses, not Mach-O files.
+// image: the personality routines that are known and the ones that the unwind
+// table can name, and the functions that the table has room for. The images are
+// code and data at chosen addresses, not Mach-O files.
 //
 //===----------------------------------------------------------------------===//
 
@@ -17,12 +18,17 @@
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/Support/Error.h"
 #include "gtest/gtest.h"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -50,13 +56,15 @@ void addData(AArch64TestImage &Image, StringRef Name, uint64_t Address,
 }
 
 /// An image with functions of five instructions at TextAddress, 64 bytes
-/// apart, and pointers to personality routines.
+/// apart, exception tables, and pointers to personality routines.
 class UnwindImage {
 public:
-  /// \p Entries is the unwind table of the input, which ends after the
-  /// last function.
+  /// \p Entries is the unwind table of the input, which ends at
+  /// \p TableEnd or after the last function, \p Tables the contents of the
+  /// section of the exception tables.
   explicit UnwindImage(ArrayRef<CompactUnwindEntry> Entries = {},
-                       unsigned NumFunctions = 8) {
+                       StringRef Tables = "", unsigned NumFunctions = 8,
+                       std::optional<uint64_t> TableEnd = std::nullopt) {
     AArch64TestImage::Section &Text =
         Image.addSection("__TEXT,__text", TextAddress);
     for (unsigned I = 0; I < NumFunctions; ++I) {
@@ -68,9 +76,11 @@ public:
     }
     addData(Image, "__DATA,__got", GotAddress,
             std::string(8 * std::max(8u, NumFunctions), '\0'));
+    if (!Tables.empty())
+      addData(Image, "__TEXT,__gcc_except_tab", TablesAddress, Tables);
     if (!Entries.empty()) {
-      Expected<std::string> Table =
-          MachOUnwindInfo::build(Entries, getAddress(NumFunctions), ImageBase);
+      Expected<std::string> Table = MachOUnwindInfo::build(
+          Entries, TableEnd.value_or(getAddress(NumFunctions)), ImageBase);
       EXPECT_TRUE(static_cast<bool>(Table));
       if (Table)
         addData(Image, "__TEXT,__unwind_info", UnwindInfoAddress, *Table);
@@ -108,7 +118,147 @@ public:
 };
 
 /// Pointers to personality routines.
-constexpr uint64_t P1 = GotAddress;
+constexpr uint64_t P1 = GotAddress, P2 = GotAddress + 8, P3 = GotAddress + 16;
+
+/// An exception table of 16 bytes without types whose call sites are
+/// \p Records: start, length, landing pad and action of each one. The table
+/// of the call sites ends \p Cut bytes before the end of the last one.
+std::string makeTable(std::vector<std::array<uint8_t, 4>> Records,
+                      uint8_t LPStartEncoding = dwarf::DW_EH_PE_omit,
+                      unsigned Cut = 0) {
+  std::string Table;
+  Table += char(LPStartEncoding);
+  if (LPStartEncoding != dwarf::DW_EH_PE_omit)
+    Table.append(4, '\0');
+  Table += char(dwarf::DW_EH_PE_omit);
+  Table += char(dwarf::DW_EH_PE_uleb128);
+  Table += char(4 * Records.size() - Cut);
+  for (const std::array<uint8_t, 4> &Record : Records)
+    Table.append(reinterpret_cast<const char *>(Record.data()), 4);
+  Table.resize(16, '\0');
+  return Table;
+}
+
+/// An exception table with one call site in \p Encoding, which has 2 or 4
+/// bytes, with a landing pad.
+std::string makeFixedSizeTable(uint8_t Encoding) {
+  const unsigned Size = Encoding == dwarf::DW_EH_PE_udata2 ? 2 : 4;
+  std::string Table;
+  Table += char(dwarf::DW_EH_PE_omit);
+  Table += char(dwarf::DW_EH_PE_omit);
+  Table += char(Encoding);
+  Table += char(3 * Size + 1);
+  for (const uint8_t Value : {8, 4, 16}) {
+    Table += char(Value);
+    Table.append(Size - 1, '\0');
+  }
+  Table += '\0';
+  Table.resize(32, '\0');
+  return Table;
+}
+
+DenseSet<uint64_t> setOf(std::initializer_list<uint64_t> Values) {
+  return DenseSet<uint64_t>(Values);
+}
+
+TEST(MachOUnwindRewriter, KnownPersonalities) {
+  enum : uint64_t {
+    WithPad = TablesAddress,
+    WithoutPad = WithPad + 16,
+    AtEnd = WithoutPad + 16,
+    AfterInstructions = AtEnd + 16,
+    AfterEnd = AfterInstructions + 16,
+    TooLong = AfterEnd + 16,
+    PadAfterEnd = TooLong + 16,
+    Unordered = PadAfterEnd + 16,
+    CutOff = Unordered + 16,
+    WithBase = CutOff + 16,
+    UnreadableBase = WithBase + 16,
+    FourBytes = UnreadableBase + 16,
+    TwoBytes = FourBytes + 32,
+    NoSection = ImageBase + 0x20000,
+  };
+  const uint8_t Omit = dwarf::DW_EH_PE_omit;
+  const std::string Tables =
+      makeTable({{8, 4, 16, 0}}) + makeTable({{8, 4, 0, 0}}) +
+      makeTable({{8, 4, 16, 0}, {60, 4, 0, 0}}) +
+      makeTable({{8, 4, 16, 0}, {24, 4, 0, 0}}) +
+      makeTable({{8, 4, 16, 0}, {60, 8, 0, 0}}) + makeTable({{8, 100, 16, 0}}) +
+      makeTable({{8, 4, 64, 0}}) + makeTable({{8, 8, 16, 0}, {12, 4, 0, 0}}) +
+      makeTable({{8, 4, 16, 0}, {12, 4, 0, 0}}, Omit, /*Cut=*/2) +
+      makeTable({{8, 4, 16, 0}}, dwarf::DW_EH_PE_udata4) +
+      makeTable({{8, 4, 16, 0}},
+                dwarf::DW_EH_PE_textrel | dwarf::DW_EH_PE_udata4) +
+      makeFixedSizeTable(dwarf::DW_EH_PE_udata4) +
+      makeFixedSizeTable(dwarf::DW_EH_PE_udata2);
+  UnwindImage Image({}, Tables);
+  ASSERT_TRUE(Image.IsValid);
+
+  // A function without a table does not make its routine one to check.
+  Image.setEntry(0, ModeFrame, P1);
+  EXPECT_TRUE(Image.Unwind.getPersonalitiesWithTables().empty());
+  EXPECT_TRUE(Image.Unwind.findUnknownPersonalities({}).empty());
+
+  // A routine of a language runtime is known by its name, whatever its
+  // tables are.
+  Image.setEntry(1, ModeFrame, P1, WithBase);
+  EXPECT_EQ(Image.Unwind.getPersonalitiesWithTables(), setOf({P1}));
+  EXPECT_EQ(Image.Unwind.findUnknownPersonalities({}), setOf({P1}));
+  for (const char *Name : {"___gxx_personality_v0", "___objc_personality_v0",
+                           "___gcc_personality_v0", "_rust_eh_personality"}) {
+    DenseMap<uint64_t, StringRef> Names;
+    Names[P1] = Name;
+    EXPECT_TRUE(Image.Unwind.findUnknownPersonalities(Names).empty()) << Name;
+  }
+  DenseMap<uint64_t, StringRef> Names;
+  Names[P1] = "_other_personality";
+  EXPECT_EQ(Image.Unwind.findUnknownPersonalities(Names), setOf({P1}));
+  Names[P1] = "___gxx_personality_v0";
+
+  // Another routine is known if all of its tables have the call sites of
+  // the C++ runtime and one of them has a landing pad. A function of the
+  // routine that has no table does not change that.
+  Image.setEntry(2, ModeFrame, P2, WithoutPad);
+  EXPECT_EQ(Image.Unwind.getPersonalitiesWithTables(), setOf({P1, P2}));
+  EXPECT_EQ(Image.Unwind.findUnknownPersonalities(Names), setOf({P2}));
+  Image.setEntry(3, ModeFrame, P2, WithPad);
+  EXPECT_TRUE(Image.Unwind.findUnknownPersonalities(Names).empty());
+  Names[P2] = "_other_personality";
+  EXPECT_TRUE(Image.Unwind.findUnknownPersonalities(Names).empty());
+  Image.setEntry(6, ModeFrame, P2);
+  EXPECT_TRUE(Image.Unwind.findUnknownPersonalities(Names).empty());
+  // Nor does a table that no routine reads.
+  Image.setEntry(7, ModeFrame, 0, WithBase);
+  EXPECT_EQ(Image.Unwind.getPersonalitiesWithTables(), setOf({P1, P2}));
+  EXPECT_TRUE(Image.Unwind.findUnknownPersonalities(Names).empty());
+
+  // Call sites of the C++ runtime: in the function, to which the bytes up
+  // to the next function belong, with values of four bytes or of a variable
+  // length.
+  for (const uint64_t Table : {AtEnd, AfterInstructions, FourBytes}) {
+    Image.setEntry(4, ModeFrame, P2, Table);
+    EXPECT_TRUE(Image.Unwind.findUnknownPersonalities(Names).empty())
+        << "table at offset " << Table - TablesAddress;
+  }
+  // Not those of the C++ runtime: a call site or a landing pad after
+  // the end of the function, call sites that are not in address
+  // order, a table of call sites that ends inside one, a base of the
+  // landing pads, also one that cannot be read, values of two bytes, and a
+  // table that is not in a section.
+  for (const uint64_t Table :
+       {AfterEnd, TooLong, PadAfterEnd, Unordered, CutOff, WithBase,
+        UnreadableBase, TwoBytes, NoSection}) {
+    Image.setEntry(4, ModeFrame, P2, Table);
+    EXPECT_EQ(Image.Unwind.findUnknownPersonalities(Names), setOf({P2}))
+        << "table at offset " << Table - TablesAddress;
+  }
+
+  // The tables of one routine do not count for another one.
+  Image.setEntry(5, ModeFrame, P3, WithPad);
+  EXPECT_EQ(Image.Unwind.findUnknownPersonalities(Names), setOf({P2}));
+  Image.Unwind.forgetFunction(*Image.Functions[4]);
+  EXPECT_TRUE(Image.Unwind.findUnknownPersonalities(Names).empty());
+}
 
 /// The address of the new code.
 constexpr uint64_t NewSegmentAddress = ImageBase + 0x100000;
@@ -125,7 +275,7 @@ public:
                        ArrayRef<unsigned> WithoutBlocks = {},
                        unsigned NumFunctions = 8,
                        ArrayRef<CompactUnwindEntry> Entries = {})
-      : UnwindImage(Entries, NumFunctions) {
+      : UnwindImage(Entries, "", NumFunctions) {
     if (!IsValid)
       return;
     BinaryFunctionListType Output;

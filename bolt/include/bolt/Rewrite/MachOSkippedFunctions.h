@@ -55,6 +55,7 @@ enum class SkipReason : uint8_t {
   SeveralUnwindEntries,
   NoRoomInUnwindTable,
   UnsupportedExceptionTable,
+  UnknownPersonality,
 
   // The function has an instruction that does not do the same at another
   // address.
