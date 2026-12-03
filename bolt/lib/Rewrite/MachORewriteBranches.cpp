@@ -94,7 +94,7 @@ Error MachORewriteInstance::prepareLandingAreas() {
            NewSegmentAddress - F->getAddress() >= Reach;
   }
   // Always retain a front landing option for large functions/images, even
-  // when splitting is what finally makes the copy far.
+  // when instrumentation or splitting is what finally makes the copy far.
   if (!Count || !Unwind.hasInputTable() || (!Far && Bytes < Reach / 2))
     return Error::success();
   // The linked table may fit with named code even if the estimate did not.
@@ -180,6 +180,19 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
     NeedsIslands |=
         !RawCode.encodeBranch(F.getAddress(), F.getOutputAddress()).has_value();
   }
+  // A function that was to get counters and has no new code runs without
+  // them.
+  if (opts::Instrument && Entries.size() < NumFunctionsToInstrument)
+    return createRejection(
+        "Mach-O instrumentation: " +
+        Twine(NumFunctionsToInstrument - Entries.size()) + " out of " +
+        Twine(NumFunctionsToInstrument) +
+        " functions get no new code, see the lines about skipped functions. "
+        "The profile would lack what they do");
+  if (Entries.empty() && opts::Instrument)
+    return createStringError(
+        errc::not_supported,
+        "no eligible functions for Mach-O instrumentation");
 
   const size_t NumFunctions = Entries.size();
   Expected<MachOWriter::LayoutPlan> LayoutOrErr =
@@ -354,7 +367,17 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
              " to make room for all branch islands and the unwind table; "
              "branch reach is checked separately";
     }
-    if (!NumRedirected) {
+    if (opts::Instrument && NumRedirected) {
+      // The calls through an entry that is not redirected run the code of the
+      // input, which has no counters.
+      return createRejection(
+          "Mach-O instrumentation: " + Twine(Missed) + " out of " +
+          Twine(NumFunctions) +
+          " functions cannot have their original entry redirected to the new "
+          "code: calls through these entries would run the original code, "
+          "which has no counters");
+    }
+    if (!opts::Instrument && !NumRedirected) {
       BC->errs() << "BOLT-WARNING: no entry was redirected: the output runs "
                     "the code of the input";
       if (!Hint.empty())
@@ -363,7 +386,15 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
     } else if (!Hint.empty()) {
       BC->outs() << "BOLT-INFO: " << Hint << '\n';
     }
+    if (opts::Instrument && !NumRedirected)
+      return createStringError(
+          errc::not_supported,
+          "no instrumented function is reachable through a direct branch or "
+          "branch island" +
+              (Hint.empty() ? std::string() : "; " + Hint));
   }
+  if (opts::Instrument)
+    printInstrumentationRedirects();
   if (!Table.empty())
     Writer->setUnwindInfo(std::move(Table));
   return Error::success();

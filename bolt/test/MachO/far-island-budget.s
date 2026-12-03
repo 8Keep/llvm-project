@@ -39,6 +39,15 @@
 # RUN: FileCheck %s --check-prefix=ZERO < %t.log
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %{native} %}
 
+## 384 bytes fit the named __BOLT (152) and __BOLT_DATA (232) commands,
+## but not the extra 80-byte island section header. Do not write an output.
+# RUN: %{link} -headerpad 0x180 -o %t.none
+# RUN: rm -f %t.instr
+# RUN: cp %t.none %t.original
+# RUN: %if bolt-runtime-darwin-arm64 %{ not %macho_bolt %t.none -instrument -o %t.instr 2>&1 | FileCheck %s --check-prefix=NONE %}
+# RUN: cmp %t.original %t.none
+# RUN: %python -c "import os, sys; sys.exit(os.path.lexists(sys.argv[1]))" %t.instr
+
 ## The header padding that these runs advise has room for all 25 branch
 ## islands.
 # REDEFINE: %{input} = %t.all
@@ -57,6 +66,8 @@
 # ZERO-NEXT: BOLT-INFO: 25 entries: no branch island for new code without a section{{$}}
 # WARNING: BOLT-WARNING: no entry was redirected: the output runs the code of the input; link the input with -Wl,-headerpad,0x280 to make room for all branch islands and the unwind table; branch reach is checked separately{{$}}
 # ALL: BOLT-INFO: entry redirects: 0 direct, 25 via branch islands, 0 not redirected{{$}}
+# NONE-DAG: BOLT-INFO: entry redirects: 0 direct, 0 via branch islands, 25 not redirected{{$}}
+# NONE-DAG: no instrumented function is reachable
 
   .text
   .p2align 2

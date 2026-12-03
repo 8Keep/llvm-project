@@ -4,7 +4,7 @@
 ## ordinary leaf/frame pairs that are skipped. The input is used exactly
 ## as ld64.lld writes it; nothing resizes or patches its sections.
 # RUN: %clang %macho_cflags -c %s -o %t.o
-# RUN: %macho_lld_nopad -headerpad 0x200 %t.o -o %t.tight
+# RUN: %macho_lld_nopad -headerpad 0x1a0 %t.o -o %t.tight
 # DEFINE: %{bolt} = %macho_bolt '--skip-funcs=_held.*'
 # RUN: rm -f %t.out
 # RUN: not %{bolt} %t.tight -o %t.out > %t.stdout 2> %t.stderr
@@ -20,15 +20,28 @@
 # BOUND: BOLT-ERROR: the new code is larger than the bound that the unwind table was planned with: no direct branch reaches the new code of {{[1-9][0-9]*}} functions from their entries, and the table has no room for the entries of their original code, which it was to reuse.
 # BOUND-SAME: --macho-reuse-unwind-entries=0
 
-## Keeping the input rows fits a smaller set. A fresh link with more room
-## accepts the same object and redirects every emitted function.
+## Keeping the input rows fits a smaller set, and the header has room for
+## the islands of a part of it: seven of the emitted functions are not
+## redirected, so their code of the input stays in use with the rows that
+## describe it. A fresh link with more room accepts the same object and
+## redirects every emitted function.
 # RUN: %{bolt} %t.tight -o %t.kept --macho-reuse-unwind-entries=0 | FileCheck %s --check-prefix=KEEP
 # RUN: llvm-readobj --file-headers %t.kept | FileCheck %s --check-prefix=IMAGE
+## Every row of the input's table is in the table of the output: the seven
+## functions that are not redirected still run the code that the rows
+## describe.
+# RUN: llvm-objdump --unwind-info %t.tight > %t.tight.rows
+# RUN: llvm-objdump --unwind-info %t.kept > %t.kept.rows
+# RUN: %python -c "import re, sys; rows = [set(re.findall(r'function offset=(\w+), encoding\[\d+\]=(\w+)', open(f).read())) for f in sys.argv[1:]]; sys.exit(not rows[0] or not rows[0] <= rows[1])" %t.tight.rows %t.kept.rows
+## The rows that cover the copies of these seven functions have the
+## encodings of their code in the input.
+# RUN: %python %p/Inputs/check-missed-copies.py %t.tight %t.kept \
+# RUN:   llvm-nm llvm-objdump
 # RUN: %macho_lld_nopad -headerpad 0x1260 %t.o -o %t.roomy
 # RUN: %{bolt} %t.roomy -o %t.roomy.out | FileCheck %s --check-prefix=ROOM
 # RUN: llvm-readobj --file-headers %t.roomy.out | FileCheck %s --check-prefix=IMAGE
-# KEEP: the unwind table has room for the new code of 11 out of 42 functions
-# KEEP: entry redirects: 1 direct, 0 via branch islands, 10 not redirected
+# KEEP: the unwind table has room for the new code of 19 out of 42 functions
+# KEEP: entry redirects: 1 direct, 11 via branch islands, 7 not redirected
 # ROOM: entry redirects: 1 direct, 41 via branch islands, 0 not redirected
 # IMAGE: Format: Mach-O arm64
 

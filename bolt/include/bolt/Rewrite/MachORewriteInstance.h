@@ -39,6 +39,7 @@ namespace bolt {
 
 class BinaryContext;
 class BinaryFunction;
+class JITLinkLinker;
 
 class MachORewriteInstance : public RewriteInstanceBase {
   class SelectOutputFunctions;
@@ -88,8 +89,20 @@ class MachORewriteInstance : public RewriteInstanceBase {
   uint64_t NewCodeEndAddress{0};
   // Prefer named code, but not at the expense of fitting the unwind table.
   unsigned CodeSections{0};
+  // Reserve both writable section headers until the linked contents are known.
+  unsigned DataSections{2};
   // Address and byte capacity of the landing areas reserved during VM layout.
   std::vector<std::pair<uint64_t, uint64_t>> LandingAreas;
+  uint64_t DataSegmentAddress{0};
+  uint64_t DataSegmentEndAddress{0};
+  uint64_t StartupAddress{0};
+  // A fixed slot may have unexecuted padding after its last instruction.
+  struct HookUnwindRange {
+    CompactUnwindEntry Entry;
+    uint64_t End;
+  };
+  std::vector<HookUnwindRange> HookUnwind;
+  uint64_t reservedHookBytes() const;
 
   /// Name of the segment that holds the code emitted by BOLT.
   static StringRef getBOLTSegmentName() { return "__BOLT"; }
@@ -144,6 +157,7 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// BOLT writes. Reject an image whose bound pointers cannot be read.
   Error checkPersonalities();
 
+  using UnwindRange = MachOUnwindRewriter::UnwindRange;
   using BankRanges = MachOUnwindRewriter::BankRanges;
 
   /// Return the functions that have an instruction which no path from an
@@ -175,7 +189,8 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// Set FarStubsAreSafe.
   void checkFarBranches();
 
-  /// Bound the space for landings and alignment before the new functions.
+  /// Bound the space before the new functions: landings, the code that calls
+  /// the instrumentation runtime, and alignment.
   uint64_t getMaxFrontBytes() const;
 
   /// True if checkFarBranches() has checked the branches of the functions of
@@ -193,8 +208,12 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// with unwind information fit. Used island and landing banks need new rows.
   bool KeepsInputUnwindInfo{false};
 
+  /// Return the size of the load command of the segment for new data, if the
+  /// output has one.
+  uint64_t getDataSegmentCommandSize() const;
+
   /// Plan the complete proposed layout with the writer, including the metadata
-  /// for new code.
+  /// for new code and the read-write instrumentation segment.
   Expected<MachOWriter::LayoutPlan> planLayout(unsigned CodeSections,
                                                uint64_t Table = 0,
                                                uint64_t Islands = 0) const;
@@ -234,12 +253,22 @@ class MachORewriteInstance : public RewriteInstanceBase {
   Expected<std::optional<std::string>>
   getHeaderPadForAll(const CodeSectionPlan &Plan) const;
 
+  /// In a run that instruments, the functions that were to be emitted when
+  /// the passes started: the ones that the instrumentation pass sees.
+  uint64_t NumFunctionsToInstrument{0};
+
+  /// Install the runtime used by the arm64 Mach-O entry and exit hooks.
+  void setInstrumentationRuntime();
   /// The steps of run(). A step that rejects the input or the options with a
   /// line of BOLT's output returns a RejectionError. Not every failure is
-  /// returned this way: buildFunctionsCFG() and code that is shared with the
-  /// other rewriters terminate llvm-bolt themselves.
+  /// returned this way: buildFunctionsCFG(), the errors of the instrumentation
+  /// runtime and code that is shared with the other rewriters terminate
+  /// llvm-bolt themselves.
   Error runSteps();
   Error discoverStorage();
+  /// Reject instrumentation options that conflict with each other or with the
+  /// image. For an image that is instrumented, find its entry.
+  Error planInstrumentation();
   Error readSpecialSections();
   Error adjustCommandLineOptions();
   Error discoverFileObjects();
@@ -256,6 +285,13 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// planned or that has no addresses left for this room.
   Error prepareLandingAreas();
   Error runOptimizationPasses();
+  /// Link \p Object, which has the new code, together with the objects of the
+  /// instrumentation runtime. Return an error for an archive that cannot be
+  /// read, and the rejections: that of \p MapSections, one for objects that
+  /// cannot be linked into a Mach-O image, and one for a link that fails.
+  Error linkInstrumentationRuntime(
+      JITLinkLinker &JITLinker, MemoryBufferRef Object,
+      std::function<Error(BOLTLinker::SectionMapper)> MapSections);
   Error emitAndLink();
   /// Return how many landing slots to reserve after the new code, which is in
   /// \p TextSections from \p Address on: one for each emitted function whose
@@ -264,6 +300,9 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// room for.
   Expected<uint64_t> countLandingSlots(ArrayRef<BinarySection *> TextSections,
                                        uint64_t Address) const;
+  /// Reserve the room for the code that calls the instrumentation runtime after
+  /// the new code, which ends at \p Address. Return the address after it.
+  Expected<uint64_t> reserveInstrumentationHooks(uint64_t Address);
   /// Assign the sections that the linker created their addresses in the new
   /// segments.
   Error mapFileSections(BOLTLinker::SectionMapper MapSection);
@@ -271,9 +310,18 @@ class MachORewriteInstance : public RewriteInstanceBase {
   Error redirectEntries(std::string &Code, std::string BaseTable,
                         uint64_t &NumRedirected);
 
-  /// Give \p Code, the segment for the new code and its read-only data, its
-  /// address and the contents that the linker gave its sections.
-  Error createNewSegments(MachOWriter::Segment &Code);
+  /// Report to the user which exits of the program write a profile.
+  void printInstrumentationRedirects() const;
+  /// Give \p Code, the segment for the new code and its read-only data, and \p
+  /// Data, the segment for the data of the instrumentation runtime, their
+  /// addresses and the contents that the linker gave their sections.
+  Error createNewSegments(MachOWriter::Segment &Code,
+                          MachOWriter::Segment &Data);
+  /// Build the code that calls the instrumentation runtime for the addresses
+  /// that the linker gave the runtime, and put it into the room that the
+  /// layout left for it in \p Code. Complete \p Data.
+  Error installInstrumentationHooks(MachOWriter::Segment &Code,
+                                    MachOWriter::Segment &Data);
   /// Decide whether the new code gets a section header and symbols, now that
   /// the size of the unwind table is known, and reject an output that the
   /// options do not allow.
@@ -286,6 +334,10 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// its addresses: the contents of the new segments, the unwind table, and
   /// the branches from the entries of the original code to the new code.
   Error finalizeLinkedCode();
+  /// Register the code that calls the instrumentation runtime with the
+  /// writer: the startup code as the entry of the image, and for each piece
+  /// a function start and, if the new code has a section, a symbol.
+  void registerInstrumentationHooks();
   /// Register the new code of the functions with the writer: for each
   /// fragment a function start and, if the new code has a section, a symbol
   /// with the name of the function.

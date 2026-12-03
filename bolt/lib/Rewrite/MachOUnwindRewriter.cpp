@@ -515,11 +515,13 @@ uint64_t MachOUnwindRewriter::estimateUnwindInfoSize(
   // for sizes that the code does not exceed. Its pages can still end at
   // other entries, which can repeat the encodings of a page in the next
   // one: allow for the header of a page and its entry of the index, once
-  // and for every such piece of code.
+  // and for every such piece of code. Allow for the startup hook; the
+  // placement check after linking uses its exact encodings and sizes.
+  const uint64_t HookAllowance = 64;
   const uint64_t NumPieces = (Address - StartAddress) >> 24;
   const uint64_t PageAllowance =
       LiveInputEntries ? 24 * (1 + NumPieces) : 16 * NumPieces;
-  return Table->size() + PageAllowance;
+  return Table->size() + HookAllowance + PageAllowance;
 }
 
 MachOUnwindRewriter::EntryFunctions
@@ -1263,10 +1265,9 @@ size_t MachOUnwindRewriter::TableBudget::fit(uint64_t Capacity) {
   return NumFit;
 }
 
-Expected<std::string>
-MachOUnwindRewriter::buildLinkedUnwindInfo(const BOLTLinker &Linker,
-                                           uint64_t NewSegmentAddress,
-                                           BankRanges Banks) const {
+Expected<std::string> MachOUnwindRewriter::buildLinkedUnwindInfo(
+    const BOLTLinker &Linker, ArrayRef<UnwindRange> Hooks,
+    uint64_t NewSegmentAddress, BankRanges Banks) const {
   std::vector<UnwindRange> Ranges;
   for (const auto &[Function, FunctionEntry] : FunctionUnwindInfo) {
     if (!Function->isEmitted())
@@ -1300,6 +1301,7 @@ MachOUnwindRewriter::buildLinkedUnwindInfo(const BOLTLinker &Linker,
       Ranges.push_back({Address, Address + Size, Entry});
     }
   }
+  llvm::append_range(Ranges, Hooks);
   if (!ReusedDeadCode)
     return buildUnwindInfo(std::move(Ranges), NewSegmentAddress, Banks);
   const std::vector<CompactUnwindEntry> LiveEntries = getLiveInputEntries(

@@ -7,7 +7,7 @@
 ## or the unwind estimate.
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld_nopad -headerpad 0xc0 %t.o -o %t.raw
-# RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 16
+# RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 80
 # RUN: %python -c "import sys; print('\n'.join('_main' if g == r == 0 else f'_f{g}_{r}' for r in range(4) for g in range(8)))" > %t.order
 # DEFINE: %{rewrite} = %macho_bolt --no-threads --reorder-functions=user --function-order=%t.order --split-functions --split-eh --split-strategy=random2 --bolt-seed=7
 # DEFINE: %{keep} = %{rewrite} --macho-reuse-unwind-entries=0

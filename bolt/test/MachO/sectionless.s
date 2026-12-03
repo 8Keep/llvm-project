@@ -59,7 +59,16 @@
 # NONE: BOLT-WARNING: no functions were emitted
 # NONE-HEADERS: segname __TEXT
 
-## The option is an error for an ELF file.
+## Instrumentation needs its sections. The option is an error there, also for
+## an input that has room for them, and so it is for an ELF file.
+# RUN: %macho_lld %t.o -o %t.room
+# RUN: rm -f %t.instr
+# RUN: not %{bolt} %t.room -instrument --macho-allow-sectionless -o %t.instr 2>&1 | FileCheck %s --check-prefix=INSTRUMENT
+# RUN: not %{bolt} %t.tight -instrument --macho-allow-sectionless -o %t.instr 2>&1 | FileCheck %s --check-prefix=INSTRUMENT
+# RUN: %python -c "import os, sys; sys.exit(os.path.lexists(sys.argv[1]))" %t.instr
+# RUN: %{no-tmp} %t.instr
+# INSTRUMENT: --macho-allow-sectionless is not supported with --instrument: Mach-O instrumentation requires section headers for __BOLT and __BOLT_DATA
+
 # RUN: echo '.globl _start' > %t.elf.s
 # RUN: echo '_start: ret' >> %t.elf.s
 # RUN: %clang --target=aarch64-unknown-linux-gnu -c %t.elf.s -o %t.elf.o

@@ -541,8 +541,11 @@ void Instrumentation::instrumentFunction(BinaryFunction &Function,
 
       // Handle indirect calls -- could be direct calls with unknown targets
       // or secondary entry points of known functions, so check it is indirect
-      // to be sure.
-      if (opts::InstrumentCalls && BC.MIB->isIndirectCall(*I))
+      // to be sure. The code that records the target follows the convention
+      // of the trampoline runtime: a runtime with rewriter hooks does not get
+      // it.
+      if (opts::InstrumentCalls && BC.MIB->isIndirectCall(*I) &&
+          !InstrumentationRuntimeLibrary::get(BC).getABI().usesRewriterHooks())
         instrumentIndirectTarget(BB, I, Function, FromOffset);
 
     } // End of instructions loop
@@ -638,9 +641,13 @@ Error Instrumentation::runOnFunctions(BinaryContext &BC) {
   BC.registerOrUpdateSection(".bolt.instr.counters", ELF::SHT_PROGBITS, Flags,
                              nullptr, 0, BC.RegularPageSize);
 
-  BC.registerOrUpdateNoteSection(".bolt.instr.tables", nullptr, 0,
-                                 /*Alignment=*/1,
-                                 /*IsReadOnly=*/true, ELF::SHT_NOTE);
+  // File-backed tables are filled with final addresses after linking. Loaded
+  // tables are emitted into the object before it is linked.
+  if (InstrumentationRuntimeLibrary::get(BC).getABI().Layout ==
+      InstrumentationRuntimeABI::Kind::FileBacked)
+    BC.registerOrUpdateNoteSection(".bolt.instr.tables", nullptr, 0,
+                                   /*Alignment=*/1,
+                                   /*IsReadOnly=*/true, ELF::SHT_NOTE);
 
   Summary->IndCallCounterFuncPtr =
       BC.Ctx->getOrCreateSymbol("__bolt_ind_call_counter_func_pointer");
@@ -668,6 +675,13 @@ Error Instrumentation::runOnFunctions(BinaryContext &BC) {
 }
 
 void Instrumentation::createAuxiliaryFunctions(BinaryContext &BC) {
+  // The runtime with writer-installed hooks places its counter helper before
+  // the handlers. The trampoline runtime places it after the trampolines.
+  const bool RewriterHooks =
+      InstrumentationRuntimeLibrary::get(BC).getABI().usesRewriterHooks();
+  if (RewriterHooks && BC.isAArch64())
+    BC.MIB->createInstrCounterIncrFunc(BC);
+
   auto createSimpleFunction =
       [&](StringRef Title, InstructionListType Instrs) -> BinaryFunction * {
     BinaryFunction *Func = BC.createInjectedBinaryFunction(std::string(Title));
@@ -709,6 +723,11 @@ void Instrumentation::createAuxiliaryFunctions(BinaryContext &BC) {
       BC.MIB->createInstrumentedIndCallHandlerEntryBB(
           Summary->IndTailCallCounterFuncPtr,
           IndTailCallHandlerExitBB->getSymbol(), &*BC.Ctx));
+
+  // The runtime entered by the rewriter uses symbols in the emitted object;
+  // the trampoline runtime also expects the following getters and entry stubs.
+  if (RewriterHooks)
+    return;
 
   createSimpleFunction("__bolt_num_counters_getter",
                        BC.MIB->createNumCountersGetter(BC.Ctx.get()));

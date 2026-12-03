@@ -122,6 +122,15 @@
 # RUN: %{log} --funcs=_main --skip-funcs=_main 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
 # RUN: FileCheck %s --check-prefixes=START,SELECTION,END < %t.log
 
+## The errors of the instrumentation runtime: an option that this runtime
+## does not have, and an archive that is not the runtime.
+# RUN: %{log} --instrument --instrumentation-sleep-time=3 2>&1 | count 0
+# RUN: FileCheck %s --check-prefixes=START,OPTION,END -DOPTION=instrumentation-sleep-time < %t.log
+# RUN: rm -f %t.other.a
+# RUN: llvm-ar crs %t.other.a %t.o
+# RUN: %{log} --instrument --runtime-instrumentation-lib=%t.other.a 2>&1 | count 0
+# RUN: FileCheck %s --check-prefixes=START,PASSES,RUNTIME,END -DARCHIVE=%t.other.a -DMEMBER=%basename_t.tmp.o < %t.log
+
 # RUN: not ls %t.out
 
 # TERMINAL-NOT: BOLT-
@@ -141,6 +150,8 @@
 # STOKE:        {{^}}BOLT-ERROR: stoke-get-stat is specific to X86
 # ORDER:        {{^}}FATAL BOLT-ERROR: Ordered functions file "{{.*}}.order" can't be opened.
 # SELECTION:    {{^}}BOLT-ERROR: cannot select functions to process and skip at the same time. Please use only one type of selection.
+# RUNTIME:      {{^}}BOLT-ERROR: Mach-O instrumentation: [[ARCHIVE]]([[MEMBER]]): expected a little-endian AArch64 ELF relocatable object;
+# RUNTIME-SAME: use --runtime-instrumentation-lib to specify a Darwin arm64 runtime built on Linux or an arm64 Mac
 # END-NOT:  BOLT-
 
   .text

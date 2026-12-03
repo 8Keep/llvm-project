@@ -13,6 +13,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "MachOInstrumentationHooks.h"
 #include "MachORewriteInternal.h"
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
@@ -374,7 +375,8 @@ Error MachORewriteInstance::limitUnwindInfo() {
     MachOUnwindRewriter::DeadCode Dead;
     Dead.EnteredInside = findFunctionsEnteredInside();
     // The bytes before the new code of the functions: a landing for each
-    // of them at most, and the padding before the section.
+    // of them at most, the code that calls the instrumentation runtime, and
+    // the padding before the section.
     Dead.MaxFrontBytes = getMaxFrontBytes();
     ReuseBudget.emplace(Unwind, NewSegmentAddress, &Dead);
     size_t NumReuseFit = NumFunctions;
@@ -442,7 +444,10 @@ Error MachORewriteInstance::limitUnwindInfo() {
 
 Expected<std::string>
 MachORewriteInstance::buildLinkedUnwindInfo(BankRanges Banks) const {
-  return Unwind.buildLinkedUnwindInfo(*Linker, NewSegmentAddress, Banks);
+  std::vector<UnwindRange> Hooks;
+  for (const HookUnwindRange &R : HookUnwind)
+    Hooks.push_back({R.Entry.Address, R.End, R.Entry});
+  return Unwind.buildLinkedUnwindInfo(*Linker, Hooks, NewSegmentAddress, Banks);
 }
 
 } // namespace bolt

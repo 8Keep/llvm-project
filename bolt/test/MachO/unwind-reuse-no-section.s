@@ -7,7 +7,7 @@
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld_nopad -headerpad 0x48 %t.o -o %t.raw
-# RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 0
+# RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 64
 # RUN: llvm-bolt %t.exe -o %t.bolt | FileCheck %s
 # RUN: llvm-bolt %t.exe -o %t.keep --macho-reuse-unwind-entries=0 \
 # RUN:   | FileCheck %s --check-prefix=KEEP

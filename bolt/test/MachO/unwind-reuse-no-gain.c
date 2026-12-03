@@ -10,7 +10,7 @@
 
 // RUN: %clang %macho_cflags -O0 -fno-stack-protector -c %s -o %t.o
 // RUN: %macho_lld_nopad -headerpad 0xc0 %t.o -o %t.raw
-// RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 40
+// RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 104
 // RUN: llvm-nm -n %t.exe | FileCheck %s --check-prefix=INPUT
 // RUN: llvm-bolt %t.exe -o %t.bolt | FileCheck %s
 // RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.raw && %t.bolt %}

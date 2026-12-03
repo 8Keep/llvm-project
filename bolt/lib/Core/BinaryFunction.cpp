@@ -16,6 +16,7 @@
 #include "bolt/Core/DynoStats.h"
 #include "bolt/Core/HashUtilities.h"
 #include "bolt/Core/MCPlusBuilder.h"
+#include "bolt/Core/NoReturnAnalysis.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "bolt/Utils/NameResolver.h"
 #include "bolt/Utils/NameShortener.h"
@@ -4427,10 +4428,17 @@ void BinaryFunction::deleteConservativeEdges() {
       continue;
 
     StringRef CalleeName = CalleeSymbol->getName();
-    if (CalleeName != "__cxa_throw@PLT" && CalleeName != "_Unwind_Resume@PLT" &&
-        CalleeName != "__cxa_rethrow@PLT" && CalleeName != "exit@PLT" &&
-        CalleeName != "abort@PLT")
+    if (BC.getCodeMovementMode() == CodeMovementMode::EntryRedirect) {
+      // The names do not identify the code of such an input that belongs to
+      // another image, and a call can end in code that is not disassembled.
+      if (!BC.getNoReturnAnalysis().isNoReturnCallee(*CalleeSymbol))
+        continue;
+    } else if (CalleeName != "__cxa_throw@PLT" &&
+               CalleeName != "_Unwind_Resume@PLT" &&
+               CalleeName != "__cxa_rethrow@PLT" && CalleeName != "exit@PLT" &&
+               CalleeName != "abort@PLT") {
       continue;
+    }
 
     BB->removeAllSuccessors();
   }

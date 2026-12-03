@@ -10,6 +10,7 @@ add_bolt_unittest(PassTests
   BinaryPassManager.cpp
   EntryRedirect.cpp
   FarStubSafety.cpp
+  Instrumentation.cpp
   InstructionRuns.cpp
   LivenessAnalysis.cpp
   LoadsFromCode.cpp

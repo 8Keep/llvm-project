@@ -205,6 +205,10 @@ public:
   /// its code differs from the input.
   virtual void setKeepUUID(bool Keep) = 0;
 
+  /// Use a new unslid entry address for an executable with LC_MAIN.
+  /// The address must identify file-backed executable code in the output.
+  virtual void setEntryAddress(uint64_t Address) = 0;
+
   /// Put the first added segment at the offset in the file that is its
   /// offset in the image, if that takes at most one page more of the file
   /// and the image has the room for it. The output then has bytes that are

@@ -8,7 +8,7 @@
 
 // RUN: %clang %macho_cflags -O0 -fno-stack-protector -c %s -o %t.o
 // RUN: %macho_lld_nopad -headerpad 0xc0 %t.o -o %t.raw
-// RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 64
+// RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 128
 // RUN: llvm-objdump -d --macho %t.exe | FileCheck %s --check-prefix=CODE
 // RUN: llvm-nm -n %t.exe > %t.in.txt
 // RUN: llvm-objdump --macho --unwind-info %t.exe >> %t.in.txt

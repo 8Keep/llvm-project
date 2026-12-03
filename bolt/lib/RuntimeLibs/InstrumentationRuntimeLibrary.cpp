@@ -44,7 +44,11 @@ extern cl::opt<JumpTableSupportLevel> JumpTables;
 
 std::string
 InstrumentationRuntimeLibrary::getRuntimePath(StringRef ToolPath) const {
-  return getLibPath(ToolPath, opts::RuntimeInstrumentationLib);
+  return getLibPath(ToolPath,
+                    ABI.ArchiveName.empty() ||
+                            opts::RuntimeInstrumentationLib.getNumOccurrences()
+                        ? StringRef(opts::RuntimeInstrumentationLib)
+                        : ABI.ArchiveName);
 }
 
 Error InstrumentationRuntimeLibrary::adjustCommandLineOptions(
@@ -162,11 +166,16 @@ void InstrumentationRuntimeLibrary::emitBinary(BinaryContext &BC,
   // instrumentation runtime library to dump the instrumentation data to disk.
   // Label marking start of the memory region containing instrumentation
   // counters, total vector size is Counters.size() 8-byte counters
-  emitLabelByName("__bolt_instr_locations");
-  for (MCSymbol *const &Label : Summary->Counters)
-    emitFill(sizeof(uint64_t), Label);
+  auto emitCounters = [&]() {
+    emitLabelByName("__bolt_instr_locations");
+    for (MCSymbol *const &Label : Summary->Counters)
+      emitFill(sizeof(uint64_t), Label);
+  };
 
-  emitPadding(BC.RegularPageSize);
+  if (ABI.Layout == InstrumentationRuntimeABI::Kind::FileBacked) {
+    emitCounters();
+    emitPadding(BC.RegularPageSize);
+  }
   emitIntValue("__bolt_instr_max_size", opts::InstrumentationMaxSize);
   emitIntValue("__bolt_instr_sleep_time", opts::InstrumentationSleepTime);
   emitIntValue("__bolt_instr_no_counters_clear",
@@ -185,6 +194,30 @@ void InstrumentationRuntimeLibrary::emitBinary(BinaryContext &BC,
   emitString("__bolt_instr_filename", opts::InstrumentationFilename);
   emitString("__bolt_instr_binpath", opts::InstrumentationBinpath);
   emitIntValue("__bolt_instr_use_pid", !!opts::InstrumentationFileAppendPID, 1);
+
+  // The rewriter stores the unslid address here after final layout. It is a
+  // number, not a pointer: the loader must not adjust it.
+  if (!ABI.SlideWord.empty())
+    emitIntValue(ABI.SlideWord, 0, sizeof(uint64_t));
+
+  if (ABI.Layout == InstrumentationRuntimeABI::Kind::Loaded) {
+    // The counters come last, as a segment needs no file contents for the
+    // zeros at its end.
+    emitPadding(BC.RegularPageSize);
+    emitCounters();
+
+    // Loaded tables are linked with the generated code: their function
+    // addresses must already be final, not await layout of the new code.
+    assert(BC.getCodeMovementMode() == CodeMovementMode::EntryRedirect &&
+           "loaded instrumentation tables require input entry addresses");
+    MCSection *TablesSection = BC.Ctx->getELFSection(
+        ".bolt.instr.tables", ELF::SHT_PROGBITS,
+        BinarySection::getFlags(/*IsReadOnly=*/true, /*IsText=*/false,
+                                /*IsAllocatable=*/true));
+    TablesSection->setAlignment(llvm::Align(sizeof(uint64_t)));
+    Streamer.switchSection(TablesSection);
+    emitString("__bolt_instr_tables", buildTables(BC));
+  }
 }
 
 void InstrumentationRuntimeLibrary::link(
@@ -193,11 +226,24 @@ void InstrumentationRuntimeLibrary::link(
   std::string LibPath = getRuntimePath(ToolPath);
   loadLibrary(LibPath, Linker, MapSections);
   resolveEntryHooks(LibPath, Linker);
-  emitTablesAsELFNote(BC);
+  if (ABI.Layout == InstrumentationRuntimeABI::Kind::FileBacked)
+    emitTablesAsELFNote(BC);
 }
 
 void InstrumentationRuntimeLibrary::resolveEntryHooks(StringRef LibPath,
                                                       BOLTLinker &Linker) {
+  // A rewriter-installed entry calls setup itself. It does not replace the
+  // program entry and finalizer with the runtime's trampoline entry points.
+  if (ABI.usesRewriterHooks()) {
+    if (!Linker.lookupSymbolInfo("__bolt_instr_setup")) {
+      errs() << "BOLT-ERROR: instrumentation library does not define "
+                "__bolt_instr_setup: "
+             << LibPath << "\n";
+      exit(1);
+    }
+    return;
+  }
+
   std::optional<BOLTLinker::SymbolInfo> FiniSymInfo =
       Linker.lookupSymbolInfo("__bolt_instr_fini");
   if (!FiniSymInfo) {
@@ -234,8 +280,13 @@ std::string InstrumentationRuntimeLibrary::buildTables(BinaryContext &BC) {
   raw_string_ostream OS(TablesStr);
 
   // This is sync'ed with runtime/instr.cpp:readDescriptions()
-  auto getOutputAddress = [](const BinaryFunction &Func,
-                             uint64_t Offset) -> uint64_t {
+  //
+  // In entry-redirect mode pointers and calls from unmodified code still
+  // refer to input addresses, including addresses of secondary entries.
+  auto getProfileAddress = [&BC](const BinaryFunction &Func,
+                                 uint64_t Offset) -> uint64_t {
+    if (BC.getCodeMovementMode() == CodeMovementMode::EntryRedirect)
+      return Func.getAddress() + Offset;
     return Offset == 0
                ? Func.getOutputAddress()
                : Func.translateInputToOutputAddress(Func.getAddress() + Offset);
@@ -245,8 +296,8 @@ std::string InstrumentationRuntimeLibrary::buildTables(BinaryContext &BC) {
   llvm::sort(Summary->IndCallTargetDescriptions,
              [&](const IndCallTargetDescription &A,
                  const IndCallTargetDescription &B) {
-               return getOutputAddress(*A.Target, A.ToLoc.Offset) <
-                      getOutputAddress(*B.Target, B.ToLoc.Offset);
+               return getProfileAddress(*A.Target, A.ToLoc.Offset) <
+                      getProfileAddress(*B.Target, B.ToLoc.Offset);
              });
 
   // Start of the vector with descriptions (one CounterDescription for each
@@ -267,7 +318,7 @@ std::string InstrumentationRuntimeLibrary::buildTables(BinaryContext &BC) {
     OS.write(reinterpret_cast<const char *>(&Desc.ToLoc.FuncString), 4);
     OS.write(reinterpret_cast<const char *>(&Desc.ToLoc.Offset), 4);
     uint64_t TargetFuncAddress =
-        getOutputAddress(*Desc.Target, Desc.ToLoc.Offset);
+        getProfileAddress(*Desc.Target, Desc.ToLoc.Offset);
     OS.write(reinterpret_cast<const char *>(&TargetFuncAddress), 8);
   }
 
@@ -301,7 +352,7 @@ std::string InstrumentationRuntimeLibrary::buildTables(BinaryContext &BC) {
       OS.write(reinterpret_cast<const char *>(&Call.ToLoc.Offset), 4);
       OS.write(reinterpret_cast<const char *>(&Call.Counter), 4);
       uint64_t TargetFuncAddress =
-          getOutputAddress(*Call.Target, Call.ToLoc.Offset);
+          getProfileAddress(*Call.Target, Call.ToLoc.Offset);
       OS.write(reinterpret_cast<const char *>(&TargetFuncAddress), 8);
     }
     const size_t EntryNum = Desc.EntryNodes.size();
@@ -309,7 +360,7 @@ std::string InstrumentationRuntimeLibrary::buildTables(BinaryContext &BC) {
     for (const EntryNode &EntryNode : Desc.EntryNodes) {
       OS.write(reinterpret_cast<const char *>(&EntryNode.Node), 8);
       uint64_t TargetFuncAddress =
-          getOutputAddress(*Desc.Function, EntryNode.Address);
+          getProfileAddress(*Desc.Function, EntryNode.Address);
       OS.write(reinterpret_cast<const char *>(&TargetFuncAddress), 8);
     }
   }

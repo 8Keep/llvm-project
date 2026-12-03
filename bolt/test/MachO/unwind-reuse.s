@@ -10,7 +10,7 @@
 # RUN: %macho_lld_nopad -headerpad 0xc0 -lc++abi %t.o -o %t.starts
 ## The function start of _alt_inside: a name inside _alt.
 # RUN: %python %S/Inputs/drop-function-start.py %t.starts %t.raw 7
-# RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 64 0
+# RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 128 0
 # RUN: llvm-nm -n %t.exe > %t.in.txt
 # RUN: llvm-objdump --macho --unwind-info %t.exe >> %t.in.txt
 # RUN: FileCheck %s --check-prefix=INPUT < %t.in.txt
@@ -36,7 +36,7 @@
 ## With less room not all functions fit. The ones that are skipped are
 ## ones that need room and make none: three functions that keep their entry,
 ## and _after_dwarf, whose entry would only change its encoding.
-# RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.less 48 0
+# RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.less 112 0
 # RUN: llvm-bolt %t.less -o %t.less.bolt -v=2 | FileCheck %s --check-prefix=LESS
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.less.bolt %}
 # LESS:     BOLT-INFO: the unwind table has room for the new code of 17 out of 21 functions that have unwind information.
@@ -58,7 +58,7 @@
 ## are: no entry is reused.
 # RUN: %macho_lld_nopad -headerpad 0xc0 -lc++abi -no_function_starts %t.o \
 # RUN:   -o %t.nostarts.raw
-# RUN: %python %S/Inputs/tighten-unwind.py %t.nostarts.raw %t.nostarts 64 0
+# RUN: %python %S/Inputs/tighten-unwind.py %t.nostarts.raw %t.nostarts 128 0
 # RUN: llvm-bolt %t.nostarts -o %t.nostarts.bolt \
 # RUN:   | FileCheck %s --check-prefix=NOSTARTS
 # NOSTARTS:     BOLT-INFO: the unwind table has room for the new code of

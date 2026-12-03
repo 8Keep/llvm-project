@@ -6,7 +6,7 @@
 
 // RUN: %clang %macho_cflags -O2 -c %s -o %t.o
 // RUN: %macho_lld_nopad -headerpad 0xc0 -lc++abi %t.o -o %t.raw
-// RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 48
+// RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.exe 112
 // RUN: llvm-nm -n %t.exe > %t.in.txt
 // RUN: llvm-objdump --macho --unwind-info %t.exe >> %t.in.txt
 // RUN: FileCheck %s --check-prefix=INPUT < %t.in.txt
@@ -24,7 +24,7 @@
 // The same with the functions split and their blocks in another order: both
 // parts of the four functions that catch or clean up have an exception
 // table. The parts need more entries than the table above has room for.
-// RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.more 88
+// RUN: %python %S/Inputs/tighten-unwind.py %t.raw %t.more 152
 // RUN: llvm-bolt %t.more --skip-funcs=_keep1,_keep2,_keep3 -o %t.split \
 // RUN:   --reorder-blocks=reverse --split-functions \
 // RUN:   --split-strategy=random2 --split-eh --bolt-seed=3 \
