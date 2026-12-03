@@ -659,11 +659,6 @@ private:
   /// Count the number of functions created.
   static uint64_t Count;
 
-  /// Register alternative function name.
-  void addAlternativeName(std::string NewName) {
-    Aliases.push_back(std::move(NewName));
-  }
-
   /// Return a label at a given \p Address in the function. If the label does
   /// not exist - create it.
   ///
@@ -754,7 +749,6 @@ private:
   BinaryFunction &operator=(const BinaryFunction &) = delete;
   BinaryFunction(const BinaryFunction &) = delete;
 
-  friend class MachOX86RewriteInstance;
   friend class RewriteInstance;
   friend class BinaryContext;
   friend class DataReader;
@@ -1178,6 +1172,11 @@ public:
   /// Restored name means stripping BOLT-added suffixes like "/1",
   std::optional<StringRef>
   hasRestoredNameRegex(const StringRef NameRegex) const;
+
+  /// Register alternative function name.
+  void addAlternativeName(std::string NewName) {
+    Aliases.push_back(std::move(NewName));
+  }
 
   /// Return a vector of all possible names for the function.
   std::vector<StringRef> getNames() const {

@@ -64,7 +64,7 @@ BinarySection::BinarySection(BinaryContext &BC, SectionRef Section)
       OutputName(Name), SectionNumber(++Count) {
   if (Section.getObject()->isELF())
     initFromELF();
-  else if (isa<MachOObjectFile>(Section.getObject()))
+  else
     initFromMachO();
 }
 

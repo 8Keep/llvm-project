@@ -6,7 +6,10 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Rewrite x86-64 Mach-O functions in place.
+// Interface to control an instance of an x86-64 Mach-O binary rewriting
+// process. It is experimental: functions are rewritten in place, and nothing
+// else in the file is updated. arm64 Mach-O binaries are rewritten by
+// MachORewriteInstance.
 //
 //===----------------------------------------------------------------------===//
 

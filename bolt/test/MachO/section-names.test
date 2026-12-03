@@ -1,0 +1,18 @@
+## Check the names that BOLT gives the sections of a Mach-O input. A Mach-O
+## object keeps segment and section names separately. BOLT's ELF intermediate
+## object instead qualifies Mach-O input section names with their segment, since
+## names are not necessarily unique across segments.
+# REQUIRES: bolt-x86
+# RUN: %clang --target=x86_64-apple-macos13 -c \
+# RUN:   %S/../X86/MachO/executable-linked-by-lld.s -o %t.x86.o
+# RUN: %macho_lld_x86_64 %t.x86.o -o %t.x86
+# RUN: llvm-bolt %t.x86 -o %t.x86.out --print-sections | FileCheck %s --check-prefix=BARE
+# RUN: %clang %macho_cflags -O2 -c %S/unsupported-options.c -o %t.arm.o
+# RUN: %macho_lld %t.arm.o -o %t.arm
+# RUN: %macho_bolt %t.arm -o /dev/null --print-sections | FileCheck %s --check-prefix=QUALIFIED
+# BARE: BOLT-INFO: Sections from original binary:
+# BARE-NEXT: BOLT-INFO: __text,
+# BARE-NEXT: BOLT-INFO: __stubs,
+# QUALIFIED: BOLT-INFO: Sections from original binary:
+# QUALIFIED-NEXT: BOLT-INFO: __TEXT,__text,
+# QUALIFIED-NEXT: BOLT-INFO: __TEXT,__unwind_info,

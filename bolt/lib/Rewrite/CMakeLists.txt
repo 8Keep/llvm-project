@@ -21,7 +21,9 @@ add_llvm_library(LLVMBOLTRewrite
   JITLinkLinker.cpp
   LinuxKernelRewriter.cpp
   MachODyldInfo.cpp
+  MachORewriteInstance.cpp
   MachOUnwindInfo.cpp
+  MachOUnwindRewriter.cpp
   MachOWriter.cpp
   MachOWriterDyld.cpp
   MachOWriterSign.cpp
