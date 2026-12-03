@@ -24,6 +24,8 @@ extern const uint64_t __bolt_instr_linktime_address;
 // Looked up by BOLT. The code it places at the entry of the image calls the
 // setup function before the program starts.
 void __bolt_instr_setup();
+// Called if no exit callback could be registered.
+void __bolt_instr_registration_failed();
 // Publishes the final profile.
 void __bolt_instr_fini();
 
@@ -318,6 +320,11 @@ static void setupDarwin() {
 }
 
 extern "C" void __bolt_instr_setup() { setupDarwin(); }
+
+extern "C" void __bolt_instr_registration_failed() {
+  report("BOLT: exit callback registration failed; the profile will be "
+         "written only if main returns\n");
+}
 
 namespace {
 

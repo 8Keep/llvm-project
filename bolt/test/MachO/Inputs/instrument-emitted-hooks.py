@@ -171,17 +171,27 @@ def main(objdump, path, output, mode):
     )
     original = entry(objdump, path, base)
     require(original == old.address("_entry"), "input LC_MAIN isn't the test entry")
-    target = macho.branch(new, original)
-    require(
-        target is not None
-        and new.section_for_address(target) == ("__BOLT", "__text")
-        and target in new.addresses("_entry"),
-        "original entry doesn't route to its emitted copy",
-    )
+    registered = mode == "cxa"
+    if registered:
+        require(
+            new.addresses("_entry") == [original]
+            and new.read(original, old.end("_entry"))
+            == old.read(original, old.end("_entry")),
+            "skipped entry was rewritten",
+        )
+        target = original
+    else:
+        target = macho.branch(new, original)
+        require(
+            target is not None
+            and new.section_for_address(target) == ("__BOLT", "__text")
+            and target in new.addresses("_entry"),
+            "original entry doesn't route to its emitted copy",
+        )
     names = {v: k for k, v in rt.items()}
     names.update({base: "header", target: "entry"})
     headers = imports.dump(objdump, output, "--private-headers")
-    counters = check_counters(new, rt, headers, file_backed=mode == "file")
+    counters = check_counters(new, rt, headers, file_backed=registered)
     code = disassemble(objdump, output)
     # The rewriter doesn't publish symbols for the injected handler. Resolve
     # branches to its return instruction by what is there, not by its offset.
@@ -190,6 +200,9 @@ def main(objdump, path, output, mode):
         for pc, asm in code.items()
         if asm == "ret" and pc not in names
     )
+    stubs = imports.stubs(objdump, path)
+    if registered:
+        names[stubs["___cxa_atexit"][0]] = "cxa_atexit_stub"
 
     def show(label, at, stop=None):
         print(label + ":")
@@ -198,33 +211,39 @@ def main(objdump, path, output, mode):
                 break
             print(f"  {asm}")
 
+    # Label the failure *destination*, not an arbitrary call later in the stub.
+    if registered:
+        for pc, asm in instructions(code, startup, names, counters):
+            if asm == "bl registration_failed":
+                names[pc] = "failed"
     show("startup", startup)
     starts = imports.dump(objdump, output, "--function-starts").split()
     require(f"{startup:016x}" in starts, "the startup code has no function start")
     last = max(pc for pc, _ in instructions(code, startup, names, counters))
     print("unwind entries of startup:")
     unwind_entries(objdump, output, base, startup, last + 4)
-    # The input contains just one indirect call through x8. Find the added
-    # call, then follow its actual target, not a handler elsewhere in text.
-    end = next_symbol(new, target)
-    body = [
-        (pc, asm)
-        for pc, asm in instructions(code, target, names, counters)
-        if pc < end
-    ]
-    handlers = [
-        int(asm.split()[-1], 16)
-        for (_, asm), (_, after) in zip(body, body[1:])
-        if re.fullmatch(r"address x8, 0x[0-9a-f]+", asm) and after == "blr x8"
-    ]
-    require(
-        len(handlers) == 1 and new.section_for_address(handlers[0]) == ("__BOLT", "__text"),
-        "missing indirect-call instrumentation in entry",
-    )
-    handler = handlers[0]
-    names[handler] = "indirect_handler"
-    show("entry", target, end)
-    show("indirect handler", handler, handler + 32)
+    if not registered:
+        # The input contains just one indirect call through x8. Find the added
+        # call, then follow its actual target, not a handler elsewhere in text.
+        end = next_symbol(new, target)
+        body = [
+            (pc, asm)
+            for pc, asm in instructions(code, target, names, counters)
+            if pc < end
+        ]
+        handlers = [
+            int(asm.split()[-1], 16)
+            for (_, asm), (_, after) in zip(body, body[1:])
+            if re.fullmatch(r"address x8, 0x[0-9a-f]+", asm) and after == "blr x8"
+        ]
+        require(
+            len(handlers) == 1 and new.section_for_address(handlers[0]) == ("__BOLT", "__text"),
+            "missing indirect-call instrumentation in entry",
+        )
+        handler = handlers[0]
+        names[handler] = "indirect_handler"
+        show("entry", target, end)
+        show("indirect handler", handler, handler + 32)
     (leaf,) = [va for va in new.addresses("_red_leaf") if new.section_for_address(va)[0] == "__BOLT"]
     show("red-zone leaf", leaf, next_symbol(new, leaf))
 

@@ -7,9 +7,10 @@
 //===----------------------------------------------------------------------===//
 //
 // This file implements the parts of MachORewriteInstance that are only for
-// instrumentation: the options and their requirements on the image, the link
-// with the runtime library, and the code that calls the library: its addresses,
-// the room for it in the new segment, its contents, and its symbols.
+// instrumentation: the options and their requirements on the image, the plan
+// for what makes the runtime write the profile, the link with the runtime
+// library, and the code that calls the library: its addresses, the room for it
+// in the new segment, its contents, and its symbols.
 //
 //===----------------------------------------------------------------------===//
 
@@ -79,6 +80,26 @@ Error MachORewriteInstance::planInstrumentation() {
     if (!BC->StartFunctionAddress)
       return createStringError(errc::not_supported,
                                "Mach-O instrumentation requires LC_MAIN");
+    ExitHooks = std::make_unique<macho_hooks::ExitHookPlan>(
+        macho_hooks::planExitHook(*InputFile));
+    // Nothing of a program runs after _Exit().
+    for (const object::SymbolRef &Symbol : InputFile->symbols()) {
+      Expected<uint32_t> Flags = Symbol.getFlags();
+      Expected<StringRef> Name = Symbol.getName();
+      if (!Flags || !Name) {
+        if (!Flags)
+          consumeError(Flags.takeError());
+        if (!Name)
+          consumeError(Name.takeError());
+        continue;
+      }
+      if (!(*Flags & object::SymbolRef::SF_Undefined) || *Name != "__Exit")
+        continue;
+      BC->errs() << "BOLT-WARNING: Mach-O instrumentation: the image imports "
+                    "_Exit(); a program that ends through it writes no "
+                    "profile\n";
+      break;
+    }
   }
   return Error::success();
 }
@@ -131,16 +152,18 @@ Error MachORewriteInstance::installInstrumentationHooks(
     MachOWriter::Segment &Code, MachOWriter::Segment &Data) {
   auto Setup = Linker->lookupSymbolInfo("__bolt_instr_setup");
   auto Fini = Linker->lookupSymbolInfo("__bolt_instr_fini");
-  if (!Setup || !Fini)
-    return createStringError(
-        errc::invalid_argument,
-        "missing Mach-O runtime setup or finalizer routine");
+  auto RegFailed = Linker->lookupSymbolInfo("__bolt_instr_registration_failed");
+  if (!Setup || !Fini || !RegFailed)
+    return createStringError(errc::invalid_argument,
+                             "missing Mach-O runtime setup, finalizer or "
+                             "registration-failure routine");
   uint64_t Enter = *BC->StartFunctionAddress;
   if (BinaryFunction *Main = BC->getBinaryFunctionAtAddress(Enter))
     if (Main->isEmitted())
       Enter = Main->getOutputAddress();
   auto Stub = macho_hooks::buildStartupStub(
-      {StartupAddress, Enter, Setup->Address, Fini->Address});
+      ExitHooks->Import, {StartupAddress, Enter, Setup->Address, Fini->Address,
+                          ImageBase, RegFailed->Address});
   if (!Stub)
     return Stub.takeError();
   auto placeHook = [&](uint64_t Address, const auto &Hook,
@@ -189,10 +212,18 @@ Error MachORewriteInstance::installInstrumentationHooks(
 }
 
 void MachORewriteInstance::printInstrumentationRedirects() const {
-  // A return from main is the only end of the program that llvm-bolt hooks.
-  raw_ostream &OS = BC->errs();
-  OS << "BOLT-WARNING: Mach-O instrumentation: profiles are written only "
-        "when main returns\n";
+  BC->outs() << "BOLT-INFO: Mach-O instrumentation: " << ExitHooks->describe()
+             << '\n';
+  // Without a registration a return from main is the only end of the
+  // program that llvm-bolt hooks.
+  if (!ExitHooks->Import.isUsable()) {
+    BC->errs() << "BOLT-WARNING: Mach-O instrumentation: profiles are written "
+                  "only when main returns: no atexit import is usable, so "
+                  "exit() itself will not write a final profile\n";
+    return;
+  }
+  for (const auto &Note : ExitHooks->Import.Notes)
+    BC->outs() << "BOLT-INFO: " << Note << '\n';
 }
 
 void MachORewriteInstance::registerInstrumentationHooks() {
