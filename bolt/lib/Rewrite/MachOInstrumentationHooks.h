@@ -15,7 +15,9 @@
 // The stub is position independent, contains no pointers and needs no dyld
 // fixups. To register the exit routine it calls atexit or __cxa_atexit through
 // an import that the image already has. Without such an import the exit
-// routine only runs when the original entry returns.
+// routine runs when the original entry returns, and when the image calls
+// exit() through a stub: a wrapper that the stub is redirected to calls the
+// exit routine first.
 //
 //===----------------------------------------------------------------------===//
 
@@ -195,6 +197,33 @@ uint32_t getStartupStubFrameEncoding();
 Expected<StartupStub> buildStartupStub(const ExitImport &Import,
                                        const StartupStubAddresses &Addresses);
 
+/// The function of the system library that a stub is for.
+enum class ExitStubKind : uint8_t {
+  /// exit() of the C library, the symbol _exit. It runs the exit handlers.
+  Exit,
+};
+
+/// A stub of the image for the C function exit() of the system library, and
+/// the pointer that the stub loads the address of exit() from.
+struct ExitStub {
+  /// Unslid address of the stub: adrp x16; ldr x16; br x16. Replacing its first
+  /// instruction with a branch redirects the calls to exit().
+  uint64_t Address = 0;
+  /// Unslid address of the pointer, a multiple of 8.
+  uint64_t Pointer = 0;
+  /// True if dyld binds the pointer when the stub is used for the first time
+  /// (lazy binding). Until then it points to the code of the stub helper that
+  /// makes dyld bind it; that code was checked to depend on nothing but sp
+  /// and the arguments of exit().
+  bool IsLazy = false;
+  /// "segment,section" of the stub and of the pointer.
+  std::string Section;
+  std::string PointerSection;
+  /// The function that the stub is for, and the name of its symbol.
+  ExitStubKind Kind = ExitStubKind::Exit;
+  std::string Symbol;
+};
+
 /// The mechanism that makes the exit routine of the runtime run when the
 /// process exits.
 enum class ExitHookMode : uint8_t {
@@ -203,15 +232,29 @@ enum class ExitHookMode : uint8_t {
   ReturnFromMain,
   /// The startup stub registers the exit routine with atexit or __cxa_atexit.
   Registration,
+  /// Wrappers of the stubs of exit() call the exit routine, and the startup
+  /// stub calls it when the original entry returns.
+  ExitWrappers,
 };
 
 /// The way in which the exit routine of the runtime is called, decided from the
-/// image alone.
+/// image alone. The modes exclude each other: the exit routine is never
+/// registered and called by a wrapper as well.
 struct ExitHookPlan {
   ExitHookMode Mode = ExitHookMode::ReturnFromMain;
   /// The import for buildStartupStub(), in every mode. It is usable in the
   /// mode Registration only.
   ExitImport Import;
+  /// The stubs that need a wrapper each. Not empty in the mode ExitWrappers
+  /// only.
+  std::vector<ExitStub> ExitStubs;
+  /// What was found about exit() but is not used and why, and which calls of
+  /// exit() the wrappers do not see. Import.Notes has the same for the
+  /// registration.
+  std::vector<std::string> Notes;
+
+  /// Size of the startup stub and of the wrappers together.
+  uint64_t getCodeSize() const;
 
   /// One line that says what makes the exit routine run.
   std::string describe() const;
@@ -219,8 +262,66 @@ struct ExitHookPlan {
 
 /// Decide how the exit routine of the runtime of \p Obj is called.
 ///
-/// An import of atexit or __cxa_atexit is used, see findExitImport().
+/// An import of atexit or __cxa_atexit is preferred, see findExitImport().
+/// Without one the stubs of exit() are used: the symbol _exit, not __exit,
+/// which is the function _exit() that ends the process without running
+/// anything. A stub is only used if the same holds as for a stub of atexit:
+/// an undefined external symbol with the two-level library ordinal of the
+/// system library, an entry of a stubs section with the code that linkers
+/// emit, which loads a symbol pointer of the same symbol, and bind
+/// information that binds that pointer to the symbol without competing writes
+/// (see findExitImport() for the allowed lazy rebase). The symbol must not be a
+/// weak import, and a pointer that is bound lazily has to point to a stub
+/// helper with the code that linkers emit. Everything else is left alone and
+/// reported in the notes; nothing is looked up by name only.
+///
+/// The wrappers see the calls to exit() that the image makes through these
+/// stubs. They do not see exit() called by another image, through a pointer to
+/// exit(), or by the system when the last thread ends.
 ExitHookPlan planExitHook(object::MachOObjectFile &Obj);
+
+/// Size of a wrapper of a stub of exit() in bytes. It does not depend on the
+/// addresses.
+uint64_t getExitWrapperSize();
+
+struct ExitWrapper {
+  /// The wrapper: getExitWrapperSize() bytes. The code is followed by brk
+  /// instructions up to that size.
+  SmallVector<uint8_t, 0> Bytes;
+  /// Size of the code at the start of Bytes.
+  uint32_t CodeSize = 0;
+  /// Unwind states of the code in address order, without gaps,
+  /// as for the startup stub: a frame record that x29 points to while the
+  /// exit routine runs, and the state of the caller of exit() before and
+  /// after that.
+  SmallVector<StubUnwindRange, 8> Unwind;
+};
+
+/// Create the wrapper of \p Stub for the address \p Address. \p Fini is the
+/// exit routine, void fini(void). Both are unslid addresses of the output
+/// image, multiples of 4, and \p Fini and the pointer of the stub have to be
+/// less than 4 GiB away from the wrapper.
+///
+/// The caller redirects the stub by replacing its first instruction with a
+/// branch to the wrapper, directly or through code that enters the wrapper
+/// with sp, x0, x29, x30 and the callee-saved registers as they were at the
+/// stub. The wrapper never branches to the stub. It
+///   1. saves x0, x29 and x30 in a frame of 32 bytes,
+///   2. calls Fini,
+///   3. restores x0, x29, x30 and sp,
+///   4. ends like the stub: adrp x16; ldr x16; br x16 with the pointer of the
+///      stub. So exit() or the stub helper is entered as by the stub, with
+///      the pointer in x16.
+/// It never writes below sp, keeps sp aligned to 16 bytes, uses x16 as the
+/// only other register and makes no system calls. Of the registers that
+/// Fini may change, exit() and the stub helper read none.
+///
+/// The exit routine has to tolerate what a registered routine never sees: a
+/// call before the setup routine ran (exit() in an initializer of the image),
+/// and a second call (exit() called again by an exit handler, or by two
+/// threads).
+Expected<ExitWrapper> buildExitWrapper(const ExitStub &Stub, uint64_t Address,
+                                       uint64_t Fini);
 
 } // namespace macho_hooks
 } // namespace bolt

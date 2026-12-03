@@ -33,22 +33,26 @@ using namespace llvm::bolt::macho_hooks;
 
 namespace {
 
-/// Libraries whose atexit and __cxa_atexit are the functions of the C
+/// Libraries whose atexit, __cxa_atexit and exit are the functions of the C
 /// library. libSystem re-exports them from libsystem_c.
 bool isSystemLibrary(StringRef InstallName) {
   return InstallName == "/usr/lib/libSystem.B.dylib" ||
          InstallName == "/usr/lib/system/libsystem_c.dylib";
 }
 
-/// The functions that the exit routine is registered with, and the function
-/// of dyld that binds a lazy pointer.
-enum class SymbolKind : uint8_t { None, AtExit, CxaAtExit, Binder };
+/// The functions through which the exit routine is registered or before which
+/// it is called, and the function of dyld that binds a lazy pointer.
+enum class SymbolKind : uint8_t { None, AtExit, CxaAtExit, Exit, Binder };
 
 SymbolKind getSymbolKind(StringRef SymbolName) {
   if (SymbolName == "_atexit")
     return SymbolKind::AtExit;
   if (SymbolName == "___cxa_atexit")
     return SymbolKind::CxaAtExit;
+  // The C function exit(). The symbol __exit is the function _exit(), which
+  // ends the process without running anything.
+  if (SymbolName == "_exit")
+    return SymbolKind::Exit;
   if (SymbolName == "dyld_stub_binder")
     return SymbolKind::Binder;
   return SymbolKind::None;
@@ -126,14 +130,21 @@ class ImportFinder {
   /// Install names by library ordinal - 1.
   std::vector<StringRef> Libraries;
   std::vector<Candidate> Candidates;
+  /// Addresses that dyld binds to exit() of the system library.
+  std::vector<uint64_t> ExitBinds;
   bool FoundRegistration = false;
+  bool FoundExitStub = false;
+  /// The notes of the plan about exit().
+  std::vector<std::string> ExitNotes;
 
-  /// The notes are those of the import. What is wrong with the binder is
-  /// said for the stub that needs it.
+  /// Notes about exit() become those of the plan, all others are those of the
+  /// import. What is wrong with the binder is said for the stub that needs
+  /// it.
   void note(const Twine &Message, SymbolKind Kind = SymbolKind::None) {
     if (Kind == SymbolKind::Binder)
       return;
-    Plan.Import.Notes.push_back(Message.str());
+    (Kind == SymbolKind::Exit ? ExitNotes : Plan.Import.Notes)
+        .push_back(Message.str());
   }
 
   static std::string hex(uint64_t Value) {
@@ -145,6 +156,11 @@ class ImportFinder {
             (C.Access == ImportAccess::Stub ? "stub" : "pointer") + " at " +
             hex(C.Address) + " in " + C.Sec->Name + " ")
         .str();
+  }
+
+  bool isSystemOrdinal(int Ordinal) const {
+    return Ordinal >= 1 && size_t(Ordinal) <= Libraries.size() &&
+           isSystemLibrary(Libraries[Ordinal - 1]);
   }
 
   /// Return the address of the pointer at \p Offset in the segment with the
@@ -177,6 +193,7 @@ class ImportFinder {
   void readBindInformation();
   bool isBound(const Candidate &C);
   void selectImport();
+  void selectExitStubs(SymbolKind Kind);
 
 public:
   ImportFinder(object::MachOObjectFile &Obj, ExitHookPlan &Plan)
@@ -552,6 +569,8 @@ void ImportFinder::addCandidates(const Section &Sec) {
       // Only its pointer is used.
       if (IsStub)
         continue;
+    } else if (C.Kind == SymbolKind::Exit) {
+      FoundExitStub |= IsStub;
     } else {
       FoundRegistration = true;
     }
@@ -625,6 +644,11 @@ void ImportFinder::addCandidates(const Section &Sec) {
 void ImportFinder::recordFixup(uint64_t Address, FixupKind Kind,
                                StringRef SymbolName, int Ordinal,
                                int64_t Addend, uint32_t Flags) {
+  if ((Kind == FixupKind::Bind || Kind == FixupKind::LazyBind) &&
+      isSystemOrdinal(Ordinal)) {
+    if (SymbolName == "_exit")
+      ExitBinds.push_back(Address);
+  }
   for (Candidate &C : Candidates) {
     // Fixups are at least 4 bytes apart.
     if (Address + 8 <= C.Pointer || Address >= C.Pointer + 8)
@@ -816,6 +840,67 @@ void ImportFinder::selectImport() {
   Import.Section = Best->Sec->Name;
 }
 
+/// Find the stubs of exit() that can be redirected to wrappers.
+void ImportFinder::selectExitStubs(SymbolKind Kind) {
+  const StringRef Name = "_exit";
+  size_t NumStubs = 0;
+  for (const Candidate &C : Candidates) {
+    if (C.Kind != Kind || C.Access != ImportAccess::Stub || !isBound(C))
+      continue;
+    // The stub of a missing weak import jumps to a null pointer, and the
+    // wrapper would do it after the exit routine wrote a profile.
+    if (C.IsWeak) {
+      note(describe(C) + "is not used: the symbol is a weak import", Kind);
+      continue;
+    }
+    if (C.Pointer % 8) {
+      note(describe(C) + "is not used: its pointer is not aligned", Kind);
+      continue;
+    }
+    if (C.IsBoundLazily && !hasValidStubHelper(C))
+      continue;
+    ExitStub Stub;
+    Stub.Address = C.Address;
+    Stub.Pointer = C.Pointer;
+    Stub.IsLazy = C.IsBoundLazily;
+    Stub.Section = C.Sec->Name;
+    Stub.PointerSection = C.PointerSec->Name;
+    Stub.Symbol = C.Symbol.str();
+    Plan.ExitStubs.push_back(std::move(Stub));
+    ++NumStubs;
+  }
+
+  // The pointers to the function that are not those of the stubs: the image
+  // can call the function through them without a stub.
+  std::vector<uint64_t> Pointers = ExitBinds;
+  for (const Candidate &C : Candidates)
+    if (C.Kind == Kind && C.Access == ImportAccess::NonLazyPointer)
+      Pointers.push_back(C.Address);
+  llvm::sort(Pointers);
+  Pointers.erase(std::unique(Pointers.begin(), Pointers.end()), Pointers.end());
+  llvm::erase_if(Pointers, [&](uint64_t Address) {
+    return llvm::any_of(Plan.ExitStubs, [&](const ExitStub &Stub) {
+      return Stub.Pointer == Address;
+    });
+  });
+
+  if (NumStubs == 0) {
+    if (!FoundExitStub)
+      note("the image has no stub for " + Name +
+               (Pointers.empty() ? ""
+                                 : ", only pointers to it: nothing can be "
+                                   "redirected"),
+           Kind);
+    return;
+  }
+  if (!Pointers.empty())
+    note(Name + ": " + Twine(Pointers.size()) +
+             (Pointers.size() == 1 ? " pointer" : " pointers") +
+             " to it that no stub loads, the first at " + hex(Pointers[0]) +
+             ": a call through one of them does not run the exit routine",
+         Kind);
+}
+
 void ImportFinder::run() {
   if (!readLoadCommands())
     return;
@@ -824,9 +909,18 @@ void ImportFinder::run() {
   if (!Candidates.empty())
     readBindInformation();
 
+  // A registered exit routine also runs when the image calls exit() through a
+  // stub, so the stubs of exit() are only used without a registration.
   selectImport();
   if (Plan.Import.isUsable())
     Plan.Mode = ExitHookMode::Registration;
+  else
+    selectExitStubs(SymbolKind::Exit);
+  if (!Plan.Import.isUsable()) {
+    if (!Plan.ExitStubs.empty())
+      Plan.Mode = ExitHookMode::ExitWrappers;
+    Plan.Notes = std::move(ExitNotes);
+  }
 }
 
 } // namespace
@@ -856,10 +950,44 @@ std::string ExitImport::describe() const {
       .str();
 }
 
-std::string ExitHookPlan::describe() const { return Import.describe(); }
+std::string ExitHookPlan::describe() const {
+  // "the stub at 0x1 in section" for the stubs of a function.
+  auto List = [&](ExitStubKind Kind) {
+    std::string Addresses;
+    const ExitStub *First = nullptr;
+    unsigned Count = 0;
+    for (const ExitStub &Stub : ExitStubs) {
+      if (Stub.Kind != Kind)
+        continue;
+      Addresses +=
+          ((Count++ ? ", 0x" : " 0x") + Twine::utohexstr(Stub.Address)).str();
+      if (!First)
+        First = &Stub;
+    }
+    if (!First)
+      return std::string();
+    return (Count == 1 ? "the stub at" : "the stubs at") + Addresses + " in " +
+           First->Section;
+  };
+  const std::string Exit = List(ExitStubKind::Exit);
+
+  std::string Message = Import.describe();
+  if (Mode == ExitHookMode::ExitWrappers) {
+    Message = "the exit routine of the runtime runs when main returns, and "
+              "when the image calls ";
+    Message += "exit() through " + Exit +
+               ", not when another image or the system calls exit() or the "
+               "image calls it through a pointer";
+    for (const std::string &Note : Import.Notes)
+      Message += "; " + Note;
+  }
+  for (const std::string &Note : Notes)
+    Message += "; " + Note;
+  return Message;
+}
 
 //===----------------------------------------------------------------------===//
-// The startup stub
+// The startup stub and the wrappers of the stubs of exit()
 //===----------------------------------------------------------------------===//
 
 namespace {
@@ -875,6 +1003,17 @@ constexpr uint32_t StubSize = 224;
 //   sp +  0  x0 - x7, later the result of the original entry
 constexpr uint32_t FrameSize = 96;
 constexpr uint32_t FrameRecordOffset = 80;
+
+/// Size that is reserved for a wrapper. The longest one has 13 instructions.
+constexpr uint32_t WrapperSize = 64;
+
+// The frame of a wrapper:
+//   sp + 24  x30, the return address of the call to exit()
+//   sp + 16  x29; x29 points here while the wrapper has its frame
+//   sp +  8  not used
+//   sp +  0  x0, the argument of exit()
+constexpr uint32_t WrapperFrameSize = 32;
+constexpr uint32_t WrapperFrameRecordOffset = 16;
 
 // Compact unwind encodings: a frame record that x29 points to, and no frame
 // record with the return address in x30 and a stack of the given size.
@@ -906,7 +1045,8 @@ bool overlaps(uint64_t Address, uint64_t Size, uint64_t OtherAddress,
   return Address < OtherAddress + OtherSize && OtherAddress < Address + Size;
 }
 
-/// Encodes the instructions of the startup stub at their final address.
+/// An assembler that encodes the instructions of a stub or a wrapper at their
+/// final address.
 class StubAssembler {
 public:
   /// A position in the code that instructions before it branch to.
@@ -1055,7 +1195,7 @@ public:
   }
 
   /// Return the code, followed by brk instructions up to \p Size bytes, and its
-  /// description. \p T is StartupStub.
+  /// description. \p T is StartupStub or ExitWrapper.
   template <typename T> Expected<T> finish(uint32_t Size) {
     if (!Failure.empty())
       return createStringError(errc::result_out_of_range, Failure);
@@ -1077,6 +1217,12 @@ public:
 } // namespace
 
 uint64_t macho_hooks::getStartupStubSize() { return StubSize; }
+
+uint64_t macho_hooks::getExitWrapperSize() { return WrapperSize; }
+
+uint64_t ExitHookPlan::getCodeSize() const {
+  return StubSize + ExitStubs.size() * uint64_t(WrapperSize);
+}
 
 uint32_t macho_hooks::getStartupStubFrameEncoding() { return UnwindFrame; }
 
@@ -1211,4 +1357,65 @@ macho_hooks::buildStartupStub(const ExitImport &Import,
   if (Stub)
     Stub->RegistersExitRoutine = Import.isUsable();
   return Stub;
+}
+
+Expected<ExitWrapper> macho_hooks::buildExitWrapper(const ExitStub &Stub,
+                                                    uint64_t Address,
+                                                    uint64_t Fini) {
+  if (!isAddressRange(Address, WrapperSize) || Address % 4)
+    return createStringError(errc::invalid_argument,
+                             "invalid address of the wrapper: 0x" +
+                                 Twine::utohexstr(Address));
+  if (!isAddressRange(Fini, 4) || Fini % 4)
+    return createStringError(errc::invalid_argument,
+                             "invalid address of the exit routine: 0x" +
+                                 Twine::utohexstr(Fini));
+  if (overlaps(Fini, 4, Address, WrapperSize))
+    return createStringError(errc::invalid_argument,
+                             "the exit routine is inside the wrapper");
+  if (!isAddressRange(Stub.Address, 12) || Stub.Address % 4)
+    return createStringError(errc::invalid_argument,
+                             "invalid address of the stub: 0x" +
+                                 Twine::utohexstr(Stub.Address));
+  // A wrapper at its stub would be the code that the stub is redirected to
+  // and the code that the redirection replaces.
+  if (overlaps(Stub.Address, 12, Address, WrapperSize))
+    return createStringError(errc::invalid_argument,
+                             "the wrapper overlaps its stub");
+  if (!isAddressRange(Stub.Pointer, 8) || Stub.Pointer % 8 ||
+      overlaps(Stub.Pointer, 8, Stub.Address, 12))
+    return createStringError(errc::invalid_argument,
+                             "invalid address of the pointer of the stub: 0x" +
+                                 Twine::utohexstr(Stub.Pointer));
+  if (overlaps(Stub.Pointer, 8, Address, WrapperSize))
+    return createStringError(errc::invalid_argument,
+                             "the pointer of the stub is inside the "
+                             "wrapper");
+
+  StubAssembler Asm(Address, "the wrapper");
+
+  // The wrapper is entered like exit(). Keep its argument and the frame of
+  // its caller while the exit routine runs. Nothing is stored below sp.
+  Asm.setUnwindState(UnwindNoStack);
+  Asm.sub(SP, SP, WrapperFrameSize);
+  Asm.setUnwindState(getUnwindStack(WrapperFrameSize));
+  Asm.storePair(FP, LR, WrapperFrameRecordOffset);
+  Asm.add(FP, SP, WrapperFrameRecordOffset);
+  Asm.setUnwindState(UnwindFrame);
+  Asm.store(X0, 0);
+
+  Asm.call(Fini, "the exit routine");
+
+  Asm.load(X0, 0);
+  Asm.loadPair(FP, LR, WrapperFrameRecordOffset);
+  Asm.setUnwindState(getUnwindStack(WrapperFrameSize));
+  Asm.add(SP, SP, WrapperFrameSize);
+  Asm.setUnwindState(UnwindNoStack);
+
+  // Continue like the stub, which is not used again: the pointer is in x16
+  // when exit(), or the stub helper that binds the pointer, is entered.
+  Asm.loadPointer(X16, Stub.Pointer, "the pointer of the stub");
+  Asm.branchToRegister(X16, /*IsCall=*/false);
+
+  return Asm.finish<ExitWrapper>(WrapperSize);
 }

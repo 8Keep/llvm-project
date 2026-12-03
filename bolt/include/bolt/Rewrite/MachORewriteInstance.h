@@ -16,6 +16,7 @@
 #define BOLT_REWRITE_MACHO_REWRITE_INSTANCE_H
 
 #include "bolt/Core/Linker.h"
+#include "bolt/Passes/EntryRedirect.h"
 #include "bolt/Passes/LoadsFromCode.h"
 #include "bolt/Rewrite/MachODyldInfo.h"
 #include "bolt/Rewrite/MachOSkippedFunctions.h"
@@ -106,6 +107,8 @@ class MachORewriteInstance : public RewriteInstanceBase {
     uint64_t End;
   };
   std::vector<HookUnwindRange> HookUnwind;
+  uint64_t getExitWrapperAddress(size_t Index) const;
+  bool hasFrontHooks() const;
   uint64_t reservedHookBytes() const;
 
   /// Name of the segment that holds the code emitted by BOLT.
@@ -465,7 +468,8 @@ class MachORewriteInstance : public RewriteInstanceBase {
   Expected<uint64_t> countLandingSlots(ArrayRef<BinarySection *> TextSections,
                                        uint64_t Address) const;
   /// Reserve the room for the code that calls the instrumentation runtime after
-  /// the new code, which ends at \p Address. Return the address after it.
+  /// the new code, which ends at \p Address, unless that code is placed before
+  /// the new code. Return the address after it.
   Expected<uint64_t> reserveInstrumentationHooks(uint64_t Address);
   /// Assign the sections that the linker created their addresses in the new
   /// segments.
@@ -474,8 +478,32 @@ class MachORewriteInstance : public RewriteInstanceBase {
   Error redirectEntries(std::string &Code, std::string BaseTable,
                         uint64_t &NumRedirected);
 
+  /// Add the entries that instrumentation redirects to \p Count, and set
+  /// \p Far if a branch does not reach from a stub of an exit function to
+  /// the new segment.
+  void countInstrumentationEntries(uint64_t &Count, bool &Far) const;
+  /// Place the instrumentation hooks at the front of the new segment, which is
+  /// \p Front, and advance \p Front past them. Return the number of entries of
+  /// instrumentation from which a branch does not reach its hook.
+  Expected<uint64_t> placeFrontInstrumentationHooks(uint64_t &Front);
+
+  struct InstrumentationRedirects;
+  /// Add the entries that instrumentation redirects to \p Entries, after
+  /// the entries of the functions: the stubs of the exit functions. Return
+  /// the index of the entry after the exit stubs, and set \p NeedsIslands if
+  /// a branch does not reach from one of the entries to its new code.
+  size_t addInstrumentationEntries(std::vector<EntryRedirect::Entry> &Entries,
+                                   bool &NeedsIslands) const;
+  /// Check the \p Routes of the entries that instrumentation added to \p
+  /// Entries from \p NumFunctions on. An entry that the user requested and that
+  /// cannot be redirected is an error.
+  Expected<InstrumentationRedirects> checkInstrumentationRedirects(
+      ArrayRef<EntryRedirect::Entry> Entries, const EntryRedirect::Plan &Routes,
+      size_t NumFunctions, size_t ExitEnd,
+      const MachOWriter::LayoutPlan &Layout, const std::string &Table) const;
   /// Report to the user which exits of the program write a profile.
-  void printInstrumentationRedirects() const;
+  void
+  printInstrumentationRedirects(const InstrumentationRedirects &Hooks) const;
   /// Give \p Code, the segment for the new code and its read-only data, and \p
   /// Data, the segment for the data of the instrumentation runtime, their
   /// addresses and the contents that the linker gave their sections.

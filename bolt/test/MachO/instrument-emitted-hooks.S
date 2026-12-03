@@ -1,7 +1,6 @@
 // Check the code and data dyld would enter, without running a Mach-O binary.
-// Give LC_MAIN a name other than _main. Import _puts as well as the function
-// that the exit routine is registered with, so that a startup stub that takes
-// the wrong stub or pointer can still look plausible.
+// Give LC_MAIN a name other than _main. Import _puts as well as the hook so
+// a wrapper that takes the wrong stub or pointer can still look plausible.
 // RUN: %clang %macho_cflags -c %S/Inputs/instrument-red-zone.s -o %t.leaf.o
 // RUN: %clang %macho_cflags -c %s -o %t.exit.o
 // RUN: %clang %macho_cflags -DREGISTER -c %s -o %t.cxa.o
@@ -82,6 +81,20 @@
 // CXA-NEXT:   +92: frame record
 // CXA-NEXT:   +136: no frame record, stack of 96 bytes
 // CXA-NEXT:   +140: no frame record, stack of 0 bytes
+
+// The exit wrapper keeps the status and caller's frame through fini. It must
+// load the slot bound to exit(), not jump back into the patched stub.
+// EXIT-LABEL: exit wrapper:
+// EXIT-NEXT:  sub sp, sp, #32
+// EXIT-NEXT:  stp x29, x30, [sp, #16]
+// EXIT-NEXT:  add x29, sp, #16
+// EXIT-NEXT:  str x0, [sp]
+// EXIT-NEXT:  bl fini
+// EXIT-NEXT:  ldr x0, [sp]
+// EXIT-NEXT:  ldp x29, x30, [sp, #16]
+// EXIT-NEXT:  add sp, sp, #32
+// EXIT-NEXT:  load x16, exit_slot
+// EXIT-NEXT:  br x16
 
 // Before setup the handler pointer is null. The guarded indirect call must
 // return to the original call, without disturbing the arguments or LR.

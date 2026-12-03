@@ -487,7 +487,7 @@ bool MachOUnwindRewriter::isLSDASupported(
 uint64_t MachOUnwindRewriter::estimateUnwindInfoSize(
     ArrayRef<std::pair<const BinaryFunction *, UnwindRange>> Ranges,
     function_ref<bool(const BinaryFunction &)> IsEmitted,
-    uint64_t NewSegmentAddress,
+    uint64_t NewSegmentAddress, size_t NumExitStubs,
     const std::vector<CompactUnwindEntry> *LiveInputEntries) const {
   std::vector<UnwindRange> EmittedRanges;
   uint64_t Address = std::max(NewSegmentAddress, UnwindInfo.getEndAddress());
@@ -515,9 +515,10 @@ uint64_t MachOUnwindRewriter::estimateUnwindInfoSize(
   // for sizes that the code does not exceed. Its pages can still end at
   // other entries, which can repeat the encodings of a page in the next
   // one: allow for the header of a page and its entry of the index, once
-  // and for every such piece of code. Allow for the startup hook; the
-  // placement check after linking uses its exact encodings and sizes.
-  const uint64_t HookAllowance = 64;
+  // and for every such piece of code. Allow for the startup hook and each
+  // exit wrapper's five unwind rows; the placement check after linking uses
+  // their exact encodings and sizes.
+  const uint64_t HookAllowance = 64 * (1 + NumExitStubs);
   const uint64_t NumPieces = (Address - StartAddress) >> 24;
   const uint64_t PageAllowance =
       LiveInputEntries ? 24 * (1 + NumPieces) : 16 * NumPieces;
@@ -844,8 +845,10 @@ MachOUnwindRewriter::selectPersonalities() const {
 
 MachOUnwindRewriter::TableBudget::TableBudget(const MachOUnwindRewriter &Unwind,
                                               uint64_t NewSegmentAddress,
+                                              size_t NumExitStubs,
                                               const DeadCode *Dead)
-    : Unwind(Unwind), NewCodeAddress(NewSegmentAddress) {
+    : Unwind(Unwind), NewCodeAddress(NewSegmentAddress),
+      NumExitStubs(NumExitStubs) {
   // The new code of a function without unwind information can do without an
   // entry of the table. The other functions are candidates for being
   // skipped, starting with the ones that execute least.
@@ -937,14 +940,15 @@ uint64_t MachOUnwindRewriter::TableBudget::getSize(size_t NumFunctions) const {
     return It == Ranks.end() || It->second < NumFunctions;
   };
   if (!ReusesEntries)
-    return Unwind.estimateUnwindInfoSize(Ranges, isEmitted, NewCodeAddress);
+    return Unwind.estimateUnwindInfoSize(Ranges, isEmitted, NewCodeAddress,
+                                         NumExitStubs);
   const std::vector<CompactUnwindEntry> LiveEntries =
       Unwind.getLiveInputEntries(
           InputFunctions, [&](const BinaryFunction &Function) {
             return DeadIfEmitted.count(&Function) && isEmitted(Function);
           });
   return Unwind.estimateUnwindInfoSize(Ranges, isEmitted, NewCodeAddress,
-                                       &LiveEntries);
+                                       NumExitStubs, &LiveEntries);
 }
 
 std::pair<uint64_t, uint64_t>

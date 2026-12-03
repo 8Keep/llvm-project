@@ -203,6 +203,14 @@ def main(objdump, path, output, mode):
     stubs = imports.stubs(objdump, path)
     if registered:
         names[stubs["___cxa_atexit"][0]] = "cxa_atexit_stub"
+    else:
+        # A genuine dyld bind from the input, not the address the rewriter says
+        # it used, nor just any symbol pointer in the right section.
+        lazy = imports.dump(objdump, path, "--lazy-bind")
+        (slot,) = re.findall(
+            r"^__DATA\s+__la_symbol_ptr\s+(0x\w+)\s+libSystem\s+_exit$", lazy, re.M
+        )
+        names[int(slot, 16)] = "exit_slot"
 
     def show(label, at, stop=None):
         print(label + ":")
@@ -223,6 +231,28 @@ def main(objdump, path, output, mode):
     print("unwind entries of startup:")
     unwind_entries(objdump, output, base, startup, last + 4)
     if not registered:
+        wrapper = new.address("__bolt_instr_exit_stub.0")
+        require(
+            macho.branch(new, stubs["_exit"][0]) == wrapper,
+            "exit stub bypasses wrapper",
+        )
+        show("exit wrapper", wrapper)
+        rows = [
+            (base + int(off, 16), int(enc, 16))
+            for off, enc in re.findall(
+                r"function offset=(0x\w+), encoding(?:\[\d+\])?=(0x\w+)",
+                imports.dump(objdump, output, "--unwind-info"),
+            )
+        ]
+        (call,) = [
+            pc
+            for pc, asm in instructions(code, wrapper, names, counters)
+            if asm == "bl fini"
+        ]
+        require(
+            max(row for row in rows if row[0] <= call)[1] == 0x04000000,
+            "exit wrapper has no frame unwind at the call to fini",
+        )
         # The input contains just one indirect call through x8. Find the added
         # call, then follow its actual target, not a handler elsewhere in text.
         end = next_symbol(new, target)
