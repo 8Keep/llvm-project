@@ -68,6 +68,14 @@ enum class MoveObstacle : uint8_t {
   InternalCall,
   /// A PC-relative address with the zero register as its destination.
   PCRelativeAddressWithoutDestination,
+  /// A PC-relative load with the zero register as its destination.
+  PCRelativeLoadWithoutDestination,
+  /// A PC-relative load to a register that cannot hold an address, of a value
+  /// that is not a constant.
+  PCRelativeLoadOfVariable,
+  /// Such a load of a constant in a function that is too large for the
+  /// instruction to reach a copy of the constant after the new code.
+  PCRelativeLoadInLargeFunction,
   /// A branch to the padding that follows the function.
   BranchToPadding,
   /// A branch to an address that is not in a section of code.

@@ -33,15 +33,10 @@
 // CHAINED: chained fixups header
 // REBASE:  __DATA   __data {{.*}} pointer
 
-// The callback loads the bounds that are in data with instructions that
-// have the address of the data relative to themselves, and is skipped.
-// IN-DATA: BOLT-INFO: _frame/1 is skipped: unsupported instruction
 // IN-CODE: BOLT-INFO: the code at 0x{{.*}} forms the address of the end of the section __TEXT,__main_func
 // IN-DATA: BOLT-INFO: a pointer in data has the address of the end of the section __TEXT,__main_func
 // CHECK:      BOLT-INFO: _main is skipped: code or data with the address of the end of its section
-// IN-CODE:      BOLT-INFO: 2 out of 3 functions ({{.*}}% of the code) were optimized
-// IN-DATA:      BOLT-INFO: 1 out of 3 functions ({{.*}}% of the code) were optimized
-// IN-DATA-NEXT: BOLT-INFO:   1 functions ({{.*}}% of the code) are skipped: unsupported instruction
+// CHECK:      BOLT-INFO: 2 out of 3 functions ({{.*}}% of the code) were optimized
 // CHECK-NEXT: BOLT-INFO:   1 functions ({{.*}}% of the code) are skipped: code or data with the address of the end of its section
 
 // CODE:      <_foo>:

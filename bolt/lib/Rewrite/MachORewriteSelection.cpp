@@ -42,6 +42,12 @@ static SkipReason getSkipReason(MoveObstacle Obstacle) {
     return SkipReason::InternalCall;
   case MoveObstacle::PCRelativeAddressWithoutDestination:
     return SkipReason::PCRelativeAddressWithoutDestination;
+  case MoveObstacle::PCRelativeLoadWithoutDestination:
+    return SkipReason::PCRelativeLoadWithoutDestination;
+  case MoveObstacle::PCRelativeLoadOfVariable:
+    return SkipReason::PCRelativeLoadOfVariable;
+  case MoveObstacle::PCRelativeLoadInLargeFunction:
+    return SkipReason::PCRelativeLoadInLargeFunction;
   case MoveObstacle::BranchToPadding:
     return SkipReason::BranchToPadding;
   case MoveObstacle::BranchToNoCode:

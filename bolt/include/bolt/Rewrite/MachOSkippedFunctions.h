@@ -63,6 +63,9 @@ enum class SkipReason : uint8_t {
   DebuggerTrap,
   InternalCall,
   PCRelativeAddressWithoutDestination,
+  PCRelativeLoadWithoutDestination,
+  PCRelativeLoadOfVariable,
+  PCRelativeLoadInLargeFunction,
   BranchToPadding,
   BranchToNoCode,
 

@@ -473,18 +473,61 @@ TEST_F(FunctionBytesTest, PCRelativeLoads) {
   Address = here();
   const uint64_t LoadsVariable =
       addFunction({a64::ldrLiteral(0, Address, D, /*Size=*/4), a64::ret()});
+  // No register can hold the address of a load into the zero register.
+  Address = here();
+  const uint64_t NoDestination =
+      addFunction({a64::ldrLiteral(31, Address, K), a64::ret()});
+  Address = here();
+  const uint64_t NoDestinationSigned =
+      addFunction({a64::ldrswLiteral(31, Address, K), a64::ret()});
+  // The new code of a load into a vector register loads a copy of the
+  // value, which has to be a constant.
   Address = here();
   const uint64_t VectorConstant = addFunction(
       {a64::ldrLiteralVector(0, Address, K, /*Size=*/16), a64::ret()});
+  // Register 31 of the vector registers is a register like the others.
+  Address = here();
+  const uint64_t VectorRegister31 = addFunction(
+      {a64::ldrLiteralVector(31, Address, K, /*Size=*/16), a64::ret()});
+  Address = here();
+  const uint64_t VectorVariable = addFunction(
+      {a64::ldrLiteralVector(0, Address, D, /*Size=*/4), a64::ret()});
+  // The last 16 bytes of the constants, and 16 bytes of which 8 are after
+  // them.
+  Address = here();
+  const uint64_t VectorAtTheEnd = addFunction(
+      {a64::ldrLiteralVector(0, Address, K + 16, /*Size=*/16), a64::ret()});
+  Address = here();
+  const uint64_t VectorPastTheEnd = addFunction(
+      {a64::ldrLiteralVector(0, Address, K + 24, /*Size=*/16), a64::ret()});
+  Address = here();
+  const uint64_t VectorNowhere = addFunction(
+      {a64::ldrLiteralVector(0, Address, K + 0x800, /*Size=*/8), a64::ret()});
+  // A constant in the code section.
+  Address = here();
+  const uint64_t VectorInCode =
+      addFunction({a64::ldrLiteralVector(0, Address, Address + 8, /*Size=*/8),
+                   a64::ret(), 0x33333333, 0x33333333});
   // The fourth size of a load into a vector register does not exist.
   Address = here();
   const uint64_t NoSuchLoad =
       addFunction({0xdc000000 | a64::literalField(Address, K), a64::ret()});
   create();
-  EXPECT_EQ(check(LoadsConstant), MoveObstacle::UnsupportedInstruction);
-  EXPECT_EQ(check(LoadsVariable), MoveObstacle::UnsupportedInstruction);
-  EXPECT_EQ(check(VectorConstant), MoveObstacle::UnsupportedInstruction);
-  EXPECT_EQ(check(NoSuchLoad), MoveObstacle::UnsupportedInstruction);
+
+  EXPECT_EQ(check(LoadsConstant), std::nullopt);
+  EXPECT_EQ(check(LoadsVariable), std::nullopt);
+  EXPECT_EQ(check(NoDestination),
+            MoveObstacle::PCRelativeLoadWithoutDestination);
+  EXPECT_EQ(check(NoDestinationSigned),
+            MoveObstacle::PCRelativeLoadWithoutDestination);
+  EXPECT_EQ(check(VectorConstant), std::nullopt);
+  EXPECT_EQ(check(VectorRegister31), std::nullopt);
+  EXPECT_EQ(check(VectorVariable), MoveObstacle::PCRelativeLoadOfVariable);
+  EXPECT_EQ(check(VectorAtTheEnd), std::nullopt);
+  EXPECT_EQ(check(VectorPastTheEnd), MoveObstacle::PCRelativeLoadOfVariable);
+  EXPECT_EQ(check(VectorNowhere), MoveObstacle::PCRelativeLoadOfVariable);
+  EXPECT_EQ(check(VectorInCode), std::nullopt);
+  EXPECT_EQ(check(NoSuchLoad), MoveObstacle::NoInstructions);
 }
 
 TEST_F(FunctionBytesTest, Branches) {
@@ -534,6 +577,33 @@ TEST_F(FunctionBytesTest, Sizes) {
   EXPECT_EQ(checkFunctionBytes(Function), MoveObstacle::NoInstructions);
   Function.setSize(0);
   EXPECT_EQ(checkFunctionBytes(Function), MoveObstacle::NoInstructions);
+}
+
+TEST(MoveSafety, LoadOfAConstantInALargeFunction) {
+  // The copy of a constant that a vector register is loaded with is emitted
+  // after the code and has to be in the range of the load, which is 1 MiB.
+  // The new code can have twice the size: the limit is 256 KiB of code.
+  constexpr uint64_t Limit = 0x40000;
+  AArch64TestImage Image;
+  AArch64TestImage::Section &Text = Image.addSection(".text", 0x100000);
+  auto emitFunction = [&](uint64_t Size) {
+    const uint64_t Address = Text.here();
+    Text.emit(a64::ldrLiteralVector(0, Address, Address + 16, /*Size=*/16));
+    for (uint64_t Offset = 4; Offset + 4 < Size; Offset += 4)
+      Text.emit(a64::nop());
+    Text.emit(a64::ret());
+    return Address;
+  };
+  const uint64_t Large = emitFunction(Limit);
+  const uint64_t NotLarge = emitFunction(Limit - 4);
+  ASSERT_TRUE(Image.create());
+  const BinaryFunction &LargeFunction =
+      Image.addFunction("large", Large, Limit / 4);
+  const BinaryFunction &NotLargeFunction =
+      Image.addFunction("not_large", NotLarge, Limit / 4 - 1);
+  EXPECT_EQ(checkFunctionBytes(LargeFunction),
+            MoveObstacle::PCRelativeLoadInLargeFunction);
+  EXPECT_EQ(checkFunctionBytes(NotLargeFunction), std::nullopt);
 }
 
 /// An image of functions with control flow graphs, for the rule about the

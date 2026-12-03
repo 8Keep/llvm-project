@@ -131,6 +131,20 @@ private:
 
   /// Helper for emitFunctionBody to write data inside a function
   /// (used for AArch64)
+  using LiteralCopyListType =
+      SmallVector<std::pair<const BinaryFunction::LiteralCopy *, MCSymbol *>,
+                  4>;
+
+  /// Return the constants that the code of fragment \p FF of \p BF loads with
+  /// PC-relative loads, with the symbols for the copies of the constants that
+  /// the fragment loads. Every fragment has its own copies, because a fragment
+  /// can be far from the other ones.
+  LiteralCopyListType assignLiteralCopies(BinaryFunction &BF,
+                                          FunctionFragment &FF);
+
+  /// Emit copies of constants.
+  void emitLiteralCopies(const LiteralCopyListType &Copies);
+
   void emitConstantIslands(BinaryFunction &BF, bool EmitColdPart,
                            BinaryFunction *OnBehalfOf = nullptr);
 
@@ -446,6 +460,10 @@ void BinaryEmitter::emitFunctionBody(BinaryFunction &BF, FunctionFragment &FF,
     BF.duplicateConstantIslands();
   }
 
+  LiteralCopyListType LiteralCopies;
+  if (!EmitCodeOnly)
+    LiteralCopies = assignLiteralCopies(BF, FF);
+
   // Track the first emitted instruction with debug info.
   bool FirstInstr = true;
   for (BinaryBasicBlock *const BB : FF) {
@@ -518,8 +536,58 @@ void BinaryEmitter::emitFunctionBody(BinaryFunction &BF, FunctionFragment &FF,
     }
   }
 
-  if (!EmitCodeOnly)
+  if (!EmitCodeOnly) {
     emitConstantIslands(BF, FF.isSplitFragment());
+    emitLiteralCopies(LiteralCopies);
+  }
+}
+
+BinaryEmitter::LiteralCopyListType
+BinaryEmitter::assignLiteralCopies(BinaryFunction &BF, FunctionFragment &FF) {
+  // The copies of the main fragment have the symbols that the instructions
+  // refer to. Another fragment gets copies and symbols of its own.
+  LiteralCopyListType Copies;
+  for (const BinaryFunction::LiteralCopy *Literal : BF.getLiteralCopies(FF))
+    Copies.emplace_back(
+        Literal,
+        FF.isMainFragment()
+            ? Literal->Symbol
+            : BC.Ctx->getOrCreateSymbol(Literal->Symbol->getName() + ".cold." +
+                                        Twine(FF.getFragmentNum().get() - 1)));
+  if (Copies.empty() || FF.isMainFragment())
+    return Copies;
+
+  for (BinaryBasicBlock *BB : FF) {
+    for (MCInst &Inst : *BB) {
+      int OpNum = -1;
+      for (MCOperand &Operand : MCPlus::primeOperands(Inst)) {
+        ++OpNum;
+        if (!Operand.isExpr())
+          continue;
+        const BinaryFunction::LiteralCopy *Literal =
+            BF.getLiteralCopy(BC.MIB->getTargetSymbol(Inst, OpNum));
+        if (!Literal)
+          continue;
+        for (const auto &[AssignedLiteral, Symbol] : Copies)
+          if (AssignedLiteral == Literal)
+            Operand = MCOperand::createExpr(BC.MIB->getTargetExprFor(
+                Inst, MCSymbolRefExpr::create(Symbol, *BC.Ctx), *BC.Ctx, 0));
+      }
+    }
+  }
+  return Copies;
+}
+
+void BinaryEmitter::emitLiteralCopies(const LiteralCopyListType &Copies) {
+  for (const auto &[Literal, Symbol] : Copies) {
+    ErrorOr<BinarySection &> Section =
+        BC.getSectionForAddress(Literal->Address);
+    assert(Section && "constant is expected to be in a section");
+    Streamer.emitValueToAlignment(Align(Literal->Size));
+    Streamer.emitLabel(Symbol);
+    Streamer.emitBytes(Section->getContents().substr(
+        Literal->Address - Section->getAddress(), Literal->Size));
+  }
 }
 
 void BinaryEmitter::emitConstantIslands(BinaryFunction &BF, bool EmitColdPart,

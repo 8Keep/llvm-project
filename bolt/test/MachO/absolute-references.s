@@ -13,8 +13,14 @@
 # RUN: FileCheck %s < %t.code
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
 
-# BOLT: BOLT-INFO: 4 out of 4 functions (100.0% of the code) were optimized
+# BOLT: BOLT-INFO: 6 out of 6 functions (100.0% of the code) were optimized
 
+# INPUT:      <_get_literal>:
+# INPUT-NEXT:   nop
+# INPUT-NEXT:   ldr w0, 0x
+# INPUT:      <_get_fp>:
+# INPUT-NEXT:   nop
+# INPUT-NEXT:   ldr d0, 0x
 # INPUT:      <_get_string>:
 # INPUT-NEXT:   adr x0, 0x
 # INPUT-NEXT:   nop
@@ -35,6 +41,19 @@
 # CHECK-NEXT:   add x0, x0, #0x0
 # CHECK-NEXT:   ldr w0, [x0]
 
+## The linker turned the following references into instructions that reach
+## their target with a short offset from the instruction. Such a load reaches
+## the same address from the new code if its register can hold the address.
+# CHECK:      <_get_literal>:
+# CHECK-NEXT:   adrp x0, 0x[[#%x,]]
+# CHECK-NEXT:   ldr w0, [x0, #0x[[#%x,]]]
+# CHECK-NEXT:   ret
+
+## Otherwise the new code loads a copy of the constant.
+# CHECK:      {{^0*}}[[#%x,GET_FP:]] <_get_fp>:
+# CHECK-NEXT:   ldr d0, 0x[[#%x,GET_FP + 8]] <_get_fp+0x8>
+# CHECK-NEXT:   ret
+
 # CHECK:      <_get_string>:
 # CHECK-NEXT:   adrp x0, 0x[[#%x,STRING_PAGE:]]
 # CHECK-NEXT:   add x0, x0, #0x[[#STRING - STRING_PAGE]]
@@ -54,6 +73,28 @@ _get_data:
   adrp x0, _var@PAGE
   add x0, x0, _var@PAGEOFF
   ldr w0, [x0]
+  ret
+  .cfi_endproc
+
+  .p2align 2
+_get_literal:
+  .cfi_startproc
+Lloh0:
+  adrp x8, _literal@PAGE
+Lloh1:
+  ldr w0, [x8, _literal@PAGEOFF]
+  .loh AdrpLdr Lloh0, Lloh1
+  ret
+  .cfi_endproc
+
+  .p2align 2
+_get_fp:
+  .cfi_startproc
+Lloh2:
+  adrp x8, _fp_literal@PAGE
+Lloh3:
+  ldr d0, [x8, _fp_literal@PAGEOFF]
+  .loh AdrpLdr Lloh2, Lloh3
   ret
   .cfi_endproc
 
@@ -92,6 +133,17 @@ _main:
   cmp w0, #42
   b.ne Lexit
   mov w19, #3
+  bl _get_literal
+  mov w8, #0x1234
+  cmp w0, w8
+  b.ne Lexit
+  mov w19, #4
+  bl _get_fp
+  fmov x0, d0
+  mov x8, #0x4004000000000000
+  cmp x0, x8
+  b.ne Lexit
+  mov w19, #5
   bl _get_string
   ldrb w0, [x0]
   cmp w0, #79
@@ -103,6 +155,13 @@ Lexit:
   ldp x20, x19, [sp], #32
   ret
   .cfi_endproc
+
+  .section __TEXT,__const
+  .p2align 3
+_fp_literal:
+  .quad 0x4004000000000000
+_literal:
+  .long 0x1234
 
   .section __TEXT,__cstring,cstring_literals
 _string:

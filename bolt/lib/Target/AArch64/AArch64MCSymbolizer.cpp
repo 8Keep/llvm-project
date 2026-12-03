@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AArch64MCSymbolizer.h"
+#include "MCTargetDesc/AArch64MCTargetDesc.h"
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
 #include "bolt/Core/MCPlusBuilder.h"
@@ -59,6 +60,31 @@ bool AArch64MCSymbolizer::tryAddingSymbolicOperand(
       TargetAddress = InstAddress + Value;
     else
       return false;
+
+    // A load to a register that cannot hold an address has no form that
+    // reaches a distant address. It keeps its form and loads a copy of the
+    // constant that is emitted with the function.
+    unsigned LiteralSize = 0;
+    switch (Inst.getOpcode()) {
+    case AArch64::LDRSl:
+      LiteralSize = 4;
+      break;
+    case AArch64::LDRDl:
+      LiteralSize = 8;
+      break;
+    case AArch64::LDRQl:
+      LiteralSize = 16;
+      break;
+    }
+    if (LiteralSize && CreateNewSymbols) {
+      ErrorOr<BinarySection &> Section = BC.getSectionForAddress(TargetAddress);
+      if (Section && !Section->isWritable() && !Section->isVirtual() &&
+          TargetAddress + LiteralSize <= Section->getEndAddress()) {
+        addOperand(Function.getOrCreateLiteralCopy(TargetAddress, LiteralSize),
+                   0, 0);
+        return true;
+      }
+    }
 
     addOperand(BC.registerNameAtAddress("__BOLT_abs_zero", 0, 0, 0),
                TargetAddress, 0);

@@ -207,6 +207,10 @@ public:
   virtual std::optional<PCRelativeLoad>
   matchPCRelativeLoad(uint32_t Word, uint64_t PC) const = 0;
 
+  /// Return the range of such a load: its address is at most this number of
+  /// bytes before the instruction, or less than this number of bytes after it.
+  virtual uint64_t getPCRelativeLoadRange() const = 0;
+
   /// Bytes that a load in the code appears to read.
   struct LoadedBytes {
     /// The address of the first byte.

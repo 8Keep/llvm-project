@@ -33,6 +33,7 @@ public:
 
   std::optional<PCRelativeLoad> matchPCRelativeLoad(uint32_t Word,
                                                     uint64_t PC) const override;
+  uint64_t getPCRelativeLoadRange() const override { return 1ULL << 20; }
   void findLoads(ArrayRef<uint8_t> Code, uint64_t Address,
                  SmallVectorImpl<LoadedBytes> &Loads) const override;
   void

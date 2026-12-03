@@ -147,9 +147,34 @@ std::optional<MoveObstacle> checkFunctionBytes(const BinaryFunction &Function) {
     if (Info.Kind == InstKind::Address &&
         RawCode.matchAddress(Insn, Address)->Reg == RawCodeHandler::NoRegister)
       return MoveObstacle::PCRelativeAddressWithoutDestination;
-    // Loads relative to the input code cannot yet run at a new address.
-    if (Info.Kind == InstKind::PCRelativeLoad)
-      return MoveObstacle::UnsupportedInstruction;
+    if (Info.Kind == InstKind::PCRelativeLoad) {
+      // A PC-relative load. If it writes a general-purpose register, which can
+      // hold the address, it is replaced with a sequence that reaches the same
+      // address from anywhere. Otherwise the new code loads a copy of the
+      // value, which requires the value to be a constant.
+      using DestKind = RawCodeHandler::PCRelativeLoad::DestKind;
+      const RawCodeHandler::PCRelativeLoad Load =
+          *RawCode.matchPCRelativeLoad(Insn, Address);
+      // No register can hold the address of a load that has the zero
+      // register as its destination.
+      if (Load.Dest == DestKind::ZeroRegister)
+        return MoveObstacle::PCRelativeLoadWithoutDestination;
+      if (Load.Dest == DestKind::Undefined)
+        return MoveObstacle::NoInstructions;
+      if (Load.Dest == DestKind::DataRegister) {
+        ErrorOr<const BinarySection &> Section =
+            BC.getSectionForAddress(Load.Address);
+        if (!Section || Section->isWritable() || Section->isVirtual() ||
+            Load.Address + Load.Size > Section->getEndAddress())
+          return MoveObstacle::PCRelativeLoadOfVariable;
+        // The copy is emitted after the code and has to be in the range of the
+        // instruction. The new code can be larger than the code of the input:
+        // it has two instructions for one that computes a PC-relative address.
+        // A quarter of the range is the limit.
+        if (Function.getSize() >= RawCode.getPCRelativeLoadRange() / 4)
+          return MoveObstacle::PCRelativeLoadInLargeFunction;
+      }
+    }
 
     // A branch into the padding that follows the function. The disassembler
     // treats a branch to the end of a function as one that is never executed,

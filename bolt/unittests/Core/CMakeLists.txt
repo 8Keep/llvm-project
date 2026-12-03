@@ -10,6 +10,7 @@ set(LLVM_LINK_COMPONENTS
 
 add_bolt_unittest(CoreTests
   BinaryContext.cpp
+  BinaryEmitter.cpp
   Relocation.cpp
   ClusteredRows.cpp
   CodeEvidence.cpp
