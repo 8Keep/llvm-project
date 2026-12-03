@@ -2,6 +2,7 @@ set(LLVM_LINK_COMPONENTS
   BinaryFormat
   DebugInfoDWARF
   Object
+  ObjectYAML
   MC
   TargetParser
   ${BOLT_TARGETS_TO_BUILD}
@@ -14,6 +15,7 @@ add_bolt_unittest(CoreTests
   LSDATable.cpp
   MCPlusBuilder.cpp
   MemoryMaps.cpp
+  RawCodeHandler.cpp
   DynoStats.cpp
 
   # FIXME CoreTests uses `llvm::detail::TakeError(llvm::Error)`, but linking

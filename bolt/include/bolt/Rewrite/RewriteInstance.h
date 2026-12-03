@@ -631,6 +631,10 @@ MCPlusBuilder *createMCPlusBuilder(const Triple::ArchType Arch,
 std::unique_ptr<RelocationHandler>
 createRelocationHandler(Triple::ArchType Arch);
 
+/// Create the handler of code that is read as instruction words. Only
+/// AArch64 has one.
+std::unique_ptr<RawCodeHandler> createRawCodeHandler(Triple::ArchType Arch);
+
 } // namespace bolt
 } // namespace llvm
 

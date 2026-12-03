@@ -1,12 +1,15 @@
 set(LLVM_LINK_COMPONENTS
   DebugInfoDWARF
   Object
+  ObjectYAML
   MC
   ${BOLT_TARGETS_TO_BUILD}
   )
 
 add_bolt_unittest(PassTests
   LivenessAnalysis.cpp
+  LoadsFromCode.cpp
+  MoveSafety.cpp
   PointerAuthCFIFixup.cpp
 
   DISABLE_LLVM_LINK_LLVM_DYLIB

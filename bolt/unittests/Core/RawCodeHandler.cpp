@@ -1,0 +1,576 @@
+//===- bolt/unittests/Core/RawCodeHandler.cpp -----------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "bolt/Core/RawCodeHandler.h"
+#include "AArch64TestImage.h"
+#include "llvm/Support/Endian.h"
+#include "llvm/Support/MathExtras.h"
+#include "gtest/gtest.h"
+#include <tuple>
+
+using namespace llvm;
+using namespace llvm::bolt;
+
+namespace {
+
+#ifdef AARCH64_AVAILABLE
+
+using InstKind = RawCodeHandler::InstKind;
+
+constexpr uint32_t Nop = 0xd503201f;
+constexpr uint32_t Ret = 0xd65f03c0;
+constexpr uint32_t RetX1 = 0xd65f0020;
+constexpr uint32_t RetAA = 0xd65f0bff;
+constexpr uint32_t RetAB = 0xd65f0fff;
+constexpr uint32_t BrX16 = 0xd61f0200;
+constexpr uint32_t BraaX16 = 0xd71f0a10;
+constexpr uint32_t BlrX8 = 0xd63f0100;
+constexpr uint32_t Brk1 = 0xd4200020;
+constexpr uint32_t Hlt = 0xd4400000;
+constexpr uint32_t Udf = 0x0000dead;
+constexpr uint32_t AddX0X0X1 = 0x8b010000;
+/// cbgt x0, x1, with the destination 16 bytes on.
+constexpr uint32_t CompareAndBranch = 0xf4010080;
+/// The trap of __builtin_debugtrap(), brk #0xf000.
+constexpr uint32_t DebuggerTrap = 0xd43e0000;
+
+/// The instruction \p Opcode with a destination \p Offset bytes on, in a
+/// field of \p Bits bits that starts at bit \p Shift.
+uint32_t branch(uint32_t Opcode, int64_t Offset, unsigned Bits,
+                unsigned Shift) {
+  return Opcode |
+         ((static_cast<uint64_t>(Offset / 4) & maskTrailingOnes<uint64_t>(Bits))
+          << Shift);
+}
+uint32_t b(int64_t Offset) { return branch(0x14000000, Offset, 26, 0); }
+uint32_t bl(int64_t Offset) { return branch(0x94000000, Offset, 26, 0); }
+uint32_t bne(int64_t Offset) { return branch(0x54000001, Offset, 19, 5); }
+uint32_t bcne(int64_t Offset) { return branch(0x54000011, Offset, 19, 5); }
+uint32_t cbz(int64_t Offset) { return branch(0xb4000000, Offset, 19, 5); }
+uint32_t cbnzw(int64_t Offset) { return branch(0x35000003, Offset, 19, 5); }
+uint32_t tbz(int64_t Offset) { return branch(0x36180000, Offset, 14, 5); }
+uint32_t tbnz(int64_t Offset) { return branch(0xb7f80001, Offset, 14, 5); }
+
+const RawCodeHandler &handler() {
+  static const std::unique_ptr<RawCodeHandler> Handler =
+      createAArch64RawCodeHandler();
+  return *Handler;
+}
+
+RawCodeHandler::InstInfo classify(uint32_t Word) {
+  return handler().classify(Word);
+}
+
+InstKind kind(uint32_t Word) { return classify(Word).Kind; }
+
+// The queries of the analyses about a word.
+std::optional<uint64_t> directBranchTarget(uint32_t Word, uint64_t PC) {
+  return classify(Word).getDirectTarget(PC);
+}
+bool isTrap(uint32_t Word) { return classify(Word).isTrap(); }
+bool isEndOfExecution(uint32_t Word) {
+  return classify(Word).isEndOfExecution();
+}
+TEST(AArch64RawCodeHandlerTest, DirectBranchTarget) {
+  const uint64_t PC = 0x100000000ULL;
+  EXPECT_EQ(directBranchTarget(b(0), PC), PC);
+  EXPECT_EQ(directBranchTarget(b(8), PC), PC + 8);
+  EXPECT_EQ(directBranchTarget(b(-8), PC), PC - 8);
+  EXPECT_EQ(directBranchTarget(bl(-4), PC), PC - 4);
+  // The limits of the fields.
+  EXPECT_EQ(directBranchTarget(b((1 << 27) - 4), PC), PC + (1 << 27) - 4);
+  EXPECT_EQ(directBranchTarget(bl(-(1 << 27)), PC), PC - (1 << 27));
+  EXPECT_EQ(directBranchTarget(bne((1 << 20) - 4), PC), PC + (1 << 20) - 4);
+  EXPECT_EQ(directBranchTarget(bne(-(1 << 20)), PC), PC - (1 << 20));
+  EXPECT_EQ(directBranchTarget(cbz(12), PC), PC + 12);
+  EXPECT_EQ(directBranchTarget(cbnzw(-(1 << 20)), PC), PC - (1 << 20));
+  EXPECT_EQ(directBranchTarget(tbz((1 << 15) - 4), PC), PC + (1 << 15) - 4);
+  EXPECT_EQ(directBranchTarget(tbnz(-(1 << 15)), PC), PC - (1 << 15));
+  // Instructions that are not branches with a destination in the word.
+  for (uint32_t Word :
+       {Nop, Ret, BrX16, BlrX8, Brk1, Udf, AddX0X0X1, CompareAndBranch})
+    EXPECT_EQ(directBranchTarget(Word, PC), std::nullopt) << Word;
+  // The address space is a ring.
+  EXPECT_EQ(directBranchTarget(b(-8), 4), 0xfffffffffffffffcULL);
+  EXPECT_EQ(directBranchTarget(bl(8), 0xfffffffffffffffcULL), 4u);
+}
+
+TEST(AArch64RawCodeHandlerTest, IsTrap) {
+  EXPECT_TRUE(isTrap(Brk1));
+  EXPECT_TRUE(isTrap(0xd4200000));
+  EXPECT_TRUE(isTrap(Udf));
+  EXPECT_TRUE(isTrap(0));
+  // A debugger continues after the trap of __builtin_debugtrap().
+  EXPECT_FALSE(isTrap(DebuggerTrap));
+  EXPECT_EQ(DebuggerTrap, 0xd4200000u | (0xf000u << 5));
+  EXPECT_FALSE(isTrap(Hlt));
+  EXPECT_FALSE(isTrap(0x00010000));
+  for (uint32_t Word : {Nop, Ret, BrX16, BlrX8, AddX0X0X1, b(8), bl(8)})
+    EXPECT_FALSE(isTrap(Word)) << Word;
+}
+
+TEST(AArch64RawCodeHandlerTest, IsEndOfExecution) {
+  for (uint32_t Word :
+       {Ret, RetX1, RetAA, RetAB, BrX16, b(8), b(-8), Brk1, Udf})
+    EXPECT_TRUE(isEndOfExecution(Word)) << Word;
+  // Execution can continue after a call, a conditional branch and a trap
+  // that a debugger continues after. An authenticated branch is not
+  // classified as either of the two authenticated returns.
+  for (uint32_t Word : {Nop, BlrX8, bl(8), bne(8), cbz(8), tbz(8), DebuggerTrap,
+                        AddX0X0X1, BraaX16, CompareAndBranch})
+    EXPECT_FALSE(isEndOfExecution(Word)) << Word;
+}
+
+TEST(AArch64RawCodeHandlerTest, BranchKinds) {
+  EXPECT_EQ(kind(b(8)), InstKind::Branch);
+  EXPECT_EQ(kind(b(-(1 << 27))), InstKind::Branch);
+  EXPECT_EQ(kind(bl(8)), InstKind::Call);
+  EXPECT_EQ(classify(bl(-(1 << 27))).Displacement, -(1 << 27));
+  EXPECT_EQ(classify(b((1 << 27) - 4)).Displacement, (1 << 27) - 4);
+  for (uint32_t Word : {bne(8), cbz(8), cbnzw(8), tbz(8), tbnz(8)}) {
+    EXPECT_EQ(kind(Word), InstKind::ConditionalBranch) << Word;
+    EXPECT_EQ(classify(Word).Displacement, 8) << Word;
+  }
+  EXPECT_EQ(classify(bne(-(1 << 20))).Displacement, -(1 << 20));
+  EXPECT_EQ(classify(tbnz(-(1 << 15))).Displacement, -(1 << 15));
+  // bc.ne: a conditional branch with a destination that BOLT does not emit.
+  EXPECT_EQ(kind(bcne(8)), InstKind::HintedConditionalBranch);
+  EXPECT_EQ(directBranchTarget(bcne(-8), 0x1000), 0xff8u);
+  // Compare and branch, with 64 and with 32 bits, with a register and with
+  // a number.
+  for (uint32_t Word :
+       {CompareAndBranch, 0x74010080u, 0xf5010080u, 0x75010080u})
+    EXPECT_EQ(kind(Word), InstKind::CompareAndBranch) << Word;
+  // The bit next to the operation code of b.cond is not a part of it.
+  EXPECT_EQ(kind(0x55000001), InstKind::Other);
+  EXPECT_EQ(kind(BrX16), InstKind::IndirectBranch);
+  EXPECT_EQ(kind(0xd61f03e0), InstKind::IndirectBranch);
+  EXPECT_EQ(kind(Ret), InstKind::Return);
+  EXPECT_EQ(kind(RetX1), InstKind::Return);
+  for (uint32_t Word : {RetAA, RetAB})
+    EXPECT_EQ(kind(Word), InstKind::AuthReturn) << Word;
+  for (uint32_t Word : {BraaX16, 0xd69f0bffu, 0xd65f0bfeu, 0xd65f0bdfu,
+                        0xd65f03ffu, 0xd65f0b7fu})
+    EXPECT_NE(kind(Word), InstKind::AuthReturn) << Word;
+}
+
+TEST(AArch64RawCodeHandlerTest, ExceptionAndSystemKinds) {
+  EXPECT_EQ(kind(Brk1), InstKind::Trap);
+  EXPECT_EQ(kind(0xd4200000), InstKind::Trap);
+  EXPECT_EQ(kind(0xd43e0020), InstKind::Trap);
+  EXPECT_EQ(kind(DebuggerTrap), InstKind::DebuggerTrap);
+  // hlt and dcps1 are none of the kinds, and neither is a word with another
+  // value in the bits that these instructions have as zero.
+  for (uint32_t Word : {Hlt, 0xd4a00001u, 0xd4000004u, 0xd4200001u})
+    EXPECT_EQ(kind(Word), InstKind::Other) << Word;
+
+  EXPECT_EQ(kind(Udf), InstKind::Undefined);
+  EXPECT_EQ(kind(0), InstKind::Undefined);
+  EXPECT_EQ(kind(0x0000ffff), InstKind::Undefined);
+  EXPECT_EQ(kind(0x00010000), InstKind::Other);
+
+  EXPECT_EQ(kind(Nop), InstKind::NoOp);
+  // yield, paciasp, bti c and pacia1716 are hints, not no-ops.
+  for (uint32_t Word : {0xd503203fu, 0xd503233fu, 0xd503245fu, 0xd503211fu})
+    EXPECT_EQ(kind(Word), InstKind::Other) << Word;
+
+  // add x0, x0, x1, mov x0, x1, mov x0, #0 and ldr x0, [x1]. Words that
+  // are not udf because of bit 16 or bit 29, and words whose bits 28 to 26
+  // are not those of the branches.
+  for (uint32_t Word :
+       {AddX0X0X1, a64::mov(0, 1), a64::movImm(0, 0), a64::ldr(0, 1),
+        0x00010000u, 0x20000000u, 0x0c000000u, 0x1e000000u, 0xffffffffu})
+    EXPECT_EQ(kind(Word), InstKind::Other) << Word;
+}
+
+TEST(AArch64RawCodeHandlerTest, MatchAddress) {
+  const RawCodeHandler &Handler = handler();
+  const uint64_t PC = 0x100003ff8ULL;
+  // adr x3: an address, up to 1 MiB away.
+  for (int64_t Offset : {0x1234, 0, -4, -1, 3, (1 << 20) - 1, -(1 << 20)}) {
+    const uint32_t Word = a64::adr(3, PC, PC + Offset);
+    EXPECT_EQ(kind(Word), InstKind::Address) << Offset;
+    const auto Address = Handler.matchAddress(Word, PC);
+    ASSERT_TRUE(Address) << Offset;
+    EXPECT_EQ(Address->Reg, 3) << Offset;
+    EXPECT_EQ(Address->Value, PC + Offset) << Offset;
+    EXPECT_EQ(Address->Size, 1u) << Offset;
+  }
+  // adrp x5: the address of a page of 4 KiB, up to 4 GiB away. The page of
+  // the instruction counts, not the instruction.
+  for (int64_t Pages : {0, 1, -1, 0xa001, (1 << 20) - 1, -(1 << 20)}) {
+    const uint64_t Page =
+        (PC & ~0xfffULL) + (static_cast<uint64_t>(Pages) << 12);
+    const uint32_t Word = a64::adrp(5, PC, Page + 0xabc);
+    EXPECT_EQ(kind(Word), InstKind::Address) << Pages;
+    const auto Address = Handler.matchAddress(Word, PC);
+    ASSERT_TRUE(Address) << Pages;
+    EXPECT_EQ(Address->Reg, 5) << Pages;
+    EXPECT_EQ(Address->Value, Page) << Pages;
+    EXPECT_EQ(Address->Size, 0x1000u) << Pages;
+  }
+  // The address space is a ring.
+  EXPECT_EQ(Handler.matchAddress(a64::adr(0, 4, 0), 0)->Value,
+            0xfffffffffffffffcULL);
+  EXPECT_EQ(Handler.matchAddress(a64::adrp(0, 0x1000, 0), 0)->Value,
+            0xfffffffffffff000ULL);
+  // The zero register is not a destination.
+  EXPECT_EQ(Handler.matchAddress(a64::adr(31, PC, PC + 8), PC)->Reg,
+            RawCodeHandler::NoRegister);
+  EXPECT_EQ(Handler.matchAddress(a64::adrp(31, PC, PC), PC)->Reg,
+            RawCodeHandler::NoRegister);
+  EXPECT_EQ(Handler.matchAddress(a64::adr(30, PC, PC + 8), PC)->Reg, 30);
+
+  // add, a load of a literal, b, and words with another value in the bits
+  // next to the operation code of adr.
+  for (uint32_t Word : {a64::addImm(0, 0, 8), a64::ldrLiteral(0, PC, PC + 8),
+                        b(8), Nop, 0x11000000u, 0x14000000u, 0x12000000u}) {
+    EXPECT_NE(kind(Word), InstKind::Address) << Word;
+    EXPECT_FALSE(Handler.matchAddress(Word, PC)) << Word;
+  }
+}
+
+TEST(AArch64RawCodeHandlerTest, MatchAddImmediate) {
+  const RawCodeHandler &Handler = handler();
+  // add x1, x2, #0x123
+  auto Add = Handler.matchAddImmediate(a64::addImm(1, 2, 0x123));
+  ASSERT_TRUE(Add);
+  EXPECT_EQ(Add->Rd, 1);
+  EXPECT_EQ(Add->Rn, 2);
+  EXPECT_EQ(Add->Imm, 0x123u);
+  // add x1, x2, #0xfff, lsl #12
+  Add = Handler.matchAddImmediate(a64::addImm(1, 2, 0xfff) | 0x00400000);
+  ASSERT_TRUE(Add);
+  EXPECT_EQ(Add->Imm, 0xfff000u);
+  // add x1, x2, #0, lsl #12
+  Add = Handler.matchAddImmediate(a64::addImm(1, 2, 0) | 0x00400000);
+  ASSERT_TRUE(Add);
+  EXPECT_EQ(Add->Imm, 0u);
+  // add sp, sp, #16 and add x29, sp, #16: 31 is the stack pointer here.
+  Add = Handler.matchAddImmediate(a64::addImm(31, 31, 16));
+  ASSERT_TRUE(Add);
+  EXPECT_EQ(Add->Rd, RawCodeHandler::NoRegister);
+  EXPECT_EQ(Add->Rn, RawCodeHandler::NoRegister);
+  EXPECT_EQ(Add->Imm, 16u);
+  Add = Handler.matchAddImmediate(a64::addImm(29, 31, 16));
+  ASSERT_TRUE(Add);
+  EXPECT_EQ(Add->Rd, 29);
+  EXPECT_EQ(Add->Rn, RawCodeHandler::NoRegister);
+
+  // add w1, w2, #1; adds, sub and subs x1, x2, #1; a word with the bit
+  // above the shift set; add x1, x2, x3; adr.
+  for (uint32_t Word : {0x11000441u, 0xb1000441u, 0xd1000441u, 0xf1000441u,
+                        0x91800441u, a64::addReg(1, 2, 3), a64::adr(1, 0, 8)})
+    EXPECT_FALSE(Handler.matchAddImmediate(Word)) << Word;
+}
+
+/// The bytes of the instructions \p Words.
+std::vector<uint8_t> bytes(std::initializer_list<uint32_t> Words) {
+  std::vector<uint8_t> Bytes(4 * Words.size());
+  size_t I = 0;
+  for (uint32_t Word : Words)
+    support::endian::write32le(Bytes.data() + 4 * I++, Word);
+  return Bytes;
+}
+
+TEST(AArch64RawCodeHandlerTest, MatchPCRelativeLoad) {
+  const RawCodeHandler &Handler = handler();
+  using DestKind = RawCodeHandler::PCRelativeLoad::DestKind;
+  const uint64_t PC = 0x100003ff8ULL;
+  struct Case {
+    uint32_t Word;
+    DestKind Dest;
+    uint64_t Size;
+  };
+  // The address is up to 1 MiB away, in steps of 4 bytes.
+  for (int64_t Offset : {8, 0, -4, (1 << 20) - 4, -(1 << 20)}) {
+    const uint64_t Target = PC + Offset;
+    const Case Cases[] = {
+        // ldr x1, ldr w1, ldrsw x1 and ldr x30.
+        {a64::ldrLiteral(1, PC, Target), DestKind::AddressRegister, 8},
+        {a64::ldrLiteral(1, PC, Target, 4), DestKind::AddressRegister, 4},
+        {a64::ldrswLiteral(1, PC, Target), DestKind::AddressRegister, 4},
+        {a64::ldrLiteral(30, PC, Target), DestKind::AddressRegister, 8},
+        // ldr xzr, ldr wzr and ldrsw xzr.
+        {a64::ldrLiteral(31, PC, Target), DestKind::ZeroRegister, 8},
+        {a64::ldrLiteral(31, PC, Target, 4), DestKind::ZeroRegister, 4},
+        {a64::ldrswLiteral(31, PC, Target), DestKind::ZeroRegister, 4},
+        // prfm: the number in the position of the register is an operation.
+        {a64::prfmLiteral(PC, Target), DestKind::None, 0},
+        {a64::prfmLiteral(PC, Target) | 31, DestKind::None, 0},
+        // ldr s0, ldr d31 and ldr q2.
+        {a64::ldrLiteralVector(0, PC, Target, 4), DestKind::DataRegister, 4},
+        {a64::ldrLiteralVector(31, PC, Target, 8), DestKind::DataRegister, 8},
+        {a64::ldrLiteralVector(2, PC, Target, 16), DestKind::DataRegister, 16},
+        // No instruction: the size after that of ldr q2.
+        {0xdc000000u | a64::literalField(PC, Target), DestKind::Undefined, 32},
+    };
+    for (const Case &C : Cases) {
+      EXPECT_EQ(kind(C.Word), InstKind::PCRelativeLoad) << C.Word;
+      const auto Load = Handler.matchPCRelativeLoad(C.Word, PC);
+      ASSERT_TRUE(Load) << C.Word;
+      EXPECT_EQ(Load->Dest, C.Dest) << C.Word;
+      EXPECT_EQ(Load->Address, Target) << C.Word;
+      EXPECT_EQ(Load->Size, C.Size) << C.Word;
+    }
+  }
+  // The address space is a ring.
+  EXPECT_EQ(Handler.matchPCRelativeLoad(a64::ldrLiteral(0, 4, 0), 0)->Address,
+            0xfffffffffffffffcULL);
+
+  // Loads through a register, among them the ones that differ from a
+  // PC-relative load in one bit; adr, add, b and nop.
+  for (uint32_t Word :
+       {a64::ldr(0, 1), a64::ldur(0, 1, 8), a64::ldrPostIndex(0, 1, 8),
+        a64::ldrIndexed(0, 1, 2), a64::ldp(0, 2, 1), a64::ld1(0, 1),
+        a64::ldrLiteral(0, PC, PC + 8) | 0x20000000,
+        a64::ldrLiteral(0, PC, PC + 8) | 0x01000000,
+        a64::ldrLiteral(0, PC, PC + 8) ^ 0x10000000,
+        a64::ldrLiteral(0, PC, PC + 8) ^ 0x08000000,
+        a64::ldrLiteral(0, PC, PC + 8) | 0x02000000, a64::adr(0, PC, PC + 8),
+        a64::addImm(0, 0, 1), b(8), Nop}) {
+    EXPECT_NE(kind(Word), InstKind::PCRelativeLoad) << Word;
+    EXPECT_FALSE(Handler.matchPCRelativeLoad(Word, PC)) << Word;
+  }
+}
+
+/// The first byte, the number of bytes and the table of a load.
+using Load = std::tuple<uint64_t, uint64_t, std::optional<uint64_t>>;
+using Loads = std::vector<Load>;
+
+/// The loads that the handler finds in the instructions \p Words at
+/// \p Address.
+Loads findLoads(std::initializer_list<uint32_t> Words, uint64_t Address) {
+  SmallVector<RawCodeHandler::LoadedBytes, 4> Found;
+  handler().findLoads(bytes(Words), Address, Found);
+  Loads Result;
+  for (const RawCodeHandler::LoadedBytes &L : Found)
+    Result.emplace_back(L.Address, L.Size, L.Table);
+  return Result;
+}
+
+/// A load of \p Size bytes at \p Address that is not an access to a table.
+Load load(uint64_t Address, uint64_t Size) {
+  return Load(Address, Size, std::nullopt);
+}
+
+/// The code of the tests of findLoads() and the address that it forms.
+constexpr uint64_t Code = 0x100004000ULL;
+constexpr uint64_t Data = 0x100008010ULL;
+constexpr uint64_t DataPage = 0x100008000ULL;
+
+TEST(AArch64RawCodeHandlerTest, FindPCRelativeLoads) {
+  EXPECT_EQ(findLoads({a64::ldrLiteral(0, Code, Data)}, Code),
+            Loads{load(Data, 8)});
+  // The second instruction has its own address.
+  EXPECT_EQ(findLoads({Nop, a64::ldrLiteral(0, Code + 4, Data, 4),
+                       a64::ldrswLiteral(1, Code + 8, Data + 4),
+                       a64::ldrLiteralVector(2, Code + 12, Data + 16, 16),
+                       a64::ldrLiteral(31, Code + 16, Data + 32)},
+                      Code),
+            (Loads{load(Data, 4), load(Data + 4, 4), load(Data + 16, 16),
+                   load(Data + 32, 8)}));
+  // A prefetch is not a load. A word of the group that is not an instruction
+  // counts with the size that its bits stand for.
+  EXPECT_EQ(findLoads({a64::prfmLiteral(Code, Data)}, Code), Loads{});
+  EXPECT_EQ(findLoads({0xdc000000u | a64::literalField(Code, Data)}, Code),
+            Loads{load(Data, 32)});
+  // Bytes that are not a whole instruction are not read.
+  std::vector<uint8_t> Bytes = bytes({Nop, a64::ldrLiteral(0, Code + 4, Data)});
+  SmallVector<RawCodeHandler::LoadedBytes, 4> Found;
+  handler().findLoads(ArrayRef<uint8_t>(Bytes).drop_back(1), Code, Found);
+  EXPECT_TRUE(Found.empty());
+  // The loads are added to the ones that the caller has.
+  handler().findLoads(Bytes, Code, Found);
+  handler().findLoads(Bytes, Code, Found);
+  EXPECT_EQ(Found.size(), 2u);
+}
+
+TEST(AArch64RawCodeHandlerTest, FindLoadsThroughRegister) {
+  // adrp x1, Data@PAGE and loads with the rest of the address: ldr x0,
+  // ldrb w0, ldrh w0, ldrsw x0, ldrsb w0, ldr b0, ldr d0 and ldr q0.
+  const uint32_t Adrp = a64::adrp(1, Code, Data);
+  EXPECT_EQ(findLoads({Adrp, a64::ldr(0, 1, 0x18), a64::ldrb(0, 1, 3),
+                       0x79400020, 0xb9800020},
+                      Code),
+            (Loads{load(DataPage + 0x18, 8), load(DataPage + 3, 1),
+                   load(DataPage, 2), load(DataPage, 4)}));
+  EXPECT_EQ(
+      findLoads({Adrp, 0x39c00020, 0x3d400020, 0xfd400020, 0x3dc00020}, Code),
+      (Loads{load(DataPage, 1), load(DataPage, 1), load(DataPage, 8),
+             load(DataPage, 16)}));
+  // adr x1, Data; ldr x2, [x1]
+  const uint32_t Adr = a64::adr(1, Code, Data);
+  EXPECT_EQ(findLoads({Adr, a64::ldr(2, 1)}, Code), Loads{load(Data, 8)});
+  // str x0, [x1]; str q0, [x1]; prfm pldl1keep, [x1]
+  EXPECT_EQ(findLoads({Adr, a64::str(0, 1), 0x3d800020, 0xf9800020}, Code),
+            Loads{});
+  // A register other than the one with the address, and the stack pointer.
+  EXPECT_EQ(findLoads({Adr, a64::ldr(0, 2), a64::ldr(0, 31, 8)}, Code),
+            Loads{});
+  EXPECT_EQ(findLoads({a64::adr(31, Code, Data), a64::ldr(0, 31)}, Code),
+            Loads{});
+  // No address is known where the code starts.
+  EXPECT_EQ(findLoads({a64::ldr(0, 1)}, Code), Loads{});
+  // The address 2^64 - 1 stands for an address that is not known: adr x1
+  // to the last 8 bytes of the address space; ldrb w0, [x1, #6] and
+  // ldrb w0, [x1, #7]
+  const uint32_t AdrOfEnd = a64::adr(1, 0x1000, 0xfffffffffffffff8ULL);
+  EXPECT_EQ(findLoads({AdrOfEnd, a64::ldrb(0, 1, 6)}, 0x1000),
+            Loads{load(0xfffffffffffffffeULL, 1)});
+  EXPECT_EQ(findLoads({AdrOfEnd, a64::ldrb(0, 1, 7)}, 0x1000), Loads{});
+}
+
+TEST(AArch64RawCodeHandlerTest, FindLoadsAfterAdd) {
+  const uint32_t Adrp = a64::adrp(1, Code, Data);
+  // add x1, x1, #0x10; ldr x0, [x1, #8]
+  EXPECT_EQ(findLoads({Adrp, a64::addImm(1, 1, 0x10), a64::ldr(0, 1, 8)}, Code),
+            Loads{load(DataPage + 0x18, 8)});
+  // add x2, x1, #0x10: both registers have an address then.
+  EXPECT_EQ(
+      findLoads({Adrp, a64::addImm(2, 1, 0x10), a64::ldr(0, 2), a64::ldr(0, 1)},
+                Code),
+      (Loads{load(DataPage + 0x10, 8), load(DataPage, 8)}));
+  // add x1, x1, #2, lsl #12
+  EXPECT_EQ(findLoads({Adrp, a64::addImm(1, 1, 2) | 0x00400000, a64::ldr(0, 1)},
+                      Code),
+            Loads{load(DataPage + 0x2000, 8)});
+  // An add to a register without a known address, of 32 bits (add w1, w1,
+  // #16), and a subtraction (sub x1, x1, #16) leave what is known.
+  EXPECT_EQ(findLoads({a64::addImm(1, 3, 8), a64::ldr(0, 1)}, Code), Loads{});
+  EXPECT_EQ(findLoads({Adrp, 0x11004021, 0xd1004021, a64::ldr(0, 1)}, Code),
+            Loads{load(DataPage, 8)});
+  // add sp, x1, #0 and add x2, sp, #0: the stack pointer has no address
+  // that is followed.
+  EXPECT_EQ(findLoads({Adrp, a64::addImm(31, 1, 0), a64::addImm(2, 31, 0),
+                       a64::ldr(0, 31), a64::ldr(0, 2)},
+                      Code),
+            Loads{});
+}
+
+TEST(AArch64RawCodeHandlerTest, FindLoadsWithinFourInstructions) {
+  const uint32_t Adr = a64::adr(1, Code, Data);
+  EXPECT_EQ(findLoads({Adr, Nop, Nop, Nop, a64::ldr(0, 1)}, Code),
+            Loads{load(Data, 8)});
+  EXPECT_EQ(findLoads({Adr, Nop, Nop, Nop, Nop, a64::ldr(0, 1)}, Code),
+            Loads{});
+  // An add counts from itself, if the address is still known at it.
+  EXPECT_EQ(findLoads({Adr, Nop, Nop, Nop, a64::addImm(1, 1, 8), Nop, Nop, Nop,
+                       a64::ldr(0, 1)},
+                      Code),
+            Loads{load(Data + 8, 8)});
+  EXPECT_EQ(
+      findLoads({Adr, Nop, Nop, Nop, Nop, a64::addImm(1, 1, 8), a64::ldr(0, 1)},
+                Code),
+      Loads{});
+  // A load does not count.
+  EXPECT_EQ(
+      findLoads({Adr, Nop, a64::ldr(0, 1), Nop, Nop, a64::ldr(0, 1)}, Code),
+      Loads{load(Data, 8)});
+}
+
+TEST(AArch64RawCodeHandlerTest, FindLoadsOfOtherForms) {
+  const uint32_t Adr = a64::adr(1, Code, Data);
+  // ldur x0, [x1, #-8]; ldr x0, [x1, #8]!; ldur q0, [x1, #16]
+  EXPECT_EQ(findLoads({Adr, a64::ldur(0, 1, -8), 0xf8408c20, 0x3cc10020}, Code),
+            (Loads{load(Data - 8, 8), load(Data + 8, 8), load(Data + 16, 16)}));
+  // stur x0, [x1, #8]
+  EXPECT_EQ(findLoads({Adr, 0xf8008020}, Code), Loads{});
+  // ldp x0, x2, [x1, #16]; ldp w0, w2, [x1]; ldpsw x0, x2, [x1];
+  // ldp q0, q2, [x1]
+  EXPECT_EQ(findLoads({Adr, a64::ldp(0, 2, 1, 16), 0x29400820, 0x69400820,
+                       0xad400820},
+                      Code),
+            (Loads{load(Data + 16, 16), load(Data, 8), load(Data, 8),
+                   load(Data, 32)}));
+  // stp x0, x2, [x1]
+  EXPECT_EQ(findLoads({Adr, 0xa9000820}, Code), Loads{});
+  // ldxr x0, [x1]; ldxr w0, [x1]; cas x0, x2, [x1]: twice the size of the
+  // register.
+  EXPECT_EQ(findLoads({Adr, a64::ldxr(0, 1), 0x885f7c20, 0xc8a07c22}, Code),
+            (Loads{load(Data, 16), load(Data, 8), load(Data, 16)}));
+  // ld1 {v0.16b}, [x1]: the size of the four registers that such an
+  // instruction can load.
+  EXPECT_EQ(findLoads({Adr, a64::ld1(0, 1)}, Code), Loads{load(Data, 64)});
+}
+
+TEST(AArch64RawCodeHandlerTest, FindLoadsOfTableElements) {
+  const uint32_t Adr = a64::adr(1, Code, Data);
+  // ldr x0, [x1, x2, lsl #3]; ldrb w0, [x1, x2]; ldaddal x2, x0, [x1]
+  EXPECT_EQ(
+      findLoads({Adr, a64::ldrIndexed(0, 1, 2), a64::ldrbIndexed(0, 1, 2),
+                 0xf8e20020},
+                Code),
+      (Loads{Load(Data, 8, Data), Load(Data, 1, Data), Load(Data, 8, Data)}));
+  // The register with the address is the first one: ldr x0, [x2, x1, lsl
+  // #3]
+  EXPECT_EQ(findLoads({Adr, a64::ldrIndexed(0, 2, 1)}, Code), Loads{});
+  // ldr x0, [x1], #8; ldp x0, x2, [x1], #16; ld1 {v0.16b}, [x1], #16
+  EXPECT_EQ(
+      findLoads({Adr, a64::ldrPostIndex(0, 1, 8), 0xa8c10820, 0x4cdf7020},
+                Code),
+      (Loads{Load(Data, 8, Data), Load(Data, 16, Data), Load(Data, 64, Data)}));
+  // The table is where the register points, also after an add.
+  EXPECT_EQ(findLoads({a64::adrp(1, Code, Data), a64::addImm(1, 1, 0x10),
+                       a64::ldrIndexed(0, 1, 2)},
+                      Code),
+            Loads{Load(Data, 8, Data)});
+  // A store with a register as the offset is not distinguished from a load:
+  // str x0, [x1, x2]
+  EXPECT_EQ(findLoads({Adr, 0xf8226820}, Code), Loads{Load(Data, 8, Data)});
+}
+
+TEST(AArch64RawCodeHandlerTest, TrailingPadding) {
+  // The number of bytes of padding, and of zeros at the end.
+  using Padding = std::pair<uint64_t, uint64_t>;
+  auto padding = [](ArrayRef<uint8_t> Code) {
+    const RawCodeHandler::Padding P = handler().getTrailingPadding(Code);
+    return Padding(P.Size, P.NumZeroBytes);
+  };
+  auto paddingOf = [&](std::initializer_list<uint32_t> Words) {
+    return padding(bytes(Words));
+  };
+  EXPECT_EQ(paddingOf({Ret}), Padding(0, 0));
+  EXPECT_EQ(paddingOf({}), Padding(0, 0));
+  // Zeros.
+  EXPECT_EQ(paddingOf({Ret, 0}), Padding(4, 4));
+  EXPECT_EQ(paddingOf({Ret, 0, 0, 0}), Padding(12, 12));
+  // nop.
+  EXPECT_EQ(paddingOf({Ret, Nop}), Padding(4, 0));
+  EXPECT_EQ(paddingOf({Ret, Nop, Nop}), Padding(8, 0));
+  // Both: only the zeros that are the last bytes count as zeros.
+  EXPECT_EQ(paddingOf({Ret, Nop, 0, 0}), Padding(12, 8));
+  EXPECT_EQ(paddingOf({Ret, 0, Nop, 0}), Padding(12, 4));
+  EXPECT_EQ(paddingOf({Ret, 0, Nop}), Padding(8, 0));
+  // Code that is padding from its start.
+  EXPECT_EQ(paddingOf({0, Nop, 0}), Padding(12, 4));
+  EXPECT_EQ(paddingOf({Nop}), Padding(4, 0));
+  EXPECT_EQ(paddingOf({0}), Padding(4, 4));
+  // Padding before code is code.
+  EXPECT_EQ(paddingOf({0, Nop, Ret}), Padding(0, 0));
+  // udf #1, a word with zeros in its low half, bti c and yield, which are
+  // in the space of the hints like nop, and brk #1.
+  for (uint32_t Word :
+       {0x00000001u, 0x00010000u, 0xd503245fu, 0xd503203fu, Brk1}) {
+    EXPECT_EQ(paddingOf({Ret, Word, 0, Nop}), Padding(8, 0)) << Word;
+    EXPECT_EQ(paddingOf({Ret, Word, 0}), Padding(4, 4)) << Word;
+  }
+  // The words are the ones that end where the code ends: with a byte before
+  // them, and with bytes of zeros that are not a whole word.
+  std::vector<uint8_t> Bytes = bytes({Ret, Nop, 0});
+  Bytes.insert(Bytes.begin(), 0xff);
+  EXPECT_EQ(padding(Bytes), Padding(8, 4));
+  EXPECT_EQ(padding(ArrayRef<uint8_t>(Bytes).drop_back(1)), Padding(0, 0));
+  const uint8_t Zeros[7] = {};
+  EXPECT_EQ(padding(Zeros), Padding(4, 4));
+  EXPECT_EQ(padding(ArrayRef<uint8_t>(Zeros, 3)), Padding(0, 0));
+}
+
+#endif // AARCH64_AVAILABLE
+
+} // namespace

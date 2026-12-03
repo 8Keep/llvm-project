@@ -356,6 +356,15 @@ createRelocationHandler(Triple::ArchType Arch) {
   llvm_unreachable("architecture unsupported by RelocationHandler");
 }
 
+std::unique_ptr<RawCodeHandler> createRawCodeHandler(Triple::ArchType Arch) {
+#ifdef AARCH64_AVAILABLE
+  if (Arch == Triple::aarch64)
+    return createAArch64RawCodeHandler();
+#endif
+
+  llvm_unreachable("architecture unsupported by RawCodeHandler");
+}
+
 } // namespace bolt
 } // namespace llvm
 

@@ -1,0 +1,253 @@
+//===- bolt/Core/RawCodeHandler.h - Code as instruction words ---*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// The target operations that inspect 32-bit instruction words in code that
+// BOLT does not disassemble as part of a function.
+//
+// The interface is for targets whose instructions are words of 32 bits. A
+// BinaryContext of a target without an implementation has no handler.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef BOLT_CORE_RAW_CODE_HANDLER_H
+#define BOLT_CORE_RAW_CODE_HANDLER_H
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+#include <cstdint>
+#include <memory>
+#include <optional>
+
+namespace llvm {
+namespace bolt {
+
+/// Target-specific operations on instruction words. One handler is owned by
+/// each BinaryContext of a target that has one. The functions take a word and
+/// its address, or the bytes of code and their address, so that an analysis can
+/// examine every word of an image.
+class RawCodeHandler {
+public:
+  virtual ~RawCodeHandler() = default;
+
+  /// The number of instructions after an instruction that sets a register to an
+  /// address for which a search in the words of the code assumes that the
+  /// register still has the address: findLoads() does, and so do the analyses
+  /// that follow addresses themselves.
+  static constexpr unsigned NumInstructionsWithAddress = 4;
+
+  /// The kind of an instruction word, as far as the analyses distinguish kinds.
+  /// Only the bits that distinguish the kinds are tested, so a word that is not
+  /// a valid instruction has the kind of the instructions that share those
+  /// bits.
+  enum class InstKind : uint8_t {
+    /// None of the kinds below.
+    Other,
+    /// An instruction without an effect.
+    NoOp,
+    /// An unconditional branch to an address in the word.
+    Branch,
+    /// A call to an address in the word.
+    Call,
+    /// A conditional branch to an address in the word.
+    ConditionalBranch,
+    /// A conditional branch to an address in the word with a hint for the
+    /// branch predictor. BOLT does not emit such a branch.
+    HintedConditionalBranch,
+    /// A branch that compares two registers, or a register and a number.
+    /// BOLT does not emit such a branch, and its destination is not given.
+    CompareAndBranch,
+    /// A branch to the address in a register.
+    IndirectBranch,
+    /// A return to the address in a register.
+    Return,
+    /// A return to the address in the link register that checks the address
+    /// first, with the stack pointer. The word names no register.
+    AuthReturn,
+    /// A trap that ends the execution.
+    Trap,
+    /// The trap of a breakpoint, after which a debugger can continue.
+    DebuggerTrap,
+    /// A word that is defined not to be an instruction. It ends the
+    /// execution like a trap.
+    Undefined,
+    /// An instruction that sets a register to a PC-relative address:
+    /// matchAddress() gives the details.
+    Address,
+    /// A word of the group of the loads from a PC-relative address:
+    /// matchPCRelativeLoad() gives the details.
+    PCRelativeLoad,
+  };
+
+  /// The result of classify() for an instruction word.
+  struct InstInfo {
+    InstKind Kind = InstKind::Other;
+    /// For the branches and the call to an address in the word: the distance
+    /// from the instruction to the address, in bytes.
+    int32_t Displacement = 0;
+
+    /// Return the address that an instruction at \p PC branches to or calls,
+    /// if the address is in the word.
+    std::optional<uint64_t> getDirectTarget(uint64_t PC) const {
+      switch (Kind) {
+      case InstKind::Branch:
+      case InstKind::Call:
+      case InstKind::ConditionalBranch:
+      case InstKind::HintedConditionalBranch:
+        return PC + static_cast<uint64_t>(static_cast<int64_t>(Displacement));
+      default:
+        return std::nullopt;
+      }
+    }
+
+    /// Return true for a trap that ends the execution.
+    bool isTrap() const {
+      return Kind == InstKind::Trap || Kind == InstKind::Undefined;
+    }
+
+    /// Return true for an instruction after which execution does not
+    /// continue with the next instruction: an unconditional branch, a
+    /// branch or a return to the address in a register, a return that
+    /// checks the address first, and a trap.
+    bool isEndOfExecution() const {
+      return Kind == InstKind::Return || Kind == InstKind::AuthReturn ||
+             Kind == InstKind::IndirectBranch || Kind == InstKind::Branch ||
+             isTrap();
+    }
+  };
+
+  /// Return what the instruction word \p Word does.
+  virtual InstInfo classify(uint32_t Word) const = 0;
+
+  /// A register that can hold an address is identified by its number in
+  /// instruction words. NoRegister stands for an operand that is not such a
+  /// register: one that always reads as zero, or the stack pointer.
+  static constexpr uint8_t NoRegister = 0xff;
+
+  /// An instruction that sets a register to a PC-relative address.
+  struct AddressInfo {
+    /// The register, or NoRegister.
+    uint8_t Reg;
+    /// The address, or the first address of its page.
+    uint64_t Value;
+    /// 1 if Value is the address. Otherwise the instruction sets the
+    /// register to the first address of a page, for an instruction that
+    /// follows to add the rest: the size of the page.
+    uint64_t Size;
+  };
+
+  /// If the instruction \p Word at \p PC sets a register to a PC-relative
+  /// address (InstKind::Address), return the register and the address.
+  virtual std::optional<AddressInfo> matchAddress(uint32_t Word,
+                                                  uint64_t PC) const = 0;
+
+  /// An instruction that sets the register Rd to the sum of the register Rn
+  /// and the number Imm. A register can be NoRegister.
+  struct AddImmediate {
+    uint8_t Rd;
+    uint8_t Rn;
+    uint64_t Imm;
+  };
+
+  /// If the instruction \p Word adds a number to a register that can hold
+  /// an address, return the registers and the number.
+  virtual std::optional<AddImmediate>
+  matchAddImmediate(uint32_t Word) const = 0;
+
+  /// A word of the group of the loads from a PC-relative address.
+  struct PCRelativeLoad {
+    /// The kind of the destination of the load.
+    enum class DestKind : uint8_t {
+      /// A register that can hold an address.
+      AddressRegister,
+      /// The register that always reads as zero: the value is not kept.
+      ZeroRegister,
+      /// A register that cannot hold an address, like the ones for
+      /// floating-point numbers.
+      DataRegister,
+      /// Nothing: the instruction is a hint to the processor that the code is
+      /// going to use the memory.
+      None,
+      /// The word is not an instruction.
+      Undefined,
+    };
+    DestKind Dest;
+    /// The address of the first byte.
+    uint64_t Address;
+    /// The number of bytes: 0 for DestKind::None. For DestKind::Undefined it is
+    /// the number that the size bits of the word stand for, which is not the
+    /// size of a load.
+    uint64_t Size;
+  };
+
+  /// If \p Word at \p PC is of the group of the loads from a PC-relative
+  /// address (InstKind::PCRelativeLoad), return what it loads and from where.
+  virtual std::optional<PCRelativeLoad>
+  matchPCRelativeLoad(uint32_t Word, uint64_t PC) const = 0;
+
+  /// Bytes that a load in the code appears to read.
+  struct LoadedBytes {
+    /// The address of the first byte.
+    uint64_t Address;
+    /// The number of bytes.
+    uint64_t Size;
+    /// Set if the address of the load also depends on a value that is not known
+    /// from the code, like an index in a register or a register that steps
+    /// through memory: the load can be an access to the elements of a table.
+    /// This is the address that the code has for the table, which is not always
+    /// its start, and Address and Size are the element there. Where the table
+    /// ends is not known.
+    std::optional<uint64_t> Table;
+  };
+
+  /// Find the loads from memory that the code \p Code at \p Address appears to
+  /// perform at addresses that its instructions form, and append them to \p
+  /// Loads in instruction order.
+  ///
+  /// The caller looks for the bytes of code sections that a program reads
+  /// as data (constants between functions, tables, instructions that are
+  /// compared or copied) in code that it does not disassemble. The target
+  /// reports a load
+  /// - from a PC-relative address, and
+  /// - through a register that instructions shortly before the load set to a
+  ///   PC-relative address, in one step or in several, the way the compilers
+  ///   of the target form the address of data. The target chooses how far
+  ///   back and through which instructions it follows a register.
+  ///
+  /// The result can have loads that the program never performs: bytes that are
+  /// not instructions can look like instructions, a register can have another
+  /// value at a load than the address that was last put into it, and a target
+  /// can count instructions that write memory as loads. Such a load only keeps
+  /// the caller from changing the bytes. The result does not have every load of
+  /// the program: a load whose address the target does not follow is not
+  /// reported.
+  virtual void findLoads(ArrayRef<uint8_t> Code, uint64_t Address,
+                         SmallVectorImpl<LoadedBytes> &Loads) const = 0;
+
+  /// The padding at the end of code: bytes that assemblers and linkers fill
+  /// the space between the code of a function and the next function with,
+  /// which is never executed.
+  struct Padding {
+    /// The number of bytes at the end of the code that are zeros or
+    /// instructions without an effect.
+    uint64_t Size;
+    /// The number of bytes of them that are zeros and the last bytes of the
+    /// code.
+    uint64_t NumZeroBytes;
+  };
+
+  /// Return the padding at the end of \p Code: the instructions and the
+  /// zeros that end where the code ends.
+  virtual Padding getTrailingPadding(ArrayRef<uint8_t> Code) const = 0;
+};
+
+std::unique_ptr<RawCodeHandler> createAArch64RawCodeHandler();
+
+} // namespace bolt
+} // namespace llvm
+
+#endif

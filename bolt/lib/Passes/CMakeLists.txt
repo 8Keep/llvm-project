@@ -23,7 +23,9 @@ add_llvm_library(LLVMBOLTPasses
   LongJmp.cpp
   LoopInversionPass.cpp
   LivenessAnalysis.cpp
+  LoadsFromCode.cpp
   MCF.cpp
+  MoveSafety.cpp
   PatchEntries.cpp
   PAuthGadgetScanner.cpp
   PettisAndHansen.cpp
