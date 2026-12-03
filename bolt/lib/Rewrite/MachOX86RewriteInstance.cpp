@@ -80,8 +80,9 @@ MachOX86RewriteInstance::MachOX86RewriteInstance(
     return;
   }
 
+  const Triple TT = InputFile->makeTriple();
   auto BCOrErr = BinaryContext::createBinaryContext(
-      InputFile->makeTriple(), std::make_shared<orc::SymbolStringPool>(),
+      TT, TT, std::make_shared<orc::SymbolStringPool>(),
       InputFile->getFileName(), nullptr,
       /* IsPIC */ true, DWARFContext::create(*InputFile),
       {llvm::outs(), llvm::errs()});

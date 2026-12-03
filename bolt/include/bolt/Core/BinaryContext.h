@@ -296,10 +296,12 @@ class BinaryContext {
   std::mutex DWPUnitsMutex;
 
 public:
-  static Expected<std::unique_ptr<BinaryContext>> createBinaryContext(
-      Triple TheTriple, std::shared_ptr<orc::SymbolStringPool> SSP,
-      StringRef InputFileName, SubtargetFeatures *Features, bool IsPIC,
-      std::unique_ptr<DWARFContext> DwCtx, JournalingStreams Logger);
+  static Expected<std::unique_ptr<BinaryContext>>
+  createBinaryContext(const Triple &InputTriple, Triple EmitTriple,
+                      std::shared_ptr<orc::SymbolStringPool> SSP,
+                      StringRef InputFileName, SubtargetFeatures *Features,
+                      bool IsPIC, std::unique_ptr<DWARFContext> DwCtx,
+                      JournalingStreams Logger);
 
   /// Returns the mutex guarding concurrent access to DWP units.
   std::mutex &getUnitsMutex() { return DWPUnitsMutex; }
@@ -742,6 +744,9 @@ public:
 
   std::unique_ptr<DWARFContext> DwCtx;
 
+  /// Input container format, independent of the MC object streamer.
+  const Triple::ObjectFormatType InputFormat;
+  /// Triple for the intermediate relocatable object.
   std::unique_ptr<Triple> TheTriple;
   std::shared_ptr<orc::SymbolStringPool> SSP;
 
@@ -995,30 +1000,33 @@ public:
   /// large code model and position-independent executables.
   void updateLSDAEncoding();
 
-  BinaryContext(std::unique_ptr<MCContext> Ctx,
-                std::unique_ptr<DWARFContext> DwCtx,
-                std::unique_ptr<Triple> TheTriple,
-                std::shared_ptr<orc::SymbolStringPool> SSP,
-                const Target *TheTarget, std::string TripleName,
-                std::unique_ptr<MCCodeEmitter> MCE,
-                std::unique_ptr<MCObjectFileInfo> MOFI,
-                std::unique_ptr<const MCAsmInfo> AsmInfo,
-                std::unique_ptr<const MCInstrInfo> MII,
-                std::unique_ptr<const MCSubtargetInfo> STI,
-                std::unique_ptr<MCInstPrinter> InstPrinter,
-                std::unique_ptr<const MCInstrAnalysis> MIA,
-                std::unique_ptr<MCPlusBuilder> MIB,
-                std::unique_ptr<const MCRegisterInfo> MRI,
-                std::unique_ptr<MCDisassembler> DisAsm,
-                JournalingStreams Logger);
+  BinaryContext(
+      std::unique_ptr<MCContext> Ctx, std::unique_ptr<DWARFContext> DwCtx,
+      Triple::ObjectFormatType InputFormat, std::unique_ptr<Triple> TheTriple,
+      std::shared_ptr<orc::SymbolStringPool> SSP, const Target *TheTarget,
+      std::string TripleName, std::unique_ptr<MCCodeEmitter> MCE,
+      std::unique_ptr<MCObjectFileInfo> MOFI,
+      std::unique_ptr<const MCAsmInfo> AsmInfo,
+      std::unique_ptr<const MCInstrInfo> MII,
+      std::unique_ptr<const MCSubtargetInfo> STI,
+      std::unique_ptr<MCInstPrinter> InstPrinter,
+      std::unique_ptr<const MCInstrAnalysis> MIA,
+      std::unique_ptr<MCPlusBuilder> MIB,
+      std::unique_ptr<const MCRegisterInfo> MRI,
+      std::unique_ptr<MCDisassembler> DisAsm, JournalingStreams Logger);
 
   ~BinaryContext();
 
   std::unique_ptr<MCObjectWriter> createObjectWriter(raw_pwrite_stream &OS);
 
-  bool isELF() const { return TheTriple->isOSBinFormatELF(); }
+  /// Return true if the input is an ELF file.
+  bool isELF() const { return InputFormat == Triple::ELF; }
 
-  bool isMachO() const { return TheTriple->isOSBinFormatMachO(); }
+  /// Return true if the input is a Mach-O file.
+  bool isMachO() const { return InputFormat == Triple::MachO; }
+
+  /// Return true if code is emitted as an ELF object.
+  bool emitsELF() const { return TheTriple->isOSBinFormatELF(); }
 
   const RelocationHandler &getRelocationHandler() const {
     assert(RelocHandler && "relocation handler is not initialized");
@@ -1225,7 +1233,7 @@ public:
 
   /// Return code section with a given name.
   MCSection *getCodeSection(StringRef SectionName) const {
-    if (isELF())
+    if (emitsELF())
       return Ctx->getELFSection(SectionName, ELF::SHT_PROGBITS,
                                 ELF::SHF_EXECINSTR | ELF::SHF_ALLOC);
     else

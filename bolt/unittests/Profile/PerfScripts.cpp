@@ -68,7 +68,7 @@ protected:
     // feature set for +relax, while other targets reject a non-null one.
     SubtargetFeatures Features;
     BC = cantFail(BinaryContext::createBinaryContext(
-        TheTriple, std::make_shared<orc::SymbolStringPool>(),
+        TheTriple, TheTriple, std::make_shared<orc::SymbolStringPool>(),
         ObjFile->getFileName(), TheTriple.isRISCV() ? &Features : nullptr,
         /*IsPIC*/ false, DWARFContext::create(*ObjFile),
         {llvm::outs(), llvm::errs()}));
