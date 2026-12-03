@@ -6,8 +6,9 @@
 //
 //===---------------------------------------------------------------------===//
 
-#if (defined(__x86_64__) || defined(__aarch64__) || defined(__arm64__)) &&     \
-    !defined(__APPLE__)
+#include "platform.h"
+
+#if defined(BOLT_RT_HAS_HUGIFY)
 
 #include "common.h"
 

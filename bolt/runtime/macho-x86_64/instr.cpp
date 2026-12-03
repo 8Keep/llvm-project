@@ -6,7 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Entry points of the in-place Mach-O instrumentation runtime.
+// The instrumentation runtime of the x86-64 Mach-O rewriter, built as a native
+// Mach-O object. The arm64 macOS rewriter instead links the ELF object built
+// from darwin/instr.cpp.
 //
 //===----------------------------------------------------------------------===//
 
@@ -20,31 +22,8 @@ extern uint8_t *_bolt_instr_tables_getter();
 extern uint32_t _bolt_instr_num_funcs_getter();
 }
 
-namespace {
-
-ProfileWriterContext readDescriptions() {
-  ProfileWriterContext Result;
-  uint8_t *Tables = _bolt_instr_tables_getter();
-  uint32_t IndCallDescSize = *reinterpret_cast<uint32_t *>(Tables);
-  uint32_t IndCallTargetDescSize =
-      *reinterpret_cast<uint32_t *>(Tables + 4 + IndCallDescSize);
-  uint32_t FuncDescSize = *reinterpret_cast<uint32_t *>(
-      Tables + 8 + IndCallDescSize + IndCallTargetDescSize);
-  Result.IndCallDescriptions =
-      reinterpret_cast<IndCallDescription *>(Tables + 4);
-  Result.IndCallTargets = reinterpret_cast<IndCallTargetDescription *>(
-      Tables + 8 + IndCallDescSize);
-  Result.FuncDescriptions =
-      Tables + 12 + IndCallDescSize + IndCallTargetDescSize;
-  Result.Strings = reinterpret_cast<char *>(
-      Tables + 12 + IndCallDescSize + IndCallTargetDescSize + FuncDescSize);
-  return Result;
-}
-
-} // anonymous namespace
-
 extern "C" void __bolt_instr_data_dump() {
-  ProfileWriterContext Ctx = readDescriptions();
+  ProfileWriterContext Ctx = readDescriptions(_bolt_instr_tables_getter());
 
   int FD = 2;
   BumpPtrAllocator Alloc;

@@ -42,54 +42,6 @@
 
 #include "instr_common.h"
 
-extern "C" {
-// Main counters inserted by instrumentation, incremented during runtime when
-// points of interest (locations) in the program are reached. Those are direct
-// calls and direct and indirect branches (local ones). There are also counters
-// for basic block execution if they are a spanning tree leaf and need to be
-// counted in order to infer the execution count of other edges of the CFG.
-extern uint64_t __bolt_instr_locations[];
-extern uint32_t __bolt_num_counters;
-// Descriptions are serialized metadata about binary functions written by BOLT,
-// so we have a minimal understanding about the program structure. For a
-// reference on the exact format of this metadata, see *Description structs,
-// Location, IntrumentedNode and EntryNode.
-// Number of indirect call site descriptions
-extern uint32_t __bolt_instr_num_ind_calls;
-// Number of indirect call target descriptions
-extern uint32_t __bolt_instr_num_ind_targets;
-// Number of function descriptions
-extern uint32_t __bolt_instr_num_funcs;
-// Time to sleep across dumps (when we write the fdata profile to disk)
-extern uint32_t __bolt_instr_sleep_time;
-// Max size of bump allocator
-extern uint32_t __bolt_instr_max_size;
-// Do not clear counters across dumps, rewrite file with the updated values
-extern bool __bolt_instr_no_counters_clear;
-// Wait until all forks of instrumented process will finish
-extern bool __bolt_instr_wait_forks;
-// Filename to dump data to
-extern char __bolt_instr_filename[];
-// Instumented binary file path
-extern char __bolt_instr_binpath[];
-// If true, append current PID to the fdata filename when creating it so
-// different invocations of the same program can be differentiated.
-extern bool __bolt_instr_use_pid;
-// Functions that will be used to instrument indirect calls. BOLT static pass
-// will identify indirect calls and modify them to load the address in these
-// trampolines and call this address instead. BOLT can't use direct calls to
-// our handlers because our addresses here are not known at analysis time. We
-// only support resolving dependencies from this file to the output of BOLT,
-// *not* the other way around.
-// TODO: We need better linking support to make that happen.
-extern void (*__bolt_ind_call_counter_func_pointer)();
-extern void (*__bolt_ind_tailcall_counter_func_pointer)();
-// Function pointers to init/fini trampoline routines in the binary, so we can
-// resume regular execution of these functions that we hooked
-extern void __bolt_start_trampoline();
-extern void __bolt_fini_trampoline();
-}
-
 namespace {
 
 /// Read and mmap descriptions written by BOLT from the executable's notes
@@ -215,22 +167,7 @@ ProfileWriterContext readDescriptions(const uint8_t *BinContents,
     // Offset 8: Note type (4 bytes)
     // Offset 12: Producer name (BOLT\0) (5 bytes + align to 4-byte boundary)
     // Offset 20: Contents
-    uint32_t IndCallDescSize =
-        *reinterpret_cast<const uint32_t *>(BinContents + Shdr->sh_offset + 20);
-    uint32_t IndCallTargetDescSize = *reinterpret_cast<const uint32_t *>(
-        BinContents + Shdr->sh_offset + 24 + IndCallDescSize);
-    uint32_t FuncDescSize = *reinterpret_cast<const uint32_t *>(
-        BinContents + Shdr->sh_offset + 28 + IndCallDescSize +
-        IndCallTargetDescSize);
-    Result.IndCallDescriptions = reinterpret_cast<const IndCallDescription *>(
-        BinContents + Shdr->sh_offset + 24);
-    Result.IndCallTargets = reinterpret_cast<const IndCallTargetDescription *>(
-        BinContents + Shdr->sh_offset + 28 + IndCallDescSize);
-    Result.FuncDescriptions = BinContents + Shdr->sh_offset + 32 +
-                              IndCallDescSize + IndCallTargetDescSize;
-    Result.Strings = reinterpret_cast<const char *>(
-        BinContents + Shdr->sh_offset + 32 + IndCallDescSize +
-        IndCallTargetDescSize + FuncDescSize);
+    decodeDescriptions(BinContents + Shdr->sh_offset + 20, Result);
     return Result;
   }
   const char ErrMsg[] =
@@ -268,25 +205,6 @@ void printStats(const ProfileWriterContext &Ctx) {
 #endif
 }
 
-
-const IndCallTargetDescription *
-ProfileWriterContext::lookupIndCallTarget(uint64_t Target) const {
-  uint32_t B = 0;
-  uint32_t E = __bolt_instr_num_ind_targets;
-  if (E == 0)
-    return nullptr;
-  do {
-    uint32_t I = (E - B) / 2 + B;
-    if (IndCallTargets[I].Address == Target)
-      return &IndCallTargets[I];
-    if (IndCallTargets[I].Address < Target)
-      B = I + 1;
-    else
-      E = I;
-  } while (B < E);
-  return nullptr;
-}
-
 /// Write a single indirect call <src, target> pair to the fdata file
 void visitIndCallCounter(IndirectCallHashTable::MapEntry &Entry,
                          int FD, int CallsiteID,
@@ -301,7 +219,7 @@ void visitIndCallCounter(IndirectCallHashTable::MapEntry &Entry,
       Ctx->lookupIndCallTarget(Entry.Key - TextBaseAddress);
   if (!TargetDesc) {
     DEBUG(report("Failed to lookup indirect call target\n"));
-    char LineBuf[BufSize];
+    BOLT_PROFILE_LINE_BUFFER;
     char *Ptr = LineBuf;
     Ptr = serializeLoc(*Ctx, Ptr, *CallsiteDesc, BufSize);
     Ptr = strCopy(Ptr, "0 [unknown] 0 0 ", BufSize - (Ptr - LineBuf) - 40);
@@ -311,7 +229,7 @@ void visitIndCallCounter(IndirectCallHashTable::MapEntry &Entry,
     return;
   }
   Ctx->CallFlowTable->get(TargetDesc->Address).Calls += Entry.Val;
-  char LineBuf[BufSize];
+  BOLT_PROFILE_LINE_BUFFER;
   char *Ptr = LineBuf;
   Ptr = serializeLoc(*Ctx, Ptr, *CallsiteDesc, BufSize);
   Ptr = serializeLoc(*Ctx, Ptr, TargetDesc->Loc, BufSize - (Ptr - LineBuf));
@@ -327,40 +245,6 @@ void writeIndirectCallProfile(int FD, ProfileWriterContext &Ctx) {
     DEBUG(reportNumber("IndCallsite #", I, 10));
     GlobalIndCallCounters[I].forEachElement(visitIndCallCounter, FD, I, &Ctx);
   }
-}
-
-/// Check a single call flow for a callee versus all known callers. If there are
-/// less callers than what the callee expects, write the difference with source
-/// [unknown] in the profile.
-void visitCallFlowEntry(CallFlowHashTable::MapEntry &Entry, int FD,
-                        ProfileWriterContext *Ctx) {
-  DEBUG(reportNumber("Call flow entry address: 0x", Entry.Key, 16));
-  DEBUG(reportNumber("Calls: ", Entry.Calls, 10));
-  DEBUG(reportNumber("Reported entry frequency: ", Entry.Val, 10));
-  DEBUG({
-    if (Entry.Calls > Entry.Val)
-      report("  More calls than expected!\n");
-  });
-  if (Entry.Val <= Entry.Calls)
-    return;
-  DEBUG(reportNumber(
-      "  Balancing calls with traffic: ", Entry.Val - Entry.Calls, 10));
-  const IndCallTargetDescription *TargetDesc =
-      Ctx->lookupIndCallTarget(Entry.Key);
-  if (!TargetDesc) {
-    // There is probably something wrong with this callee and this should be
-    // investigated, but I don't want to assert and lose all data collected.
-    DEBUG(report("WARNING: failed to look up call target!\n"));
-    return;
-  }
-  char LineBuf[BufSize];
-  char *Ptr = LineBuf;
-  Ptr = strCopy(Ptr, "0 [unknown] 0 ", BufSize);
-  Ptr = serializeLoc(*Ctx, Ptr, TargetDesc->Loc, BufSize - (Ptr - LineBuf));
-  Ptr = strCopy(Ptr, "0 ", BufSize - (Ptr - LineBuf) - 25);
-  Ptr = intToStr(Ptr, Entry.Val - Entry.Calls, 10);
-  *Ptr++ = '\n';
-  __write(FD, LineBuf, Ptr - LineBuf);
 }
 
 /// Open fdata file for writing and return a valid file descriptor, aborting
@@ -386,8 +270,8 @@ int openProfile() {
 #else
     report("Error while trying to open profile file for writing: ");
     report(Buf);
-    reportNumber("\nFailed with error number: 0x",
-                 0 - static_cast<int64_t>(FD), 16);
+    reportNumber("\nFailed with error number: 0x", 0 - static_cast<int64_t>(FD),
+                 16);
     __exit(1);
 #endif // defined(ANDROID_AARCH64)
   }
