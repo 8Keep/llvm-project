@@ -55,6 +55,23 @@ protected:
   /// file.
   void setProfileReader(StringRef Filename);
 
+  /// \name Steps that the rewriters of ELF files and of arm64 Mach-O files
+  /// run in the same way
+  ///
+  /// Errors: a step does not return an error. Where a step finds an error after
+  /// which it cannot continue, it prints a line that starts with BOLT-ERROR and
+  /// terminates llvm-bolt with status 1, as the steps of the ELF rewriter do.
+  /// saveObject() reports failure with check_error(), which writes to the
+  /// standard error stream itself and not to the streams of the context. A step
+  /// can also give up on one function: it ignores the function or marks it as
+  /// not simple, not always with a warning. A rewriter that keeps a record of
+  /// the functions that it gives up on checks the functions again after the
+  /// step. A rewriter that wants another outcome for something that a step
+  /// checks has to check for it before it calls the step. buildCFGs() runs the
+  /// caller's function, and with it the caller's handling of the errors of one
+  /// function.
+  /// @{
+
   /// Finish entry points and jump tables and validate branches and padding.
   /// Invalid padding can exclude a function from code movement, limit its
   /// maximum size, or terminate BOLT with -fail-on-invalid-padding.
@@ -75,6 +92,8 @@ protected:
   /// Update the output values of the functions from \p Linker, and read
   /// the address map of the emitted code.
   void updateOutputValues(const BOLTLinker &Linker);
+
+  /// @}
 
   /// Collect the functions that -print-only-file names for printing.
   static void selectFunctionsToPrint();

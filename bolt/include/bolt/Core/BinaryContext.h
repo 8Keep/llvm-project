@@ -16,6 +16,7 @@
 #include "bolt/Core/AddressMap.h"
 #include "bolt/Core/BinaryData.h"
 #include "bolt/Core/BinarySection.h"
+#include "bolt/Core/CodeEvidence.h"
 #include "bolt/Core/DebugData.h"
 #include "bolt/Core/DynoStats.h"
 #include "bolt/Core/JumpTable.h"
@@ -123,6 +124,15 @@ enum class CodeMovementMode : uint8_t {
   /// that the linker kept in the input to update the references to them:
   /// relocation mode.
   Relocations,
+  /// Functions are emitted at new addresses, and the input lacks complete
+  /// relocations for moving code. Not every reference to code can be found, so
+  /// the code and the data of the input keep their addresses and stay valid
+  /// there. A reference from new code to anything but the target of a direct
+  /// branch keeps its input address, and a function that was emitted is reached
+  /// through its original entry, which the rewriter replaces with a branch to
+  /// the new code. A function whose entry is not redirected keeps running its
+  /// original code.
+  EntryRedirect,
 };
 
 /// Helper function to truncate a \p Value to given size in \p Bytes.
@@ -310,6 +320,9 @@ class BinaryContext {
 
   /// See getCodeMovementMode().
   CodeMovementMode MovementMode{CodeMovementMode::InPlace};
+
+  /// See getCodeEvidence().
+  CodeEvidence Evidence;
 
 public:
   static Expected<std::unique_ptr<BinaryContext>>
@@ -814,8 +827,14 @@ public:
   /// Indicates if the binary is Linux kernel.
   bool IsLinuxKernel{false};
 
-  /// Whether functions move. Code that needs input relocations should use
-  /// usesInputRelocations(). Set only by setCodeMovementMode().
+  /// True if functions are emitted at new addresses: the code movement mode is
+  /// not CodeMovementMode::InPlace. With CodeMovementMode::Relocations the
+  /// input has relocations, and BOLT relies on them to update the references to
+  /// a function that it moves. With CodeMovementMode::EntryRedirect it is true
+  /// although the input lacks complete relocations for moving code: the code of
+  /// the input stays where it is and can still be executed. Code that depends
+  /// on the relocations checks usesInputRelocations(). Assigned by
+  /// setCodeMovementMode() only.
   bool HasRelocations{false};
 
   /// Indicates if the binary is stripped
@@ -1058,7 +1077,8 @@ public:
   /// Return how the code that BOLT emits replaces the code of the input.
   CodeMovementMode getCodeMovementMode() const { return MovementMode; }
 
-  /// Return true if functions are emitted at new addresses.
+  /// Return true if functions are emitted at new addresses, with the
+  /// relocations of the input or without them.
   bool relocatesFunctions() const {
     return MovementMode != CodeMovementMode::InPlace;
   }
@@ -1078,13 +1098,19 @@ public:
     HasRelocations = Mode != CodeMovementMode::InPlace;
   }
 
+  /// Return the evidence that the input gives about code that is not
+  /// disassembled. It is empty unless the rewriter fills it.
+  CodeEvidence &getCodeEvidence() { return Evidence; }
+  const CodeEvidence &getCodeEvidence() const { return Evidence; }
+
   const RelocationHandler &getRelocationHandler() const {
     assert(RelocHandler && "relocation handler is not initialized");
     return *RelocHandler;
   }
 
   /// Return the handler of code that is read as instruction words. Only a
-  /// target whose code can be moved without input relocations has one.
+  /// target whose code can be moved without relocations
+  /// (CodeMovementMode::EntryRedirect) has one.
   const RawCodeHandler &getRawCodeHandler() const {
     assert(RawCode && "raw code handler is not initialized");
     return *RawCode;

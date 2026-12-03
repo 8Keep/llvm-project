@@ -1,11 +1,19 @@
-## Reject a code section if the program can write its segment or can
-## make the segment writable. A second read-only code segment is valid.
+## Check what llvm-bolt does with code in a segment other than __TEXT. The
+## functions of a code section of such a segment are skipped, with the
+## protections of their segment, and they are read like the other functions that
+## are skipped. _main and _jumps, which are eligible to move, call and branch to
+## _other and _inside at their addresses in the input. _other calls _callee
+## through the entry that _callee has in the input. _inside returns 0 if it runs
+## between the bounds that the linker gives the program for the segment. An
+## image whose code the program can write is rejected: the code in the file is
+## not necessarily the code that runs. The linker gives a segment that it does
+## not know the protections rw-.
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld -segprot __CODE2 rx rx %t.o -o %t.exe
 # RUN: llvm-objdump --macho --private-headers %t.exe \
 # RUN:   | FileCheck %s --check-prefix=SEGMENT
-# RUN: %macho_bolt %t.exe --print-sections -o /dev/null | FileCheck %s --check-prefix=READONLY
+# RUN: llvm-bolt %t.exe -o /dev/null -v=2 | FileCheck %s
 # SEGMENT:      segname __CODE2
 # SEGMENT:      maxprot r-x
 # SEGMENT-NEXT: initprot r-x
@@ -13,8 +21,12 @@
 # SEGMENT-NEXT: segname __CODE2
 # SEGMENT:      attributes PURE_INSTRUCTIONS SOME_INSTRUCTIONS
 
-# READONLY: BOLT-INFO: __CODE2,__text,
-
+# CHECK-DAG:  BOLT-INFO: _other is skipped: code outside the __TEXT segment
+# CHECK-DAG:  BOLT-INFO: _inside is skipped: code outside the __TEXT segment
+# CHECK:      BOLT-INFO:   2 functions ({{.*}}% of the code) are skipped: code outside the __TEXT segment
+# CHECK-NOT:  are skipped
+# RUN: %macho_lld -segprot __CODE2 r r %t.o -o %t.r.exe
+# RUN: llvm-bolt %t.r.exe -o /dev/null -v=2 | FileCheck %s
 ## The segment as the linker makes it, with the initial protections rwx, and
 ## with protections that the program can change to rwx. The same for __TEXT.
 # RUN: rm -f %t.bolt
@@ -36,7 +48,13 @@
 # REJECTED:     {{^}}BOLT-ERROR: the code section [[SEGMENT]],__text is in a segment that the program can write, so its code in the file is not necessarily the code that runs
 # REJECTED-NOT: BOLT-
 
+## An executable that starts in the other segment.
+# RUN: %macho_lld -segprot __CODE2 rx rx -e _other %t.o -o %t.entry.exe
+# RUN: not llvm-bolt %t.entry.exe -o %t.bolt 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=ENTRY
 # RUN: not ls %t.bolt
+
+# ENTRY: LC_MAIN entryoff is not in __TEXT contents
 
   .text
   .globl _callee

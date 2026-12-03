@@ -36,6 +36,10 @@ extern cl::opt<bolt::FrameOptimizationType> FrameOptimization;
 extern cl::opt<bolt::IndirectCallPromotionType> ICP;
 extern cl::opt<bolt::PLTCall::OptType> PLT;
 extern cl::opt<std::string> PrintOnlyFile;
+extern cl::opt<bool> Lite;
+extern cl::opt<bool> PrintAll;
+extern cl::opt<bool> PrintCFG;
+extern cl::opt<bool> PrintDisasm;
 extern cl::opt<std::string> SaveProfile;
 // The check that the inliner makes before it does anything.
 extern bool inliningEnabled();
@@ -64,6 +68,10 @@ std::error_code RejectionError::convertToErrorCode() const {
 
 Error createRejection(const Twine &Message) {
   return make_error<RejectionError>(Message);
+}
+
+Error createRejection(StringRef Step, Error E) {
+  return createRejection("'" + Step + "': " + toString(std::move(E)) + ".");
 }
 
 Error rejectUnsupportedOptions(ArrayRef<UnsupportedOption> Rules) {
@@ -118,7 +126,7 @@ MachORewriteInstance::MachORewriteInstance(object::MachOObjectFile *InputFile,
                                            raw_ostream &Stdout,
                                            raw_ostream &Stderr, Error &Err)
     : RewriteInstanceBase(InputFile, ToolPath, Stdout, Stderr),
-      InputFile(InputFile) {
+      InputFile(InputFile), DyldInfo(*InputFile) {
   ErrorAsOutParameter EAO(&Err);
 
   // Unwind information and the way to redirect a function are specific to the
@@ -201,6 +209,35 @@ Error MachORewriteInstance::setProfile(StringRef Filename) {
     return multipleProfilesError(Filename);
 
   setProfileReader(Filename);
+  return Error::success();
+}
+
+Error MachORewriteInstance::preprocessProfileData() {
+  if (!ProfileReader)
+    return Error::success();
+  BC->outs() << "BOLT-INFO: pre-processing profile using "
+             << ProfileReader->getReaderName() << '\n';
+  if (Error E = ProfileReader->preprocessProfile(*BC))
+    return createRejection("cannot pre-process profile", std::move(E));
+  return Error::success();
+}
+
+Error MachORewriteInstance::processProfileDataPreCFG() {
+  if (!ProfileReader)
+    return Error::success();
+  if (Error E = ProfileReader->readProfilePreCFG(*BC))
+    return createRejection("cannot read profile pre-CFG", std::move(E));
+  return Error::success();
+}
+
+Error MachORewriteInstance::processProfileData() {
+  if (!ProfileReader)
+    return Error::success();
+  if (Error E = ProfileReader->readProfile(*BC))
+    return createRejection("cannot read profile", std::move(E));
+
+  // Release memory used by profile reader.
+  ProfileReader.reset();
   return Error::success();
 }
 
@@ -373,6 +410,15 @@ Error MachORewriteInstance::adjustCommandLineOptions() {
             opts::SplitStrategy != opts::SplitFunctionsStrategy::Profile2 &&
                 opts::SplitStrategy != opts::SplitFunctionsStrategy::Random2}}))
     return E;
+
+  // Functions are emitted at new addresses. Without relocations, all that is
+  // known about a reference from the code that stays in place is that it uses
+  // the original address of its target.
+  BC->setCodeMovementMode(CodeMovementMode::EntryRedirect);
+  if (opts::Lite.getNumOccurrences() == 0)
+    opts::Lite = true;
+  if (opts::Lite)
+    BC->outs() << "BOLT-INFO: enabling lite mode\n";
 
   return Error::success();
 }
@@ -550,6 +596,108 @@ Error MachORewriteInstance::checkRuntimeMetadata() const {
                          "update them");
 }
 
+Error MachORewriteInstance::disassembleFunctions() {
+  const auto *FileBegin =
+      reinterpret_cast<const uint8_t *>(InputFile->getData().data());
+
+  for (auto &BFI : BC->getBinaryFunctions()) {
+    BinaryFunction &Function = BFI.second;
+
+    ErrorOr<ArrayRef<uint8_t>> FunctionData = Function.getData();
+    if (!FunctionData || Function.getSize() == 0) {
+      if (!Function.isIgnored())
+        skipFunction(Function, SkipReason::NoInstructions);
+      continue;
+    }
+
+    // Offset of the function in the file.
+    Function.setFileOffset(FunctionData->begin() - FileBegin);
+
+    // The code that stays in place needs no changes: it reaches a function
+    // that is emitted through the original entry of that function.
+    if (!shouldDisassemble(Function))
+      continue;
+
+    bool DisasmFailed = false;
+    if (Error Fatal = handleErrors(Function.disassemble(),
+                                   [&](std::unique_ptr<BOLTError> E) -> Error {
+                                     DisasmFailed = true;
+                                     if (E->isFatal())
+                                       return Error(std::move(E));
+                                     return Error::success();
+                                   }))
+      return Fatal;
+    if (DisasmFailed || Function.isIgnored()) {
+      skipFunction(Function, SkipReason::CannotDisassemble);
+      continue;
+    }
+
+    if (opts::PrintAll || opts::PrintDisasm)
+      Function.print(BC->outs(), "after disassembly");
+  }
+
+  BC->processInterproceduralReferences();
+  BC->populateJumpTables();
+
+  postProcessEntryPoints();
+
+  for (auto &BFI : BC->getBinaryFunctions()) {
+    BinaryFunction &Function = BFI.second;
+    if (!shouldDisassemble(Function))
+      continue;
+
+    if (!Function.isSimple()) {
+      skipFunction(Function, SkipReason::UnsupportedControlFlow);
+      continue;
+    }
+  }
+  return Error::success();
+}
+
+void MachORewriteInstance::buildFunctionsCFG() {
+  ParallelUtilities::WorkFuncWithAllocTy WorkFun =
+      [&](BinaryFunction &BF, MCPlusBuilder::AllocatorIdTy AllocId) {
+        handleAllErrors(BF.buildCFG(AllocId), [&](const BOLTError &E) {
+          if (!E.getMessage().empty())
+            E.log(BC->errs());
+          if (E.isFatal())
+            exitWithError(*BC);
+        });
+      };
+
+  buildCFGs(WorkFun, opts::PrintAll);
+}
+
+void MachORewriteInstance::postProcessFunctions() {
+  BC->TotalScore = 0;
+  BC->SumExecutionCount = 0;
+  for (auto &BFI : BC->getBinaryFunctions()) {
+    BinaryFunction &Function = BFI.second;
+    if (Function.empty())
+      continue;
+
+    Function.postProcessCFG();
+    if (opts::PrintAll || opts::PrintCFG)
+      Function.print(BC->outs(), "after building cfg");
+
+    BC->TotalScore += Function.getFunctionScore();
+    BC->SumExecutionCount += Function.getKnownExecutionCount();
+  }
+  // Without relocations, BOLT cannot find every destination of an indirect
+  // branch and all the data that refers to the code. A function is emitted only
+  // if its control flow is complete. Its original code stays in place for
+  // references that were not seen.
+  for (auto &BFI : BC->getBinaryFunctions()) {
+    BinaryFunction &Function = BFI.second;
+    if (Function.isIgnored())
+      continue;
+    if (!Function.isSimple() || !Function.hasCFG()) {
+      skipFunction(Function, SkipReason::UnsupportedControlFlow);
+      continue;
+    }
+  }
+}
+
 Error MachORewriteInstance::run() { return exitOnRejection(*BC, runSteps()); }
 
 Error MachORewriteInstance::runSteps() {
@@ -566,16 +714,41 @@ Error MachORewriteInstance::runSteps() {
   if (Error E = adjustCommandLineOptions())
     return E;
 
+  selectFunctionsToPrint();
+
   if (Error E = discoverFileObjects())
     return E;
   if (Error E = checkRuntimeMetadata())
     return E;
 
-  if (ProfileReader || opts::Instrument || !opts::PrintSections ||
-      opts::OutputFilename != "/dev/null")
-    return createRejection(
-        "arm64 Mach-O rewriting is not supported; use "
-        "--print-sections -o /dev/null to inspect the input");
+  if (Error E = preprocessProfileData())
+    return E;
+
+  if (Error E = collectCodeReferences())
+    return E;
+  if (Error E = selectFunctionsToProcess())
+    return E;
+
+  if (Error E = disassembleFunctions())
+    return E;
+
+  if (Error E = processProfileDataPreCFG())
+    return E;
+
+  buildFunctionsCFG();
+
+  if (Error E = processProfileData())
+    return E;
+
+  postProcessFunctions();
+
+  uint64_t TotalSize = 0;
+  for (const auto &BFI : BC->getBinaryFunctions())
+    TotalSize += BFI.second.getSize();
+  Skipped.print(BC->outs(), TotalSize);
+  if (opts::Instrument || opts::OutputFilename != "/dev/null")
+    return createRejection("arm64 Mach-O rewriting is not supported; use "
+                           "-v=2 -o /dev/null to inspect the input");
   BC->outs() << "BOLT-INFO: skipping writing final binary to disk\n";
   return Error::success();
 }

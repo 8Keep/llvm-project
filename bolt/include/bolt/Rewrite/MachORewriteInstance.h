@@ -14,6 +14,9 @@
 #ifndef BOLT_REWRITE_MACHO_REWRITE_INSTANCE_H
 #define BOLT_REWRITE_MACHO_REWRITE_INSTANCE_H
 
+#include "bolt/Passes/LoadsFromCode.h"
+#include "bolt/Rewrite/MachODyldInfo.h"
+#include "bolt/Rewrite/MachOSkippedFunctions.h"
 #include "bolt/Rewrite/MachOUnwindRewriter.h"
 #include "bolt/Rewrite/MachOWriter.h"
 #include "bolt/Rewrite/RewriteInstanceBase.h"
@@ -29,6 +32,7 @@ class MachOObjectFile;
 namespace bolt {
 
 class BinaryContext;
+class BinaryFunction;
 
 class MachORewriteInstance : public RewriteInstanceBase {
   object::MachOObjectFile *InputFile;
@@ -39,10 +43,26 @@ class MachORewriteInstance : public RewriteInstanceBase {
 
   /// The unwind information of the input and of the new code.
   MachOUnwindRewriter Unwind;
+  MachODyldInfo DyldInfo;
+  LoadsFromCode LoadedCode;
+  DenseSet<const BinaryFunction *> FunctionsWithInteriorPointers;
+  SkippedFunctions Skipped;
 
   /// Address of the Mach-O header.
   uint64_t ImageBase{0};
   uint64_t NewSegmentAddress{0};
+
+  void skipFunction(BinaryFunction &Function, SkipReason Reason);
+  std::optional<SkipReason> findMoveObstacle(BinaryFunction &Function,
+                                             CompactUnwindEntry &FunctionEntry);
+  Error collectCodeReferences();
+  Error selectFunctionsToProcess();
+  Error preprocessProfileData();
+  Error processProfileDataPreCFG();
+  Error processProfileData();
+  Error disassembleFunctions();
+  void buildFunctionsCFG();
+  void postProcessFunctions();
 
   Error runSteps();
   Error discoverStorage();

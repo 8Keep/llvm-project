@@ -13,13 +13,22 @@
 #ifndef BOLT_PASSES_MOVE_SAFETY_H
 #define BOLT_PASSES_MOVE_SAFETY_H
 
+#include "llvm/ADT/DenseSet.h"
 #include <cstdint>
 #include <optional>
 
 namespace llvm {
 namespace bolt {
 
+class BinaryContext;
 class BinaryFunction;
+
+/// Return the functions with a pointer in the data of the image to an address
+/// inside them, other than their start. The program can compare such a pointer
+/// with the address that a call in the function returns to, or branch to it, so
+/// the function has to be skipped.
+DenseSet<const BinaryFunction *>
+findFunctionsWithInteriorPointers(const BinaryContext &BC);
 
 /// A property of the bytes of a function that keeps BOLT from emitting the
 /// function at another address.

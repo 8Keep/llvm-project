@@ -17,6 +17,19 @@ namespace bolt {
 
 using InstKind = RawCodeHandler::InstKind;
 
+DenseSet<const BinaryFunction *>
+findFunctionsWithInteriorPointers(const BinaryContext &BC) {
+  DenseSet<const BinaryFunction *> Functions;
+  for (const uint64_t Value : BC.getCodeEvidence().getPointersIntoCode()) {
+    const BinaryFunction *Function =
+        BC.getBinaryFunctionContainingAddress(Value, /*CheckPastEnd=*/false,
+                                              /*UseMaxSize=*/true);
+    if (Function && Function->getAddress() != Value)
+      Functions.insert(Function);
+  }
+  return Functions;
+}
+
 std::optional<MoveObstacle> checkFunctionBytes(const BinaryFunction &Function) {
   const BinaryContext &BC = Function.getBinaryContext();
   ErrorOr<ArrayRef<uint8_t>> Data = Function.getData();

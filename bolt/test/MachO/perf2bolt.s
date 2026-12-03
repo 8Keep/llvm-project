@@ -6,6 +6,9 @@
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld %t.o -o %t.exe
+# RUN: echo _main | %macho_bolt %t.exe --skip-funcs-file=/dev/stdin -v=2 -o /dev/null \
+# RUN:   | FileCheck %s --check-prefix=STDIN
+# STDIN: BOLT-INFO: _main is skipped: excluded{{$}}
 # RUN: rm -f %t.fdata
 # RUN: not perf2bolt %t.exe -p %t.missing -o %t.fdata 2>&1 | FileCheck %s
 # RUN: not ls %t.fdata
