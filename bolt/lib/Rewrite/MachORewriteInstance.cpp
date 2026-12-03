@@ -157,7 +157,8 @@ StringRef MachORewriteInstance::findOwnOptionOnCommandLine() {
   // Every option that only this rewriter reads. The order decides which
   // of several the caller names.
   const cl::Option *const Options[] = {&opts::MachOAllowSectionless,
-                                       &opts::MachOKeepUUID};
+                                       &opts::MachOKeepUUID,
+                                       &opts::MachONoUnwindFunctions};
   for (const cl::Option *Option : Options)
     if (Option->getNumOccurrences())
       return Option->ArgStr;
@@ -833,6 +834,9 @@ Error MachORewriteInstance::postProcessFunctions() {
     }
   }
 
+  // This uses the calls of the input, before calls are added below.
+  confirmFunctionsWithoutUnwindInfo();
+
   for (auto &BFI : BC->getBinaryFunctions()) {
     BinaryFunction &Function = BFI.second;
     if (Function.isIgnored())
@@ -1179,7 +1183,7 @@ Error MachORewriteInstance::finalizeLinkedCode() {
     return E;
 
   std::string BaseTable;
-  if (NumEmitted && Unwind.hasInputTable()) {
+  if (NumEmitted && Unwind.hasInputTable() && !KeepsInputUnwindInfo) {
     Expected<std::string> Table = Unwind.buildLinkedUnwindInfo(*Linker);
     if (!Table)
       return Table.takeError();
@@ -1298,6 +1302,18 @@ void MachORewriteInstance::printStatistics() const {
   if (NumExplained < NumFunctions)
     BC->outs() << "BOLT-INFO:   " << NumFunctions - NumExplained
                << " functions are skipped: not emitted by a pass\n";
+
+  const uint64_t NoUnwindInfoSize =
+      Skipped.get(SkipReason::NoUnwindInfoNoCall).Size;
+  if (NoUnwindInfoSize * 100 >= CodeSize)
+    BC->outs() << "BOLT-INFO: functions without unwind information are "
+                  "skipped unless they are the entry point of the program or "
+                  "are called directly, from a function that is not skipped "
+                  "when BOLT examines the calls or from a function found this "
+                  "way. Code that is compiled with unwind tables does "
+                  "not have this limit. If the code sections of the input "
+                  "have no data that the program reads, "
+                  "--macho-no-unwind-functions=all lets BOLT emit them\n";
 }
 
 Error MachORewriteInstance::run() { return exitOnRejection(*BC, runSteps()); }

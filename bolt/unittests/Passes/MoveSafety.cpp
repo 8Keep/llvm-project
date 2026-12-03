@@ -386,9 +386,9 @@ protected:
   }
 
   /// Return why the function at \p Address has to be skipped.
-  Obstacle check(uint64_t Address) {
+  Obstacle check(uint64_t Address, bool HasUnwindInfo = true) {
     return checkFunctionBytes(
-        *Image.getBC().getBinaryFunctionAtAddress(Address));
+        *Image.getBC().getBinaryFunctionAtAddress(Address), HasUnwindInfo);
   }
 
   AArch64TestImage Image;
@@ -428,6 +428,7 @@ TEST_F(FunctionBytesTest, Instructions) {
   create();
 
   EXPECT_EQ(check(Plain), std::nullopt);
+  EXPECT_EQ(check(Plain, /*HasUnwindInfo=*/false), std::nullopt);
   EXPECT_EQ(check(Hint), MoveObstacle::UnsupportedInstruction);
   EXPECT_EQ(check(Compare), MoveObstacle::UnsupportedInstruction);
   EXPECT_EQ(check(DebuggerTrap), MoveObstacle::DebuggerTrap);
@@ -566,17 +567,79 @@ TEST_F(FunctionBytesTest, Branches) {
   EXPECT_EQ(check(CallsNoCode), MoveObstacle::BranchToNoCode);
 }
 
+TEST_F(FunctionBytesTest, BytesThatAreNotInstructions) {
+  // The encodings of small numbers are instructions without a defined
+  // effect. Code that a compiler describes can have one as a trap.
+  const uint64_t SmallNumber = addFunction({a64::udf(7), a64::ret()});
+  // Zeros that follow a function are padding if the next symbol is at an
+  // address that needs them, which is fewer bytes than the alignment of
+  // that address. 4 bytes before a multiple of 16:
+  ASSERT_EQ(here() % 16, 8u);
+  const uint64_t Padded = addFunction({a64::ret()}, /*NumPaddingWords=*/1);
+  ASSERT_EQ(here() % 16, 0u);
+  // 8 bytes before an address that is a multiple of 4 only.
+  const uint64_t TooManyZeros =
+      addFunction({a64::ret()}, /*NumPaddingWords=*/2);
+  ASSERT_EQ(here() % 8, 4u);
+  // 8 bytes before a multiple of 8 that is not one of 16: as many as
+  // the alignment, which is one instruction more than it can need.
+  const uint64_t AsManyAsTheAlignment =
+      addFunction({a64::ret()}, /*NumPaddingWords=*/2);
+  ASSERT_EQ(here() % 16, 8u);
+  const uint64_t Last = addFunction({a64::ret()});
+  create();
+
+  EXPECT_EQ(check(SmallNumber), std::nullopt);
+  EXPECT_EQ(check(SmallNumber, /*HasUnwindInfo=*/false),
+            MoveObstacle::NotInstructions);
+  EXPECT_EQ(check(Padded), std::nullopt);
+  EXPECT_EQ(check(Padded, /*HasUnwindInfo=*/false), std::nullopt);
+  EXPECT_EQ(check(TooManyZeros), std::nullopt);
+  EXPECT_EQ(check(TooManyZeros, /*HasUnwindInfo=*/false),
+            MoveObstacle::NotInstructions);
+  EXPECT_EQ(check(AsManyAsTheAlignment), std::nullopt);
+  EXPECT_EQ(check(AsManyAsTheAlignment, /*HasUnwindInfo=*/false),
+            MoveObstacle::NotInstructions);
+  EXPECT_EQ(check(Last, /*HasUnwindInfo=*/false), std::nullopt);
+}
+
+TEST_F(FunctionBytesTest, InstructionsWithoutAnEffectAfterAFunction) {
+  // The bytes that follow a function can be no-ops.
+  // They are padding and they are instructions: only the zeros that are the
+  // last bytes count as bytes that are none. 8 bytes of nop before an
+  // address that is a multiple of 4 only:
+  const uint64_t Nops = Text->emit({a64::ret(), a64::nop(), a64::nop()});
+  ASSERT_EQ(here() % 8, 4u);
+  // Zeros before a nop.
+  const uint64_t ZerosThenNop = Text->emit({a64::ret(), 0, a64::nop()});
+  ASSERT_EQ(here() % 16, 8u);
+  // 4 bytes of zeros after a nop, before an address that is a
+  // multiple of 4 only: as many as the alignment.
+  const uint64_t NopThenZeros = Text->emit({a64::ret(), a64::nop(), 0});
+  ASSERT_EQ(here() % 8, 4u);
+  create();
+  for (const uint64_t Address : {Nops, ZerosThenNop, NopThenZeros})
+    Image.addFunction("function_" + utohexstr(Address), Address, 1)
+        .setMaxSize(12);
+
+  EXPECT_EQ(check(Nops, /*HasUnwindInfo=*/false), std::nullopt);
+  EXPECT_EQ(check(ZerosThenNop, /*HasUnwindInfo=*/false), std::nullopt);
+  EXPECT_EQ(check(NopThenZeros), std::nullopt);
+  EXPECT_EQ(check(NopThenZeros, /*HasUnwindInfo=*/false),
+            MoveObstacle::NotInstructions);
+}
+
 TEST_F(FunctionBytesTest, Sizes) {
   const uint64_t Address = addFunction({a64::nop(), a64::ret()});
   create();
   BinaryContext &BC = Image.getBC();
   BinaryFunction &Function = *BC.getBinaryFunctionAtAddress(Address);
-  EXPECT_EQ(checkFunctionBytes(Function), std::nullopt);
+  EXPECT_EQ(checkFunctionBytes(Function, true), std::nullopt);
   // A size that is not a number of instructions.
   Function.setSize(6);
-  EXPECT_EQ(checkFunctionBytes(Function), MoveObstacle::NoInstructions);
+  EXPECT_EQ(checkFunctionBytes(Function, true), MoveObstacle::NoInstructions);
   Function.setSize(0);
-  EXPECT_EQ(checkFunctionBytes(Function), MoveObstacle::NoInstructions);
+  EXPECT_EQ(checkFunctionBytes(Function, true), MoveObstacle::NoInstructions);
 }
 
 TEST(MoveSafety, LoadOfAConstantInALargeFunction) {
@@ -601,9 +664,9 @@ TEST(MoveSafety, LoadOfAConstantInALargeFunction) {
       Image.addFunction("large", Large, Limit / 4);
   const BinaryFunction &NotLargeFunction =
       Image.addFunction("not_large", NotLarge, Limit / 4 - 1);
-  EXPECT_EQ(checkFunctionBytes(LargeFunction),
+  EXPECT_EQ(checkFunctionBytes(LargeFunction, true),
             MoveObstacle::PCRelativeLoadInLargeFunction);
-  EXPECT_EQ(checkFunctionBytes(NotLargeFunction), std::nullopt);
+  EXPECT_EQ(checkFunctionBytes(NotLargeFunction, true), std::nullopt);
 }
 
 /// An image of functions with control flow graphs, for the rule about the

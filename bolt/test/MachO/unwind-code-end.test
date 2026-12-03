@@ -11,7 +11,7 @@
 # RUN: llvm-objdump --macho --function-starts=both --section-headers %t/first | FileCheck %s --check-prefix=FIRST
 # RUN: llvm-objdump --macho --unwind-info %t/last | FileCheck %s --check-prefix=ATOM
 # RUN: %macho_bolt %t/last -o %t/last.bolt | FileCheck %s --check-prefix=BOLT
-# RUN: %macho_bolt %t/first -o %t/first.bolt | FileCheck %s --check-prefix=FIRST-OUTPUT
+# RUN: %macho_bolt %t/first -o %t/first.bolt | FileCheck %s --check-prefix=BOLT
 # RUN: llvm-objdump --macho --function-starts=both --section-headers %t/last.bolt | FileCheck %s --check-prefix=REWRITTEN
 # RUN: llvm-objdump --macho --unwind-info %t/first.bolt | FileCheck %s --check-prefix=UNWIND
 # RUN: llvm-objdump --macho --unwind-info %t/last.bolt | FileCheck %s --check-prefix=UNWIND
@@ -28,7 +28,6 @@
 # ATOM: Second level indices:
 # ATOM: function offset=0x[[LIMIT]], encoding{{.*}}=0x00000000
 # BOLT: 2 functions were emitted, 2 of them are redirected
-# FIRST-OUTPUT: 1 functions were emitted, 1 of them are redirected
 # REWRITTEN: _main
 # REWRITTEN-NEXT: {{[0-9a-f]+}} _get
 # REWRITTEN-NEXT: [[END:[0-9a-f]+]] ?

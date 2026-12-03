@@ -10,6 +10,8 @@
 # DEFINE: %{elf} = not llvm-bolt %t.elf -o %t.out
 # RUN: %{elf} --macho-keep-uuid 2>&1 \
 # RUN:   | FileCheck %s -DOPTION=macho-keep-uuid
+# RUN: %{elf} --macho-no-unwind-functions=called 2>&1 \
+# RUN:   | FileCheck %s -DOPTION=macho-no-unwind-functions
 
 # DEFINE: %{macho} = not llvm-bolt %t.macho -o %t.out
 # RUN: %{macho} --macho-allow-sectionless 2>&1 \
