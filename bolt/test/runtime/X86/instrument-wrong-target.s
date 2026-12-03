@@ -2,7 +2,7 @@
 # architecture than the one BOLT is built for.
 
 # REQUIRES: system-linux,bolt-runtime
-# REQUIRES: aarch64-registered-target
+# REQUIRES: bolt-aarch64
 
 # RUN: llvm-mc -triple aarch64 -filetype=obj %s -o %t.o
 # RUN: ld.lld -q -pie -o %t.exe %t.o
