@@ -3136,6 +3136,31 @@ public:
     return true;
   }
 
+  /// Create a dispatch that needs the registers of the original one only:
+  ///
+  ///   adrp  xDest, Table
+  ///   add   xDest, xDest, :lo12:Table
+  ///   ldrsw xScratch, [xDest, xIndex, lsl #2]
+  ///   add   xDest, xDest, xScratch
+  InstructionListType createJumpTableDispatch(const JumpTableDispatch &Dispatch,
+                                              const MCSymbol *Table,
+                                              MCContext *Ctx) const override {
+    InstructionListType Insts =
+        materializeAddress(Table, Ctx, Dispatch.DestReg);
+    Insts.emplace_back(MCInstBuilder(AArch64::LDRSWroX)
+                           .addReg(Dispatch.ScratchReg)
+                           .addReg(Dispatch.DestReg)
+                           .addReg(Dispatch.IndexReg)
+                           .addImm(0)
+                           .addImm(1));
+    Insts.emplace_back(MCInstBuilder(AArch64::ADDXrs)
+                           .addReg(Dispatch.DestReg)
+                           .addReg(Dispatch.DestReg)
+                           .addReg(Dispatch.ScratchReg)
+                           .addImm(0));
+    return Insts;
+  }
+
   MCPhysReg getIndirectBranchReg(const MCInst &Inst) const override {
     if (Inst.getOpcode() != AArch64::BR)
       return getNoRegister();

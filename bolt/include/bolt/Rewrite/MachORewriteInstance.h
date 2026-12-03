@@ -41,6 +41,7 @@ namespace bolt {
 class BinaryContext;
 class BinaryFunction;
 class JITLinkLinker;
+class JumpTableBoundsAnalysis;
 namespace macho_hooks {
 struct ExitHookPlan;
 } // namespace macho_hooks
@@ -65,6 +66,9 @@ class MachORewriteInstance : public RewriteInstanceBase {
 
   /// The unwind information of the input and of the new code.
   MachOUnwindRewriter Unwind;
+
+  /// The jump tables that the functions use.
+  std::unique_ptr<JumpTableBoundsAnalysis> JumpTables;
 
   /// Functions without unwind information that are emitted only if code that
   /// is known to be code calls them.
@@ -175,14 +179,30 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// something else enters.
   DenseSet<const BinaryFunction *> findFunctionsWithUnreachedCode() const;
 
+  /// The kinds of entry into the inside of a function that
+  /// findFunctionsEnteredInside() counts.
+  enum class InsideEntries {
+    /// Every entry that the image shows.
+    All,
+    /// The entries that the control flow graph of the function can lack. Code
+    /// that the entries of a function do not lead to does not count as an
+    /// entry.
+    NotInGraph,
+  };
+
   /// Return the functions whose code in the input can be entered at another
   /// address than its start, as far as the image shows: a symbol, an exported
   /// symbol or an initializer of the image is inside it, code outside of it
   /// branches there, code forms an address inside it, an exception table of
   /// another function has a landing pad there, or it has code that its entry
-  /// does not lead to. BOLT expects that the original code of any other
-  /// function that is emitted does not run once its entry is redirected.
-  DenseSet<const BinaryFunction *> findFunctionsEnteredInside() const;
+  /// does not lead to. With InsideEntries::All, BOLT found no other entry into
+  /// the input code of a function that is not in the result, and expects that
+  /// this code does not run once the entry of the function is redirected. With
+  /// InsideEntries::NotInGraph, the result has the functions whose control flow
+  /// graph may lack an entry that the image shows: such a graph is not used to
+  /// confirm a jump table.
+  DenseSet<const BinaryFunction *>
+  findFunctionsEnteredInside(InsideEntries Entries) const;
 
   /// Skip functions if the unwind table of the output has no room to describe
   /// their new code. Reject an input whose header cannot describe the new code.

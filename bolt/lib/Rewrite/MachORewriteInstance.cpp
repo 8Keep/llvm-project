@@ -29,6 +29,7 @@
 #include "bolt/Passes/BinaryPasses.h"
 #include "bolt/Passes/EntryRedirect.h"
 #include "bolt/Passes/FarStubSafety.h"
+#include "bolt/Passes/JumpTableBoundsAnalysis.h"
 #include "bolt/Passes/MoveSafety.h"
 #include "bolt/Passes/PLTCall.h"
 #include "bolt/Profile/ProfileReaderBase.h"
@@ -62,6 +63,7 @@ extern cl::opt<bool> InstrumentationWaitForks;
 extern cl::opt<uint32_t> InstrumentationSleepTime;
 extern cl::opt<bool> InstrumentationNoCountersClear;
 extern cl::opt<std::string> InstrumentationBinpath;
+extern cl::opt<bolt::JumpTableSupportLevel> JumpTables;
 extern cl::opt<bool> KeepTmp;
 extern cl::opt<bool> Lite;
 extern cl::opt<bolt::FarStubSafety::IndirectTargets>
@@ -99,6 +101,16 @@ static cl::opt<bool> MachOKeepUUID(
     "macho-keep-uuid",
     cl::desc("keep the UUID of a Mach-O input file instead of giving the "
              "output a new one"),
+    cl::cat(BoltCategory));
+
+static cl::opt<bool> MachOStrictJumpTables(
+    "macho-strict-jump-tables",
+    cl::desc("use a jump table of a Mach-O input file only if the code "
+             "limits the index of its branch. Without the option, BOLT assumes "
+             "that a table without such a limit starts at its address and ends "
+             "where what follows cannot be an entry "
+             "or where another jump table starts, which holds for code "
+             "that a compiler generated"),
     cl::cat(BoltCategory));
 
 } // namespace opts
@@ -188,11 +200,15 @@ MachORewriteInstance::create(object::MachOObjectFile *InputFile,
 StringRef MachORewriteInstance::findOwnOptionOnCommandLine() {
   // Every option that only this rewriter reads. The order decides which
   // of several the caller names.
-  const cl::Option *const Options[] = {
-      &opts::MachOInstrumentationDumpFunction, &opts::MachOInstrumentPosixExit,
-      &opts::MachOInstrumentPartial,           &opts::MachOAllowSectionless,
-      &opts::MachOIndirectTargetsReadX16,      &opts::MachOKeepUUID,
-      &opts::MachONoUnwindFunctions,           &opts::MachOReuseUnwindEntries};
+  const cl::Option *const Options[] = {&opts::MachOInstrumentationDumpFunction,
+                                       &opts::MachOInstrumentPosixExit,
+                                       &opts::MachOInstrumentPartial,
+                                       &opts::MachOAllowSectionless,
+                                       &opts::MachOIndirectTargetsReadX16,
+                                       &opts::MachOKeepUUID,
+                                       &opts::MachONoUnwindFunctions,
+                                       &opts::MachOReuseUnwindEntries,
+                                       &opts::MachOStrictJumpTables};
   for (const cl::Option *Option : Options)
     if (Option->getNumOccurrences())
       return Option->ArgStr;
@@ -777,6 +793,16 @@ MCPhysReg MachORewriteInstance::getSystemCallNumberReg() const {
   return *Reg;
 }
 
+/// Return the reason that is reported to the user for a function that the jump
+/// table analysis rejects for \p Obstacle.
+static SkipReason getSkipReason(JumpTableBoundsAnalysis::Obstacle Obstacle) {
+  switch (Obstacle) {
+  case JumpTableBoundsAnalysis::Obstacle::UnknownTable:
+    return SkipReason::JumpTableNotAnalyzed;
+  }
+  llvm_unreachable("unknown obstacle");
+}
+
 Error MachORewriteInstance::disassembleFunctions() {
   const auto *FileBegin =
       reinterpret_cast<const uint8_t *>(InputFile->getData().data());
@@ -798,24 +824,6 @@ Error MachORewriteInstance::disassembleFunctions() {
     // that is emitted through the original entry of that function.
     if (!shouldDisassemble(Function))
       continue;
-
-    // A function with an indirect jump needs more than the compact
-    // description and ordinary control-flow graph.
-    const RawCodeHandler &Raw = BC->getRawCodeHandler();
-    bool HasUnknownJump = false;
-    for (uint64_t Off = 0; Off < Function.getSize(); Off += 4) {
-      const uint32_t Word =
-          support::endian::read32le(FunctionData->data() + Off);
-      const auto Info = Raw.classify(Word);
-      if (Info.Kind == RawCodeHandler::InstKind::IndirectBranch) {
-        HasUnknownJump = true;
-        break;
-      }
-    }
-    if (HasUnknownJump) {
-      skipFunction(Function, SkipReason::UnsupportedControlFlow);
-      continue;
-    }
 
     SmallVector<uint64_t, 16> ExceptionTableOffsets;
     if (!Unwind.isLSDASupported(Function, ExceptionTableOffsets)) {
@@ -849,6 +857,20 @@ Error MachORewriteInstance::disassembleFunctions() {
 
   BC->processInterproceduralReferences();
   BC->populateJumpTables();
+
+  // Find the jump tables.
+  JumpTableBoundsAnalysis::Policy JumpTablePolicy;
+  JumpTablePolicy.RequireIndexBound = opts::MachOStrictJumpTables;
+  JumpTables = std::make_unique<JumpTableBoundsAnalysis>(*BC, JumpTablePolicy);
+  std::vector<JumpTableBoundsAnalysis::Rejected> Rejected =
+      JumpTables->analyze();
+  // The tables are emitted with the code. They cannot be updated in place.
+  if (JumpTables->hasJumpTables() && opts::JumpTables == JTS_BASIC)
+    opts::JumpTables = JTS_MOVE;
+  for (const JumpTableBoundsAnalysis::Rejected &R : Rejected) {
+    BC->outs() << R.Explanation;
+    skipFunction(*R.Function, getSkipReason(R.Reason));
+  }
 
   postProcessEntryPoints();
 
@@ -902,6 +924,13 @@ Error MachORewriteInstance::postProcessFunctions() {
   if (opts::MachOReuseUnwindEntries)
     FunctionsWithUnreachedCode = findFunctionsWithUnreachedCode();
 
+  // The control flow graphs show whether the jump tables are what they were
+  // assumed to be. A graph has the entries of its function that BOLT found in
+  // the code that it disassembled: what it shows about the code of the input is
+  // not used for a function that other code can enter elsewhere.
+  JumpTables->verifyTables(
+      findFunctionsEnteredInside(InsideEntries::NotInGraph));
+
   // Without relocations, BOLT cannot find every destination of an indirect
   // branch and all the data that refers to the code. A function is emitted only
   // if its control flow is complete. Its original code stays in place for
@@ -910,8 +939,7 @@ Error MachORewriteInstance::postProcessFunctions() {
     BinaryFunction &Function = BFI.second;
     if (Function.isIgnored())
       continue;
-    if (!Function.isSimple() || !Function.hasCFG() ||
-        Function.hasUnknownControlFlow() || Function.hasJumpTables()) {
+    if (!Function.isSimple() || !Function.hasCFG()) {
       skipFunction(Function, SkipReason::UnsupportedControlFlow);
       continue;
     }
@@ -930,6 +958,11 @@ Error MachORewriteInstance::postProcessFunctions() {
       skipFunction(Function, SkipReason::PAuthWithInstructionAddress);
       continue;
     }
+
+    // Switch to the jump tables that are emitted with the function.
+    if (const std::optional<JumpTableBoundsAnalysis::Obstacle> Obstacle =
+            JumpTables->rewriteDispatches(Function))
+      skipFunction(Function, getSkipReason(*Obstacle));
   }
 
   // This uses the calls of the input, before calls are added below.
@@ -1843,6 +1876,8 @@ Error MachORewriteInstance::rewriteFile() {
 }
 
 void MachORewriteInstance::printStatistics() const {
+  JumpTables->printStatistics(BC->outs());
+
   uint64_t NumFunctions = 0;
   uint64_t CodeSize = 0;
   uint64_t NumEmitted = 0;

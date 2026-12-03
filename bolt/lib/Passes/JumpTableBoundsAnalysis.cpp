@@ -10,6 +10,8 @@
 #include "bolt/Core/BinaryBasicBlock.h"
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
+#include "bolt/Core/JumpTable.h"
+#include "bolt/Core/NoReturnAnalysis.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
@@ -21,10 +23,19 @@
 
 #define DEBUG_TYPE "bolt-jt-bounds"
 
+namespace opts {
+extern llvm::cl::opt<llvm::bolt::JumpTableSupportLevel> JumpTables;
+extern llvm::cl::opt<unsigned> Verbosity;
+} // namespace opts
+
 namespace llvm {
 namespace bolt {
 
 namespace {
+
+/// Name of the annotation that marks an instruction that sets a register to the
+/// address of a jump table. The value of the annotation is the address.
+constexpr StringLiteral TableAddressAnnotation("JumpTableAddress");
 
 /// A table without a known limit of its index is not read beyond this many
 /// entries.
@@ -238,6 +249,139 @@ public:
 
   bool getAddressSet(MCPhysReg &Reg, uint64_t &Address) const override {
     return Function.getAddressSet(BC, Index, Reg, Address);
+  }
+};
+
+namespace {
+
+/// Return true if \p Inst, which \p PrevInst precedes in its basic block, was
+/// found to set \p Reg to the address \p Address of a jump table.
+bool getAnnotatedAddress(const BinaryContext &BC, const MCInst *PrevInst,
+                         const MCInst &Inst, MCPhysReg &Reg,
+                         uint64_t &Address) {
+  ErrorOr<const uint64_t &> Value =
+      BC.MIB->tryGetAnnotationAs<uint64_t>(Inst, TableAddressAnnotation);
+  if (!Value)
+    return false;
+  // The instruction is either complete or adds to a page address, which has
+  // to be set right before it.
+  if (!BC.MIB->isADR(Inst) && !(BC.MIB->isAddXri(Inst) && PrevInst &&
+                                BC.MIB->matchAdrpAddPair(*PrevInst, Inst)))
+    return false;
+  Reg = Inst.getOperand(0).getReg();
+  Address = *Value;
+  return true;
+}
+
+} // anonymous namespace
+
+/// A path through the control flow graph of a function.
+class JumpTableBoundsAnalysis::CFGPath final : public InstructionPath {
+  const BinaryContext &BC;
+  const BinaryBasicBlock *BB;
+  BinaryBasicBlock::const_iterator It;
+  /// The conditional branch of the current block that is taken on the path.
+  const MCInst *TakenBranch{nullptr};
+
+  /// Go to the previous instruction of the block.
+  bool moveInBlock() {
+    while (It != BB->begin()) {
+      --It;
+      if (!BC.MIB->isPseudo(*It))
+        return true;
+    }
+    return false;
+  }
+
+  /// Go to the last instruction of \p Pred, a block that precedes the current
+  /// one, or of the only block from which execution continues to \p Pred if
+  /// it has no instructions.
+  bool moveToPredecessor(const BinaryBasicBlock *Pred) {
+    for (;;) {
+      // Determine which way a conditional branch of the block goes on the path.
+      const MCSymbol *TBB = nullptr;
+      const MCSymbol *FBB = nullptr;
+      MCInst *CondBranch = nullptr;
+      MCInst *UncondBranch = nullptr;
+      TakenBranch = nullptr;
+      if (const_cast<BinaryBasicBlock *>(Pred)->analyzeBranch(
+              TBB, FBB, CondBranch, UncondBranch) &&
+          CondBranch) {
+        if (Pred->succ_size() != 2)
+          return false;
+        const bool IsTaken = TBB == BB->getLabel();
+        const bool IsNotTaken = Pred->getConditionalSuccessor(false) == BB;
+        if (IsTaken == IsNotTaken)
+          return false;
+        if (IsTaken)
+          TakenBranch = CondBranch;
+      }
+      BB = Pred;
+      It = BB->end();
+      if (moveInBlock())
+        return true;
+      if (!hasKnownPredecessors() || BB->pred_size() != 1)
+        return false;
+      Pred = *BB->pred_begin();
+    }
+  }
+
+  /// Return true if the current block is entered from its predecessors in the
+  /// control flow graph only.
+  bool hasKnownPredecessors() const {
+    return !BB->isEntryPoint() && !BB->isLandingPad() && !BB->pred_empty();
+  }
+
+  /// Return true if the current instruction is the first one of its block.
+  bool isFirstInBlock() const {
+    for (BinaryBasicBlock::const_iterator Prev = It; Prev != BB->begin();)
+      if (!BC.MIB->isPseudo(*--Prev))
+        return false;
+    return true;
+  }
+
+public:
+  /// Start at the instruction \p It of block \p BB.
+  CFGPath(const BinaryContext &BC, const BinaryBasicBlock &BB,
+          BinaryBasicBlock::const_iterator It)
+      : BC(BC), BB(&BB), It(It) {}
+
+  bool moveToPrevious() override {
+    if (moveInBlock())
+      return true;
+    // Continue at the end of the block that precedes this one if there is
+    // one such block and no other way to enter this one.
+    return hasKnownPredecessors() && BB->pred_size() == 1 &&
+           moveToPredecessor(*BB->pred_begin());
+  }
+
+  bool fork(
+      SmallVectorImpl<std::unique_ptr<InstructionPath>> &Paths) const override {
+    if (!isFirstInBlock() || !hasKnownPredecessors())
+      return false;
+    for (const BinaryBasicBlock *Pred : BB->predecessors()) {
+      auto Path = std::make_unique<CFGPath>(BC, *BB, It);
+      if (!Path->moveToPredecessor(Pred))
+        return false;
+      Paths.push_back(std::move(Path));
+    }
+    return true;
+  }
+
+  const MCInst &getInstruction() const override { return *It; }
+
+  bool isBranchTaken() const override { return &*It == TakenBranch; }
+
+  bool getAddressSet(MCPhysReg &Reg, uint64_t &Address) const override {
+    const MCInst *PrevInst = nullptr;
+    for (BinaryBasicBlock::const_iterator Prev = It; Prev != BB->begin();) {
+      --Prev;
+      if (BC.MIB->isPseudo(*Prev))
+        continue;
+      PrevInst = &*Prev;
+      break;
+    }
+    return getAnnotatedAddress(BC, PrevInst, *It, Reg, Address);
   }
 };
 
@@ -710,10 +854,97 @@ void JumpTableBoundsAnalysis::readTable(FoundSite &Found) const {
 }
 
 void JumpTableBoundsAnalysis::recordBranch(const FoundSite &Found) {
-  // Nothing is known of a table that could not be read.
-  Branches[Found.S.BranchAddress] = {Found.Problem ? std::vector<uint64_t>()
-                                                   : Found.S.Targets,
-                                     !Found.S.EndedByTable};
+  Branches[Found.S.BranchAddress] = {Found.Function, Found.S.Targets,
+                                     ThePolicy.RequireIndexBound
+                                         ? Found.S.IsSizeFromBound
+                                         : !Found.S.EndedByTable};
+}
+
+bool JumpTableBoundsAnalysis::registerTables(
+    BinaryFunction &Function, MutableArrayRef<FoundSite> FunctionSites,
+    std::string &Explanation) {
+  auto getInstruction = [&](uint64_t Address) {
+    return Function.getInstructionAtOffset(Address - Function.getAddress());
+  };
+
+  for (FoundSite &Found : FunctionSites) {
+    if (Found.Problem)
+      continue;
+    // Check that the function has the branch, with its register, and an
+    // instruction at each offset where an instruction that sets the address of
+    // the table was decoded here, that no registered jump table covers the
+    // address of the table, and that an object of the input at that address, if
+    // its size is known, is not smaller than the table.
+    const Site &S = Found.S;
+    const MCInst *Branch = getInstruction(S.BranchAddress);
+    bool IsExpected =
+        Branch && BC.MIB->getIndirectBranchReg(*Branch) == S.Dispatch.DestReg &&
+        !BC.getJumpTableContainingAddress(S.TableAddress);
+    for (const uint64_t Address : Found.TableAddressSetters)
+      IsExpected &= getInstruction(Address) != nullptr;
+    const BinaryData *Object = BC.getBinaryDataAtAddress(S.TableAddress);
+    IsExpected &= !Object || !Object->getSize() ||
+                  Object->getSize() >= S.Targets.size() * S.Dispatch.EntrySize;
+    if (!IsExpected)
+      Found.Problem =
+          "the table does not match what is known about the function";
+  }
+
+  bool IsFailed = false;
+  raw_string_ostream ExplanationOS(Explanation);
+  for (const FoundSite &Found : FunctionSites) {
+    if (!Found.Problem)
+      continue;
+    IsFailed = true;
+    if (opts::Verbosity >= 1)
+      ExplanationOS
+          << "BOLT-INFO: cannot analyze the jump table of the branch at 0x"
+          << Twine::utohexstr(Found.S.BranchAddress) << " in " << Function
+          << ": " << Found.Problem << '\n';
+  }
+  if (IsFailed)
+    return false;
+
+  for (FoundSite &Found : FunctionSites) {
+    Site &S = Found.S;
+    BC.getOrCreateJumpTable(Function, S.TableAddress, JumpTable::JTT_PIC);
+    JumpTable *JT = BC.getJumpTableContainingAddress(S.TableAddress);
+    assert(JT && JT->getAddress() == S.TableAddress &&
+           "jump table expected at the address");
+    // A symbol of the input at the address of the table keeps its address:
+    // the table that is emitted has a label of its own.
+    JT->Labels[0] = BC.Ctx->createNamedTempSymbol("JUMP_TABLE");
+    // The new table has entries of 4 bytes, whatever the size of the
+    // entries of the input is.
+    JT->EntrySize = S.Dispatch.EntrySize;
+    JT->OutputEntrySize = BC.getJumpTableEntrySize(JumpTable::JTT_PIC);
+    for (const uint64_t Target : S.Targets)
+      JT->Entries.push_back(Function.registerBranch(S.BranchAddress, Target));
+    BC.MIB->setJumpTable(*getInstruction(S.BranchAddress), S.TableAddress,
+                         S.Dispatch.IndexReg);
+
+    for (const uint64_t Address : Found.TableAddressSetters) {
+      MCInst *Inst = getInstruction(Address);
+      if (!BC.MIB->hasAnnotation(*Inst, TableAddressAnnotation))
+        BC.MIB->addAnnotation(*Inst, TableAddressAnnotation, S.TableAddress);
+    }
+
+    LLVM_DEBUG({
+      dbgs() << "BOLT-DEBUG: jump table at 0x"
+             << Twine::utohexstr(S.TableAddress) << " with " << S.Targets.size()
+             << " entries of " << S.Dispatch.EntrySize << " bytes"
+             << (S.IsSizeFromBound ? " (limit of the index)" : "")
+             << " for the branch at 0x" << Twine::utohexstr(S.BranchAddress)
+             << " in " << Function << '\n';
+      if (S.EndedByTable)
+        dbgs() << "BOLT-DEBUG: the jump table at 0x"
+               << Twine::utohexstr(S.TableAddress)
+               << " ends where the one at 0x"
+               << Twine::utohexstr(*S.EndedByTable) << " starts\n";
+    });
+    Sites[&Function].push_back(std::move(S));
+  }
+  return true;
 }
 
 JumpTableBoundsAnalysis::SiteAddressKind
@@ -758,9 +989,20 @@ JumpTableBoundsAnalysis::findSiteTableAddress(const DecodedFunction &Function,
   return SiteAddressKind::Unknown;
 }
 
-void JumpTableBoundsAnalysis::analyze() {
+std::vector<JumpTableBoundsAnalysis::Rejected>
+JumpTableBoundsAnalysis::analyze() {
+  std::vector<Rejected> RejectedFunctions;
+  // Without jump tables, a function that has an indirect branch is handled
+  // like any function with unknown control flow.
+  if (opts::JumpTables == JTS_NONE)
+    return RejectedFunctions;
+
   const CodeEvidence &Evidence = BC.getCodeEvidence();
   const RawCodeHandler &RawCode = BC.getRawCodeHandler();
+  auto reject = [&](BinaryFunction &Function, Obstacle Reason,
+                    std::string Explanation = std::string()) {
+    RejectedFunctions.push_back({&Function, Reason, std::move(Explanation)});
+  };
 
   CalleeSavedRegs.resize(BC.MRI->getNumRegs());
   BC.MIB->getCalleeSavedRegs(CalleeSavedRegs);
@@ -777,6 +1019,8 @@ void JumpTableBoundsAnalysis::analyze() {
     const bool IsKnownCode = Evidence.isKnownCode(Function.getAddress());
     if (!IsEmitted && !IsKnownCode)
       continue;
+    if (IsKnownCode)
+      CodeFunctions.insert(&Function);
 
     ErrorOr<ArrayRef<uint8_t>> Data = Function.getData();
     if (!Data || Function.getSize() % 4)
@@ -818,6 +1062,13 @@ void JumpTableBoundsAnalysis::analyze() {
         Found.Problem = "the address of the table is not known";
 
       if (!Found.Problem) {
+        const auto SettersIt = Decoded.AddressSetters.find(S.Dispatch.TableReg);
+        if (SettersIt != Decoded.AddressSetters.end())
+          for (const auto &[SetterIndex, SetterAddress] : SettersIt->second)
+            if (SetterAddress == S.TableAddress)
+              Found.TableAddressSetters.push_back(
+                  Decoded.getAddress(SetterIndex));
+
         LinearPath Path(BC, Decoded, Index);
         Found.Bound = findIndexBound(Path, S.Dispatch.IndexReg);
         LLVM_DEBUG({
@@ -837,13 +1088,14 @@ void JumpTableBoundsAnalysis::analyze() {
   // refers to the inside of a jump table, so an address that a function sets
   // in the table register of a branch is not inside the table of another
   // branch. The addresses are what the instructions of the functions
-  // suggest.
+  // suggest. verifyTables() checks them again.
   for (FoundSite &Found : FoundSites) {
     if (Found.Problem)
       continue;
     const uint64_t TableAddress = Found.S.TableAddress;
     ++NumTableUsers[TableAddress];
     TableAddresses.push_back(TableAddress);
+    TableUsers[TableAddress] = Found.Function;
   }
   llvm::sort(TableAddresses);
   TableAddresses.erase(llvm::unique(TableAddresses), TableAddresses.end());
@@ -861,17 +1113,454 @@ void JumpTableBoundsAnalysis::analyze() {
     recordBranch(Found);
     TableBaseSetters.insert(Found.S.Address);
   }
+
+  // A function can be emitted only if all of its jump tables are known. The
+  // branches of a function follow each other in the list.
+  for (size_t Begin = 0, End; Begin < FoundSites.size(); Begin = End) {
+    BinaryFunction &Function = *FoundSites[Begin].Function;
+    End = Begin + 1;
+    while (End < FoundSites.size() && FoundSites[End].Function == &Function)
+      ++End;
+    const MutableArrayRef<FoundSite> FunctionSites =
+        MutableArrayRef<FoundSite>(FoundSites).slice(Begin, End - Begin);
+    // Nothing is registered with a function that is skipped.
+    if (!FunctionSites.front().IsEmitted)
+      continue;
+    std::string Explanation;
+    if (!registerTables(Function, FunctionSites, Explanation)) {
+      reject(Function, Obstacle::UnknownTable, std::move(Explanation));
+      continue;
+    }
+  }
+
+  return RejectedFunctions;
+}
+
+JumpTableBoundsAnalysis::AddressState
+JumpTableBoundsAnalysis::getAddressStateAfter(const BinaryBasicBlock &BB,
+                                              AddressState State, MCPhysReg Reg,
+                                              const MCInst *Until) const {
+  const MCInst *PrevInst = nullptr;
+  for (const MCInst &Inst : BB) {
+    if (&Inst == Until)
+      break;
+    if (BC.MIB->isPseudo(Inst))
+      continue;
+    MCPhysReg SetReg;
+    uint64_t Address;
+    if (getAnnotatedAddress(BC, PrevInst, Inst, SetReg, Address) &&
+        SetReg == Reg)
+      State = {AddressState::Known, Address};
+    else if (writesRegister(Inst, Reg))
+      State = {AddressState::Unknown, 0};
+    PrevInst = &Inst;
+  }
+  return State;
+}
+
+bool JumpTableBoundsAnalysis::isTableAddressKnownAt(
+    const BinaryFunction &Function, const Site &S,
+    const BinaryBasicBlock &SiteBB, const MCInst &SiteInst,
+    AddressStateCache &Cache) const {
+  // Find what is known about the register at the start of every block: the
+  // block is not reached, the register has the address of a table on every path
+  // to the block, or it can have another value.
+  const MCPhysReg Reg = S.Dispatch.TableReg;
+  const auto [Entry, IsNew] = Cache.try_emplace(Reg);
+  AddressStateMap &States = Entry->second;
+  if (IsNew) {
+    std::vector<const BinaryBasicBlock *> Worklist;
+    for (const BinaryBasicBlock &BB : Function) {
+      // The register can have any value where the function is entered.
+      if (BB.isEntryPoint() || BB.isLandingPad() || BB.pred_empty()) {
+        States[&BB] = {AddressState::Unknown, 0};
+        Worklist.push_back(&BB);
+      }
+    }
+    while (!Worklist.empty()) {
+      const BinaryBasicBlock *BB = Worklist.back();
+      Worklist.pop_back();
+      const AddressState Out =
+          getAddressStateAfter(*BB, States[BB], Reg, nullptr);
+      for (const BinaryBasicBlock *Succ : BB->successors()) {
+        AddressState &In = States[Succ];
+        AddressState NewIn = Out;
+        if (In.Kind != AddressState::Unreached &&
+            (In.Kind != Out.Kind || In.Address != Out.Address))
+          NewIn = {AddressState::Unknown, 0};
+        if (NewIn.Kind == In.Kind && NewIn.Address == In.Address)
+          continue;
+        In = NewIn;
+        Worklist.push_back(Succ);
+      }
+    }
+  }
+  const AddressState State =
+      getAddressStateAfter(SiteBB, States.lookup(&SiteBB), Reg, &SiteInst);
+  return State.Kind == AddressState::Known && State.Address == S.TableAddress;
+}
+
+bool JumpTableBoundsAnalysis::locateDispatch(
+    BinaryBasicBlock &BB, const Site &S,
+    std::vector<BinaryBasicBlock::iterator> &Insts,
+    unsigned &FirstIndex) const {
+  for (BinaryBasicBlock::iterator II = BB.begin(); II != BB.end(); ++II)
+    if (!BC.MIB->isPseudo(*II))
+      Insts.push_back(II);
+  if (Insts.size() < 4)
+    return false;
+
+  // The instructions have to be in the block of the branch: then they are
+  // always executed together.
+  const MCPlusBuilder::JumpTableDispatch &Dispatch = S.Dispatch;
+  for (unsigned Index = Insts.size() - 1, Gap = 0;
+       Index >= 3 && Gap <= MaxDispatchGap; --Index, ++Gap) {
+    MCPlusBuilder::JumpTableDispatch Matched;
+    if (BC.MIB->matchJumpTableDispatch(*Insts[Index - 3], *Insts[Index - 2],
+                                       *Insts[Index - 1], Matched)) {
+      FirstIndex = Index - 3;
+      return Matched.DestReg == Dispatch.DestReg &&
+             Matched.ScratchReg == Dispatch.ScratchReg &&
+             Matched.TableReg == Dispatch.TableReg &&
+             Matched.IndexReg == Dispatch.IndexReg &&
+             Matched.EntrySize == Dispatch.EntrySize;
+    }
+    const MCInst &Inst = *Insts[Index - 1];
+    if (BC.MIB->isTerminator(Inst) || BC.MIB->isBranch(Inst) ||
+        BC.MIB->isCall(Inst) || writesRegister(Inst, Dispatch.DestReg) ||
+        readsRegister(Inst, Dispatch.DestReg) ||
+        readsRegister(Inst, Dispatch.ScratchReg))
+      return false;
+  }
+  return false;
+}
+
+bool JumpTableBoundsAnalysis::isTableAddressProven(
+    const BinaryFunction &Function, const Site &S, const BinaryBasicBlock &BB,
+    BinaryBasicBlock::const_iterator First, AddressStateCache &Cache) const {
+  // The register is set on the only path to the branch, or on all paths.
+  CFGPath Path(BC, BB, First);
+  uint64_t Address = 0;
+  switch (findTableAddress(Path, S.Dispatch.TableReg, Address)) {
+  case TableAddressKind::Unknown:
+    return false;
+  case TableAddressKind::Known:
+    return Address == S.TableAddress;
+  case TableAddressKind::NotOnPath:
+    return isTableAddressKnownAt(Function, S, BB, *First, Cache);
+  }
+  llvm_unreachable("unexpected kind of a table address");
+}
+
+void JumpTableBoundsAnalysis::checkFunction(BinaryFunction &Function,
+                                            FunctionCheck &Check) {
+  const std::vector<Site> &FunctionSites = Sites.find(&Function)->second;
+  auto fail = [&](const Site &S, const char *Problem) {
+    if (Check.Problem)
+      return;
+    Check.Problem = Problem;
+    Check.ProblemAddress = S.BranchAddress;
+  };
+  AddressStateCache AddressStates;
+  // The blocks that the entries of the function lead to.
+  const NoReturnAnalysis::ReachedBlocksTy Reached =
+      BC.getNoReturnAnalysis().findReachedBlocks(Function);
+
+  for (BinaryBasicBlock &BB : Function) {
+    MCInst *Branch = BB.getLastNonPseudoInstr();
+    const uint64_t TableAddress = Branch ? BC.MIB->getJumpTable(*Branch) : 0;
+    if (!TableAddress)
+      continue;
+    const Site *S = nullptr;
+    for (const Site &FunctionSite : FunctionSites)
+      if (FunctionSite.TableAddress == TableAddress)
+        S = &FunctionSite;
+    const JumpTable *JT = Function.getJumpTable(*Branch);
+    if (!S || !JT) {
+      Check.Problem = "unexpected jump table";
+      break;
+    }
+
+    // Find the instructions that compute the destination.
+    std::vector<BinaryBasicBlock::iterator> Insts;
+    unsigned FirstIndex = 0;
+    if (!locateDispatch(BB, *S, Insts, FirstIndex)) {
+      fail(*S, "the instructions of the branch are not in one block");
+      continue;
+    }
+    const MCPlusBuilder::JumpTableDispatch &Dispatch = S->Dispatch;
+    const BinaryBasicBlock::iterator First = Insts[FirstIndex];
+
+    // The checks below cover the paths to the branch that the graph has. If no
+    // entry of the function leads to the branch, or only a path that continues
+    // after a call that does not return, the code gets there on a path that the
+    // graph does not have, with values that are not known here.
+    const auto ReachedBB = Reached.find(&BB);
+    if (ReachedBB == Reached.end() || ReachedBB->second) {
+      fail(*S, "the entries of the function do not lead to the branch");
+      continue;
+    }
+
+    if (!isTableAddressProven(Function, *S, BB, First, AddressStates)) {
+      fail(*S, "the address of the table is not known on all paths");
+      continue;
+    }
+
+    // If the number of entries was taken from the limit of the index, the
+    // limit has to hold on all paths. If it was not, the code does not
+    // compare the index with a higher number of entries.
+    CFGPath Path(BC, BB, First);
+    const IndexBound Bound = findIndexBound(Path, Dispatch.IndexReg);
+    if (S->IsSizeFromBound &&
+        (!Bound.Value || Bound.Value > S->Targets.size())) {
+      fail(*S, "the limit of the index does not hold on all paths");
+      continue;
+    }
+    if (!S->IsSizeFromBound && Bound.Compared > S->Targets.size()) {
+      fail(*S, "the table ends before the limit of its index");
+      continue;
+    }
+    // Without a limit of the index, the table is assumed to start at its
+    // address and to end where what follows cannot be an entry or where another
+    // table starts. The compiler generates no code that uses an entry before a
+    // table or after such an end; code from an assembly source can. On request,
+    // no such table is used.
+    if (ThePolicy.RequireIndexBound && !S->IsSizeFromBound) {
+      fail(*S, "the size of the table is not known");
+      continue;
+    }
+
+    JumpTableBoundsAnalysis::Dispatch D;
+    D.BB = &BB;
+    for (unsigned I = 0; I < 3; ++I)
+      D.Positions[I] = Insts[FirstIndex + I] - BB.begin();
+    D.S = S;
+    D.Table = JT->getFirstLabel();
+    D.IsScratchRegWritten = false;
+    for (unsigned Index = FirstIndex + 3; Index + 1 < Insts.size(); ++Index)
+      D.IsScratchRegWritten |=
+          definesRegister(*Insts[Index], Dispatch.ScratchReg);
+    Check.Dispatches.push_back(D);
+  }
+
+  if (!Check.Problem && Check.Dispatches.size() != FunctionSites.size())
+    Check.Problem = "the branch was not found";
+
+  Check.IsProven = !Check.Problem;
+  for (BinaryBasicBlock &BB : Function)
+    for (MCInst &Inst : BB)
+      BC.MIB->removeAnnotation(Inst, TableAddressAnnotation);
+}
+
+bool JumpTableBoundsAnalysis::confirmsInputCode(
+    const BinaryFunction *Function) const {
+  const auto Check = Checks.find(Function);
+  return Check != Checks.end() && Check->second.IsProven &&
+         !Check->second.IsEnteredInside;
+}
+
+void JumpTableBoundsAnalysis::verifyTables(
+    const DenseSet<const BinaryFunction *> &EnteredInside) {
+  assert(!AreTablesVerified && "the jump tables are verified once");
+  AreTablesVerified = true;
+
+  // The tables of a function are known if its control flow graph confirms what
+  // analyze() assumed about them. Functions are processed in address order.
+  std::vector<BinaryFunction *> Functions;
+  for (const auto &FunctionSites : Sites)
+    Functions.push_back(FunctionSites.first);
+  llvm::sort(Functions, [](const BinaryFunction *A, const BinaryFunction *B) {
+    return A->getAddress() < B->getAddress();
+  });
+  for (BinaryFunction *Function : Functions) {
+    FunctionCheck &Check = Checks[Function];
+    if (!Function->isSimple() || !Function->hasCFG())
+      Check.Problem = "the function has no control flow graph";
+    else
+      checkFunction(*Function, Check);
+    Check.IsEnteredInside = EnteredInside.count(Function);
+  }
+
+  // A table that ends where another table starts relies on the address of the
+  // other table. The compiler does not generate code that refers to the inside
+  // of a jump table, so for its code the address that a function sets for a
+  // branch is the start of a table. Use it only if the function that uses the
+  // other table is known to be code and its control flow graph confirms what
+  // analyze() assumed about its tables. A function without a check of its graph
+  // confirms nothing: what analyze() found for it assumes the simplest flow of
+  // control. Neither does a function whose code can be entered at an address
+  // that is not an entry of its graph: the check covered the paths to the
+  // branch that the graph has, and the code of the input has another one. Code
+  // that was not generated by a compiler can refer to the inside of a table,
+  // for example in instructions that are never executed, and such a function
+  // passes these checks. If the caller requested only tables with a limit of
+  // the index, no such table gets here. A function that fails this check no
+  // longer confirms the tables that it uses, which can make other functions
+  // fail: repeat until nothing changes.
+  bool Changed = true;
+  while (Changed) {
+    Changed = false;
+    for (BinaryFunction *Function : Functions) {
+      const auto Check = Checks.find(Function);
+      if (Check->second.Problem)
+        continue;
+      for (const Site &S : Sites[Function]) {
+        if (!S.EndedByTable)
+          continue;
+        BinaryFunction *User = TableUsers.lookup(*S.EndedByTable);
+        if (confirmsInputCode(User) && CodeFunctions.count(User))
+          continue;
+        Check->second.Problem = "the size of the table is not known";
+        Check->second.ProblemAddress = S.BranchAddress;
+        Check->second.IsProven = false;
+        Changed = true;
+        break;
+      }
+    }
+  }
 }
 
 bool JumpTableBoundsAnalysis::getBranchTargets(
     uint64_t Address, ArrayRef<uint64_t> &Targets) const {
+  assert(AreTablesVerified && "the jump tables have to be verified");
   const auto Branch = Branches.find(Address);
   if (Branch == Branches.end())
     return false;
+  // Only the control flow graph of the function confirms its tables, and
+  // only if it has every entry of the code that the branch is in.
   const BranchInfo &Info = Branch->second;
-  Targets =
-      Info.HasOwnEnd ? ArrayRef<uint64_t>(Info.Targets) : ArrayRef<uint64_t>();
+  const bool IsKnown = Info.HasOwnEnd && confirmsInputCode(Info.Function);
+  Targets = IsKnown ? ArrayRef<uint64_t>(Info.Targets) : ArrayRef<uint64_t>();
   return true;
+}
+
+std::optional<JumpTableBoundsAnalysis::Obstacle>
+JumpTableBoundsAnalysis::rewriteDispatches(BinaryFunction &Function) {
+  assert(AreTablesVerified && "the jump tables have to be verified");
+  const auto CheckIt = Checks.find(&Function);
+  if (CheckIt == Checks.end())
+    return std::nullopt;
+  FunctionCheck &Check = CheckIt->second;
+
+  if (Check.Problem) {
+    if (opts::Verbosity >= 1) {
+      BC.outs() << "BOLT-INFO: cannot use the jump table of the branch";
+      if (Check.ProblemAddress)
+        BC.outs() << " at 0x" << Twine::utohexstr(Check.ProblemAddress);
+      BC.outs() << " in " << Function << ": " << Check.Problem << '\n';
+    }
+    return Obstacle::UnknownTable;
+  }
+
+  // The new instructions leave other values in the two registers that the
+  // original ones use to compute the destination: the scratch register gets
+  // an entry of the new table, and the destination register the new address
+  // of the destination. Code that is executed after the branch can read
+  // them, so both get the values that the code of the input gives them. An
+  // instruction before the branch can give the scratch register a new
+  // value.
+  struct Exact {
+    bool Scratch;
+    bool Dest;
+  };
+  std::vector<Exact> Exacts;
+  for (const Dispatch &D : Check.Dispatches)
+    Exacts.push_back({!D.IsScratchRegWritten, true});
+
+  // The blocks that the branches go to, with their addresses in the input.
+  std::vector<std::vector<std::pair<BinaryBasicBlock *, uint64_t>>>
+      Destinations;
+  for (const Dispatch &D : Check.Dispatches) {
+    Destinations.emplace_back();
+    std::vector<uint64_t> Targets(D.S->Targets);
+    llvm::sort(Targets);
+    Targets.erase(std::unique(Targets.begin(), Targets.end()), Targets.end());
+    for (const uint64_t Target : Targets) {
+      BinaryBasicBlock *TargetBB =
+          Function.getBasicBlockAtOffset(Target - Function.getAddress());
+      if (!TargetBB || !D.BB->isSuccessor(TargetBB)) {
+        Destinations.back().clear();
+        break;
+      }
+      Destinations.back().emplace_back(TargetBB, Target);
+    }
+    if (Destinations.back().size() != D.BB->succ_size()) {
+      if (opts::Verbosity >= 1)
+        BC.outs() << "BOLT-INFO: cannot use the jump table of the branch at 0x"
+                  << Twine::utohexstr(D.S->BranchAddress) << " in " << Function
+                  << ": the blocks that the branch goes to do not match the "
+                  << "table\n";
+      return Obstacle::UnknownTable;
+    }
+  }
+
+  // Take the destination from the table that is emitted with the function:
+  // the table of the input is for the original code.
+  const MCSymbol *InputAddresses = nullptr;
+  for (const auto &[D, E, DispatchDestinations] :
+       llvm::zip(Check.Dispatches, Exacts, Destinations)) {
+    const MCPlusBuilder::JumpTableDispatch &Dispatch = D.S->Dispatch;
+    BinaryBasicBlock &BB = *D.BB;
+    const InstructionListType NewInsts =
+        BC.MIB->createJumpTableDispatch(Dispatch, D.Table, BC.Ctx.get());
+    if (!E.Scratch) {
+      BB.replaceInstruction(BB.begin() + D.Positions[2], NewInsts);
+      BB.eraseInstruction(BB.begin() + D.Positions[1]);
+      BB.eraseInstruction(BB.begin() + D.Positions[0]);
+    } else {
+      // The instruction of the input that loads the entry of the table of
+      // the input follows the new instructions: nothing has changed the
+      // registers that it reads.
+      BB.eraseInstruction(BB.begin() + D.Positions[2]);
+      BB.replaceInstruction(BB.begin() + D.Positions[0], NewInsts);
+    }
+    if (E.Dest) {
+      // The destination register has the address of the destination in the
+      // input: set it on every path from the branch to a destination.
+      if (!InputAddresses)
+        InputAddresses = BC.registerNameAtAddress("__BOLT_abs_zero", 0, 0, 0);
+      for (const auto &[TargetBB, InputAddress] : DispatchDestinations) {
+        BinaryBasicBlock *EdgeBB = Function.splitEdge(&BB, TargetBB);
+        InstructionListType SetAddress = BC.MIB->materializeAddress(
+            InputAddresses, BC.Ctx.get(), Dispatch.DestReg, InputAddress);
+        // In terms of the input, the new block is the start of the
+        // destination: a profile has the edge from the branch to it as the
+        // edge from the branch to the destination.
+        const uint32_t Offset = InputAddress - Function.getAddress();
+        EdgeBB->setOffset(Offset);
+        BC.MIB->setOffset(SetAddress.back(), Offset);
+        EdgeBB->addInstructions(SetAddress);
+      }
+    }
+    if (E.Scratch || E.Dest) {
+      if (opts::Verbosity >= 1) {
+        BC.outs() << "BOLT-INFO: the jump table branch at 0x"
+                  << Twine::utohexstr(D.S->BranchAddress) << " in " << Function
+                  << " leaves the value of the input in ";
+        if (E.Scratch)
+          BC.outs() << BC.MRI->getName(Dispatch.ScratchReg);
+        if (E.Scratch && E.Dest)
+          BC.outs() << " and ";
+        if (E.Dest)
+          BC.outs() << BC.MRI->getName(Dispatch.DestReg);
+        BC.outs() << '\n';
+      }
+    }
+    if (D.S->IsSizeFromBound)
+      ++Stats.NumSizedByBound;
+  }
+  ++Stats.NumFunctions;
+  Stats.NumTables += Check.Dispatches.size();
+  return std::nullopt;
+}
+
+void JumpTableBoundsAnalysis::printStatistics(raw_ostream &OS) const {
+  if (!Stats.NumTables)
+    return;
+  OS << "BOLT-INFO: " << Stats.NumTables << " jump tables in "
+     << Stats.NumFunctions << " functions were analyzed, the limit of the "
+     << "index gives the number of entries of " << Stats.NumSizedByBound
+     << " of them\n";
 }
 
 } // namespace bolt

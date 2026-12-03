@@ -19,6 +19,7 @@
 #include "bolt/Core/BinaryFunction.h"
 #include "bolt/Core/NoReturnAnalysis.h"
 #include "bolt/Core/RawCodeHandler.h"
+#include "bolt/Passes/JumpTableBoundsAnalysis.h"
 #include "bolt/Rewrite/MachORewriteInstance.h"
 #include "bolt/RuntimeLibs/InstrumentationRuntimeLibrary.h"
 #include "llvm/Object/MachO.h"
@@ -131,7 +132,7 @@ static bool hasFunctionStarts(const object::MachOObjectFile &File) {
 }
 
 DenseSet<const BinaryFunction *>
-MachORewriteInstance::findFunctionsEnteredInside() const {
+MachORewriteInstance::findFunctionsEnteredInside(InsideEntries Entries) const {
   DenseSet<const BinaryFunction *> Functions;
   auto addAll = [&]() {
     for (const auto &BFI : BC->getBinaryFunctions())
@@ -230,11 +231,14 @@ MachORewriteInstance::findFunctionsEnteredInside() const {
       // An address that the code forms: that of an instruction that has
       // it, that of an instruction that has its page and the addition
       // that follows it and replaces its register, and all of the page of
-      // any other such instruction.
+      // any other such instruction. The address that the entries of a jump
+      // table of the function itself are relative to is not one that code
+      // is entered at.
       if (const std::optional<RawCodeHandler::AddressInfo> Set =
               RawCode.matchAddress(Word, PC)) {
         if (!Set->isPage()) {
-          addAddress(Set->Value);
+          if (!JumpTables->isTableBase(PC) || !isInFunctionOf(PC, Set->Value))
+            addAddress(Set->Value);
           continue;
         }
         const std::optional<RawCodeHandler::AddImmediate> Add =
@@ -245,7 +249,8 @@ MachORewriteInstance::findFunctionsEnteredInside() const {
         if (Add && Add->Rn == Set->Reg) {
           const uint64_t Address = Set->Value + Add->Imm;
           if (!Add->IsShifted && Add->Rd == Set->Reg) {
-            addAddress(Address);
+            if (!JumpTables->isTableBase(PC) || !isInFunctionOf(PC, Address))
+              addAddress(Address);
             continue;
           }
           // The page of an address that is computed from this one.
@@ -308,7 +313,8 @@ MachORewriteInstance::findFunctionsEnteredInside() const {
     const BinaryFunction &Function = BFI.second;
     if (Function.isMultiEntry() ||
         FunctionsWithInteriorPointers.count(&Function) ||
-        FunctionsWithUnreachedCode.count(&Function)) {
+        (Entries == InsideEntries::All &&
+         FunctionsWithUnreachedCode.count(&Function))) {
       Functions.insert(&Function);
       continue;
     }
@@ -469,7 +475,7 @@ Error MachORewriteInstance::limitUnwindInfo() {
   if (opts::MachOReuseUnwindEntries) {
     const size_t NumExitStubs = ExitHooks ? ExitHooks->ExitStubs.size() : 0;
     MachOUnwindRewriter::DeadCode Dead;
-    Dead.EnteredInside = findFunctionsEnteredInside();
+    Dead.EnteredInside = findFunctionsEnteredInside(InsideEntries::All);
     Dead.MaxFrontBytes = getMaxFrontBytes();
     ReuseBudget.emplace(Unwind, NewSegmentAddress, NumExitStubs, &Dead);
     size_t NumReuseFit = NumFunctions;
