@@ -10,6 +10,7 @@
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
 #include "bolt/Core/RawCodeHandler.h"
+#include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/Support/Endian.h"
 
 namespace llvm {
@@ -28,6 +29,84 @@ findFunctionsWithInteriorPointers(const BinaryContext &BC) {
       Functions.insert(Function);
   }
   return Functions;
+}
+
+DenseSet<const BinarySection *>
+findSectionsWithAddressOfEnd(const BinaryContext &BC,
+                             const BinarySection *MainSection) {
+  // The sections that have a function that is not ignored, by the address
+  // of their end.
+  DenseMap<uint64_t, const BinarySection *> Ends;
+  for (const auto &BFI : BC.getBinaryFunctions()) {
+    const BinaryFunction &Function = BFI.second;
+    const BinarySection *Section = Function.getOriginSection();
+    if (!Function.isIgnored() && Section && Section != MainSection)
+      Ends.try_emplace(Section->getEndAddress(), Section);
+  }
+  DenseSet<const BinarySection *> Sections;
+  if (Ends.empty())
+    return Sections;
+
+  // \p Address is the address of the instruction that completes \p Value,
+  // or 0 for a pointer in data.
+  auto addAddress = [&](uint64_t Value, uint64_t Address) {
+    auto It = Ends.find(Value);
+    if (It == Ends.end() || !Sections.insert(It->second).second)
+      return;
+    if (opts::Verbosity < 2)
+      return;
+    if (Address)
+      BC.outs() << "BOLT-INFO: the code at 0x" << Twine::utohexstr(Address)
+                << " forms";
+    else
+      BC.outs() << "BOLT-INFO: a pointer in data has";
+    BC.outs() << " the address of the end of the section "
+              << It->second->getName() << '\n';
+  };
+
+  for (const uint64_t Value : BC.getCodeEvidence().getPointersToCodeEnds())
+    addAddress(Value, 0);
+
+  const RawCodeHandler &RawCode = BC.getRawCodeHandler();
+  // The address of a page that an instruction computed, and the offset in
+  // the function from which on an addition no longer counts for it.
+  struct PageTy {
+    uint64_t Address;
+    uint64_t EndOffset;
+  };
+  for (const auto &BFI : BC.getBinaryFunctions()) {
+    const BinaryFunction &Function = BFI.second;
+    ErrorOr<ArrayRef<uint8_t>> Data = Function.getData();
+    if (!Data)
+      continue;
+
+    // The pages that the last instructions of their kind computed, by
+    // register. Whether a register still has its page at an addition is not
+    // checked: the only effect of a finding is that functions are skipped.
+    DenseMap<unsigned, PageTy> Pages;
+    for (uint64_t Offset = 0; Offset + 4 <= Function.getSize(); Offset += 4) {
+      const uint32_t Insn = support::endian::read32le(Data->data() + Offset);
+      const uint64_t Address = Function.getAddress() + Offset;
+      if (const std::optional<RawCodeHandler::AddressInfo> Set =
+              RawCode.matchAddress(Insn, Address)) {
+        // An instruction can name the zero register for the page. The
+        // same number stands for the stack pointer in an addition.
+        if (!Set->isPage())
+          addAddress(Set->Value, Address);
+        else if (Set->Reg != RawCodeHandler::NoRegister)
+          Pages[Set->Reg] = {
+              Set->Value,
+              Offset + 4 * (RawCodeHandler::NumInstructionsWithAddress + 1)};
+      } else if (const std::optional<RawCodeHandler::AddImmediate> Add =
+                     RawCode.matchAddImmediate(Insn)) {
+        // An instruction that adds the rest of an address to its page.
+        const auto Page = Pages.find(Add->Rn);
+        if (Page != Pages.end() && Offset < Page->second.EndOffset)
+          addAddress(Page->second.Address + Add->Imm, Address);
+      }
+    }
+  }
+  return Sections;
 }
 
 std::optional<MoveObstacle> checkFunctionBytes(const BinaryFunction &Function) {

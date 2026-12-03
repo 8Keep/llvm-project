@@ -11,6 +11,7 @@
 
 #ifdef AARCH64_AVAILABLE
 #include "AArch64TestImage.h"
+#include "bolt/Utils/CommandLineOpts.h"
 #endif
 
 using namespace llvm;
@@ -56,6 +57,280 @@ TEST(MoveSafety, FunctionsWithInteriorPointers) {
   EXPECT_TRUE(Functions.count(&Third));
   EXPECT_FALSE(Functions.count(&Fourth));
   EXPECT_FALSE(Functions.count(&Fifth));
+}
+
+/// An image with the code section ".text", which starts with a function that
+/// has the instructions of a test, and with three more code sections: ".low"
+/// before it, ".second" after it and ".third", which ends at the end
+/// of a page. ".bare" has code and no function.
+class SectionBoundsImage {
+public:
+  /// The address of the first instruction of the function of the test.
+  static constexpr uint64_t Start = 0x10010;
+  static constexpr uint64_t TextEnd = 0x10100;
+  static constexpr uint64_t LowEnd = 0x8808;
+  static constexpr uint64_t SecondStart = 0x20000;
+  static constexpr uint64_t SecondEnd = 0x20010;
+  static constexpr uint64_t ThirdEnd = 0x31000;
+  static constexpr uint64_t BareEnd = 0x40008;
+
+  /// \p NumBytes is the size of the function if it is not that of
+  /// \p Words.
+  explicit SectionBoundsImage(std::initializer_list<uint32_t> Words,
+                              uint64_t NumBytes = 0)
+      : OS(Output) {
+    AArch64TestImage::Section &Low = Image.addSection(".low", LowEnd - 8);
+    Low.emit({a64::nop(), a64::ret()});
+    AArch64TestImage::Section &Text = Image.addSection(".text", Start - 16);
+    for (unsigned I = 0; I < 4; ++I)
+      Text.emit(a64::ret());
+    Text.emit(Words);
+    while (Text.here() < TextEnd)
+      Text.emit(a64::ret());
+    AArch64TestImage::Section &Second =
+        Image.addSection(".second", SecondStart);
+    for (unsigned I = 0; I < 4; ++I)
+      Second.emit(a64::ret());
+    AArch64TestImage::Section &Third = Image.addSection(".third", ThirdEnd - 8);
+    Third.emit({a64::nop(), a64::ret()});
+    AArch64TestImage::Section &Bare = Image.addSection(".bare", BareEnd - 8);
+    Bare.emit({a64::nop(), a64::ret()});
+    if (!Image.create(OS))
+      return;
+    Image.addFunction("low", LowEnd - 8, 2);
+    Image.addFunction("first", Start - 16, 4);
+    BinaryContext &BC = Image.getBC();
+    ErrorOr<BinarySection &> Section = BC.getSectionForAddress(Start);
+    User = BC.createBinaryFunction("user", *Section, Start,
+                                   NumBytes ? NumBytes : 4 * Words.size());
+    User->setMaxSize(4 * Words.size());
+    SecondA = &Image.addFunction("second_a", SecondStart, 2);
+    SecondB = &Image.addFunction("second_b", SecondStart + 8, 2);
+    Image.addFunction("third", ThirdEnd - 8, 2);
+  }
+
+  BinaryContext &getBC() { return Image.getBC(); }
+
+  /// Return the names of the sections that are found, in address
+  /// order. The section ".text" is the main one unless
+  /// \p HasMainSection is false.
+  std::string find(bool HasMainSection = true) {
+    BinaryContext &BC = Image.getBC();
+    ErrorOr<BinarySection &> Main = BC.getUniqueSectionByName(".text");
+    EXPECT_TRUE(Main);
+    const DenseSet<const BinarySection *> Found = findSectionsWithAddressOfEnd(
+        BC, HasMainSection && Main ? &*Main : nullptr);
+    std::vector<const BinarySection *> Sections(Found.begin(), Found.end());
+    llvm::sort(Sections, [](const BinarySection *A, const BinarySection *B) {
+      return A->getAddress() < B->getAddress();
+    });
+    std::string Names;
+    for (const BinarySection *Section : Sections)
+      Names += (Names.empty() ? "" : " ") + Section->getName().str();
+    return Names;
+  }
+
+  /// BOLT's output for the image.
+  std::string Output;
+
+  BinaryFunction *User{nullptr};
+  BinaryFunction *SecondA{nullptr};
+  BinaryFunction *SecondB{nullptr};
+
+private:
+  raw_string_ostream OS;
+  AArch64TestImage Image;
+};
+
+/// Return the names of the sections whose end address the instructions
+/// \p Words form.
+std::string findSectionBounds(std::initializer_list<uint32_t> Words) {
+  return SectionBoundsImage(Words).find();
+}
+
+TEST(MoveSafety, AddressOfSectionEndInCode) {
+  using Image = SectionBoundsImage;
+  const uint64_t S = Image::Start;
+  EXPECT_EQ(findSectionBounds({a64::nop(), a64::ret()}), "");
+
+  // `adr`: the end of a section after the code and of one before it.
+  // The start of a section is the address of its first function.
+  EXPECT_EQ(findSectionBounds({a64::adr(0, S, Image::SecondEnd)}), ".second");
+  EXPECT_EQ(findSectionBounds({a64::nop(), a64::adr(30, S + 4, Image::LowEnd)}),
+            ".low");
+  EXPECT_EQ(findSectionBounds({a64::adr(0, S, Image::SecondStart)}), "");
+  EXPECT_EQ(findSectionBounds({a64::adr(0, S, Image::SecondEnd - 4)}), "");
+  EXPECT_EQ(findSectionBounds({a64::adr(0, S, Image::SecondEnd + 4)}), "");
+
+  // `adrp` and `add`: the registers of the `add` do not have to be the same,
+  // and its first one has to be that of the `adrp`.
+  EXPECT_EQ(findSectionBounds(
+                {a64::adrp(0, S, Image::SecondEnd), a64::addImm(0, 0, 0x010)}),
+            ".second");
+  EXPECT_EQ(findSectionBounds(
+                {a64::adrp(0, S, Image::SecondStart), a64::addImm(0, 0, 0)}),
+            "");
+  EXPECT_EQ(findSectionBounds({a64::nop(), a64::adrp(1, S + 4, Image::LowEnd),
+                               a64::addImm(2, 1, 0x808)}),
+            ".low");
+  EXPECT_EQ(findSectionBounds(
+                {a64::adrp(1, S, Image::LowEnd), a64::addImm(1, 2, 0x808)}),
+            "");
+  EXPECT_EQ(findSectionBounds(
+                {a64::adrp(1, S, Image::LowEnd), a64::addImm(1, 1, 0x008)}),
+            "");
+  // The page of an `adrp` is not the address that an `adr` with the same
+  // field has: the end of ".second" here.
+  const uint64_t NumPages = Image::SecondEnd - S;
+  EXPECT_EQ(findSectionBounds(
+                {a64::adrp(0, S, ((S >> 12) + NumPages) << 12), a64::ret()}),
+            "");
+
+  // The `add` is one of the four instructions that follow the `adrp`.
+  EXPECT_EQ(
+      findSectionBounds({a64::adrp(0, S, Image::SecondEnd), a64::nop(),
+                         a64::nop(), a64::nop(), a64::addImm(0, 0, 0x010)}),
+      ".second");
+  EXPECT_EQ(findSectionBounds({a64::adrp(0, S, Image::SecondEnd), a64::nop(),
+                               a64::nop(), a64::nop(), a64::nop(),
+                               a64::addImm(0, 0, 0x010)}),
+            "");
+  // Without an `adrp` before it.
+  EXPECT_EQ(findSectionBounds({a64::addImm(0, 0, 0x010), a64::ret()}), "");
+  // The last `adrp` of a register counts.
+  EXPECT_EQ(findSectionBounds({a64::adrp(0, S, Image::SecondEnd),
+                               a64::adrp(0, S + 4, Image::ThirdEnd - 8),
+                               a64::addImm(0, 0, 0x010)}),
+            "");
+  EXPECT_EQ(findSectionBounds({a64::adrp(0, S, Image::ThirdEnd - 8),
+                               a64::adrp(0, S + 4, Image::SecondEnd),
+                               a64::addImm(0, 0, 0x010)}),
+            ".second");
+  // Two registers, two sections.
+  EXPECT_EQ(findSectionBounds({a64::adrp(0, S, Image::SecondEnd),
+                               a64::adrp(1, S + 4, Image::ThirdEnd),
+                               a64::addImm(2, 0, 0x010), a64::addImm(3, 1, 0)}),
+            ".second .third");
+
+  // Register 31 is the zero register in `adrp` and the stack pointer in
+  // `add`.
+  EXPECT_EQ(findSectionBounds({a64::adrp(31, S, Image::SecondEnd),
+                               a64::addImm(0, 31, 0x010)}),
+            "");
+
+  // An end at the start of a page: the `adrp` alone is no evidence, since
+  // every use of the page has it.
+  EXPECT_EQ(findSectionBounds({a64::adrp(0, S, Image::ThirdEnd), a64::ret()}),
+            "");
+  EXPECT_EQ(findSectionBounds(
+                {a64::adrp(0, S, Image::ThirdEnd), a64::addImm(0, 0, 0)}),
+            ".third");
+  // An `add` of a number of pages.
+  const uint32_t ShiftBy12 = 1u << 22;
+  EXPECT_EQ(findSectionBounds({a64::adrp(0, S, Image::ThirdEnd - 0x1000),
+                               a64::addImm(0, 0, 1) | ShiftBy12}),
+            ".third");
+  EXPECT_EQ(findSectionBounds({a64::adrp(0, S, Image::ThirdEnd - 0x1000),
+                               a64::addImm(0, 0, 1)}),
+            "");
+
+  // Other instructions with the fields of the `add`: of 32 bits, one that
+  // sets the flags, and a subtraction.
+  const uint32_t Add = a64::addImm(0, 0, 0x010);
+  EXPECT_EQ(
+      findSectionBounds({a64::adrp(0, S, Image::SecondEnd), Add & 0x7fffffff}),
+      "");
+  EXPECT_EQ(
+      findSectionBounds({a64::adrp(0, S, Image::SecondEnd), Add | 0x20000000}),
+      "");
+  EXPECT_EQ(
+      findSectionBounds({a64::adrp(0, S, Image::SecondEnd), Add | 0x40000000}),
+      "");
+}
+
+TEST(MoveSafety, AddressOfSectionEndCandidates) {
+  using Image = SectionBoundsImage;
+  const uint64_t S = Image::Start;
+
+  // The main section is not checked.
+  {
+    Image I({a64::adr(0, S, Image::TextEnd), a64::ret()});
+    EXPECT_EQ(I.find(), "");
+    EXPECT_EQ(I.find(/*HasMainSection=*/false), ".text");
+  }
+
+  // A section is checked if one of its functions is not ignored. The
+  // code of functions that are ignored is read.
+  {
+    Image I({a64::adr(0, S, Image::SecondEnd), a64::ret()});
+    I.User->setIgnored();
+    EXPECT_EQ(I.find(), ".second");
+    I.SecondA->setIgnored();
+    EXPECT_EQ(I.find(), ".second");
+    I.SecondB->setIgnored();
+    EXPECT_EQ(I.find(), "");
+  }
+
+  // A section without a function.
+  EXPECT_EQ(findSectionBounds({a64::adr(0, S, Image::BareEnd), a64::ret()}),
+            "");
+
+  // The bytes of a function that ends in the middle of an instruction: the
+  // instruction is not read.
+  {
+    Image I({a64::nop(), a64::adr(0, S + 4, Image::SecondEnd)}, 6);
+    EXPECT_EQ(I.find(), "");
+  }
+  {
+    Image I({a64::adr(0, S, Image::SecondEnd), a64::nop()}, 6);
+    EXPECT_EQ(I.find(), ".second");
+  }
+}
+
+TEST(MoveSafety, AddressOfSectionEndInData) {
+  using Image = SectionBoundsImage;
+  Image I({a64::nop(), a64::ret()});
+  CodeEvidence &Evidence = I.getBC().getCodeEvidence();
+  EXPECT_EQ(I.find(), "");
+  // Pointers to the end of a section that has no function, and of the main
+  // section.
+  Evidence.addPointerToCodeEnd(Image::BareEnd);
+  Evidence.addPointerToCodeEnd(Image::TextEnd);
+  EXPECT_EQ(I.find(), "");
+  Evidence.addPointerToCodeEnd(Image::ThirdEnd);
+  EXPECT_EQ(I.find(), ".third");
+  Evidence.addPointerToCodeEnd(Image::LowEnd);
+  EXPECT_EQ(I.find(), ".low .third");
+  EXPECT_EQ(I.find(/*HasMainSection=*/false), ".low .text .third");
+}
+
+TEST(MoveSafety, AddressOfSectionEndMessages) {
+  using Image = SectionBoundsImage;
+  const uint64_t S = Image::Start;
+  // The end of ".second" is formed twice and that of ".third" is in code
+  // and in data.
+  Image I({a64::adr(0, S, Image::SecondEnd), a64::adrp(0, S + 4, Image::LowEnd),
+           a64::addImm(0, 0, 0x808), a64::adr(0, S + 12, Image::SecondEnd),
+           a64::adrp(1, S + 16, Image::ThirdEnd), a64::addImm(1, 1, 0)});
+  I.getBC().getCodeEvidence().addPointerToCodeEnd(Image::ThirdEnd);
+  EXPECT_EQ(I.find(), ".low .second .third");
+  // Without -v=2 nothing is printed.
+  EXPECT_EQ(I.Output, "");
+  const unsigned Verbosity = opts::Verbosity;
+  opts::Verbosity = 1;
+  EXPECT_EQ(I.find(), ".low .second .third");
+  EXPECT_EQ(I.Output, "");
+
+  opts::Verbosity = 2;
+  EXPECT_EQ(I.find(), ".low .second .third");
+  opts::Verbosity = Verbosity;
+  EXPECT_EQ(I.Output,
+            "BOLT-INFO: a pointer in data has the address of the end of the "
+            "section .third\n"
+            "BOLT-INFO: the code at 0x10010 forms the address of the end of "
+            "the section .second\n"
+            "BOLT-INFO: the code at 0x10018 forms the address of the end of "
+            "the section .low\n");
 }
 
 using SectionKind = AArch64TestImage::SectionKind;

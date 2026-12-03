@@ -63,6 +63,7 @@ class MachORewriteInstance : public RewriteInstanceBase {
   Error disassembleFunctions();
   void buildFunctionsCFG();
   void postProcessFunctions();
+  void checkSectionBounds();
 
   Error runSteps();
   Error discoverStorage();

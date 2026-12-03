@@ -52,4 +52,18 @@ TEST(CodeEvidence, PointersIntoCode) {
   EXPECT_FALSE(Evidence.getPointersIntoCode().count(0x1004));
 }
 
+TEST(CodeEvidence, PointersToCodeEnds) {
+  CodeEvidence Evidence;
+  EXPECT_TRUE(Evidence.getPointersToCodeEnds().empty());
+  Evidence.addPointerToCodeEnd(0x2000);
+  Evidence.addPointerToCodeEnd(0x3000);
+  Evidence.addPointerToCodeEnd(0x2000);
+  EXPECT_EQ(Evidence.getPointersToCodeEnds().size(), 2u);
+  EXPECT_TRUE(Evidence.getPointersToCodeEnds().count(0x2000));
+  EXPECT_TRUE(Evidence.getPointersToCodeEnds().count(0x3000));
+  EXPECT_FALSE(Evidence.getPointersToCodeEnds().count(0x1000));
+  // They are not pointers into code.
+  EXPECT_TRUE(Evidence.getPointersIntoCode().empty());
+}
+
 } // namespace

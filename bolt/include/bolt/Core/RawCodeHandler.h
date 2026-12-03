@@ -138,6 +138,8 @@ public:
     /// register to the first address of a page, for an instruction that
     /// follows to add the rest: the size of the page.
     uint64_t Size;
+
+    bool isPage() const { return Size != 1; }
   };
 
   /// If the instruction \p Word at \p PC sets a register to a PC-relative

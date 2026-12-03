@@ -62,13 +62,24 @@ Error MachORewriteInstance::collectCodeReferences() {
     return Section && Section->isText();
   };
 
+  auto isCodeEnd = [&](uint64_t Address) {
+    ErrorOr<BinarySection &> Section = BC->getSectionForAddress(Address - 1);
+    return Section && Section->isText() && Section->getEndAddress() == Address;
+  };
+
   LoadedCode.scan(*BC);
 
-  // A pointer in data to an instruction, including a tagged pointer.
+  // Pointers in data to addresses inside functions, like the addresses of
+  // labels and the addresses that calls return to, and to the end of a code
+  // section, like the one that the linker provides to a program that requests
+  // the bounds of a section. A pointer that is stored with a tag has the tag in
+  // its high byte.
   auto addPointer = [&](uint64_t Value) {
     Value &= (1ULL << 56) - 1;
     if (isCode(Value))
       BC->getCodeEvidence().addPointerIntoCode(Value);
+    if (isCodeEnd(Value))
+      BC->getCodeEvidence().addPointerToCodeEnd(Value);
   };
   // A pointer to a symbol that another image can replace is bound by name, even
   // if the image defines the symbol: weak definitions, and the symbols of an
@@ -161,6 +172,26 @@ Error MachORewriteInstance::collectCodeReferences() {
         toString(std::move(Err)));
   FunctionsWithInteriorPointers = findFunctionsWithInteriorPointers(*BC);
   return Error::success();
+}
+
+void MachORewriteInstance::checkSectionBounds() {
+  // A program can request the bounds of a section from the linker and expect
+  // the functions of the section between them: for the address that a function
+  // returns to, for example. The new code of a function is in another segment.
+  // Where the image has the address of the end of a section, the functions of
+  // the section are skipped. This is not done for __TEXT,__text, which normally
+  // has most of the code of an image.
+  ErrorOr<BinarySection &> MainSection =
+      BC->getUniqueSectionByName("__TEXT,__text");
+  const DenseSet<const BinarySection *> Sections =
+      findSectionsWithAddressOfEnd(*BC, MainSection ? &*MainSection : nullptr);
+  if (Sections.empty())
+    return;
+  for (auto &BFI : BC->getBinaryFunctions()) {
+    BinaryFunction &Function = BFI.second;
+    if (!Function.isIgnored() && Sections.count(Function.getOriginSection()))
+      skipFunction(Function, SkipReason::AddressOfSectionEnd);
+  }
 }
 
 std::optional<SkipReason>

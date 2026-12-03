@@ -741,6 +741,7 @@ Error MachORewriteInstance::runSteps() {
     return E;
 
   postProcessFunctions();
+  checkSectionBounds();
 
   uint64_t TotalSize = 0;
   for (const auto &BFI : BC->getBinaryFunctions())

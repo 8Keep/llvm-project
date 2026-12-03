@@ -29,6 +29,8 @@ StringRef getSkipReasonText(SkipReason Reason) {
     return "a load of its first instruction";
   case SkipReason::DataInCode:
     return "data in code";
+  case SkipReason::AddressOfSectionEnd:
+    return "code or data with the address of the end of its section";
   case SkipReason::NoUnwindInfo:
     return "no unwind information";
   case SkipReason::DwarfUnwindInfoNotCompact:

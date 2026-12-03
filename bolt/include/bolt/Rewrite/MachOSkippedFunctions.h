@@ -42,6 +42,7 @@ enum class SkipReason : uint8_t {
   InteriorPointer,
   LoadOfFirstInstruction,
   DataInCode,
+  AddressOfSectionEnd,
 
   // Nothing shows that the bytes are a function.
   NoUnwindInfo,
