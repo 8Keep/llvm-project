@@ -34,6 +34,31 @@ namespace bolt {
 
 class CodeEvidence {
 public:
+  /// Record that the code at \p Address is a stub that a linker created for the
+  /// calls to a function of another image. Such code loads the address of the
+  /// function into the register that the ABI reserves for it and branches
+  /// there; it reads no register and no flag that it is entered with.
+  void addImportStub(uint64_t Address) { ImportStubs.insert(Address); }
+
+  /// Return true if the code at \p Address is a stub for a function of
+  /// another image.
+  bool isImportStub(uint64_t Address) const {
+    return ImportStubs.count(Address);
+  }
+
+  /// Record that the stub that starts at \p Address is for a function that the
+  /// image imports from a library which the rewriter classifies as a system
+  /// library. Analyses use this for the functions that they know by name: a
+  /// function of the same name in a library of the program can be another
+  /// function.
+  void addSystemImport(uint64_t Address) { SystemImports.insert(Address); }
+
+  /// Return true if the stub that starts at \p Address was recorded as an
+  /// import from a system library.
+  bool isSystemImport(uint64_t Address) const {
+    return SystemImports.count(Address);
+  }
+
   /// Record the ranges of addresses in code sections that the file marks as
   /// data. The ranges must be sorted by address and have non-decreasing end
   /// addresses (e.g. disjoint ranges, as emitted by Mach-O linkers), which
@@ -74,6 +99,8 @@ public:
   }
 
 private:
+  DenseSet<uint64_t> ImportStubs;
+  DenseSet<uint64_t> SystemImports;
   std::vector<std::pair<uint64_t, uint64_t>> DataInCode;
   DenseSet<uint64_t> PointersIntoCode;
   DenseSet<uint64_t> PointersToCodeEnds;

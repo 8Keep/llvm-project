@@ -85,6 +85,11 @@ StringRef getSkipReasonText(SkipReason Reason) {
     return "unsupported control flow";
   case SkipReason::NoEndOfFunction:
     return "no instruction that ends the function";
+  case SkipReason::BranchToScratchRegReader:
+    return "branch to code that can read x16, which a long-jump stub changes";
+  case SkipReason::CallerReadsScratchReg:
+    return "a caller can read x16 after the call, and a long-jump stub changes "
+           "x16";
   }
   llvm_unreachable("unknown reason");
 }

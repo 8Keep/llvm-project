@@ -617,6 +617,17 @@ Error LongJmpPass::relaxStub(BinaryBasicBlock &StubBB, bool &Modified) {
         "BOLT-ERROR: Unable to relax non-call branch beyond 128MiB\n");
   }
 
+  if (!areFarStubsSafe(BC)) {
+    // The owner of the pass has determined that no branch can need a
+    // stub: its bound of the new code was too small.
+    if (FarStubsAreSafe)
+      return createFatalBOLTError(
+          "BOLT-ERROR: internal error: a branch needs a stub that changes a "
+          "register to reach its target, and the rewriter expected none\n");
+    return createFatalBOLTError(
+        "BOLT-ERROR: a branch needs a stub that changes a register to reach "
+        "its target\n");
+  }
   // Fits short jmp
   const int64_t PageOffset = static_cast<int64_t>(alignDown(TgtAddress, 4096) -
                                                   alignDown(DotAddress, 4096));
@@ -675,6 +686,22 @@ bool LongJmpPass::needsStub(const BinaryBasicBlock &BB, const MCInst &Inst,
   return PCOffset < MinVal || PCOffset > MaxVal;
 }
 
+/// Return true if a call to \p Target that does not reach it loads the address
+/// of the target into the link register instead of going through a stub. This
+/// is the form for entry redirection: the code that stays in place can keep
+/// values in the register that a stub changes, and unlike a linker BOLT
+/// separates code that an assembly source has in one file. The call sets the
+/// link register anyway, so it changes no register that a direct call does not
+/// change. A stub for a function of another image is where a linker would have
+/// put a stub of its own: a call to it goes through a stub of this pass.
+static bool usesFarCall(const BinaryContext &BC, const MCSymbol &Target) {
+  if (BC.getFunctionForSymbol(&Target))
+    return true;
+  // A stub of the pass in another function, or code of the runtime library.
+  const BinaryData *Data = BC.getBinaryDataByName(Target.getName());
+  return Data && !BC.getCodeEvidence().isImportStub(Data->getAddress());
+}
+
 Error LongJmpPass::relax(BinaryFunction &Func, bool &Modified) {
   const BinaryContext &BC = Func.getBinaryContext();
 
@@ -696,7 +723,8 @@ Error LongJmpPass::relax(BinaryFunction &Func, bool &Modified) {
     if (Stubs[&Func].count(&BB))
       continue;
 
-    for (MCInst &Inst : BB) {
+    for (auto II = BB.begin(); II != BB.end(); ++II) {
+      MCInst &Inst = *II;
       if (BC.MIB->isPseudo(Inst))
         continue;
 
@@ -717,9 +745,26 @@ Error LongJmpPass::relax(BinaryFunction &Func, bool &Modified) {
         DotAddress += InsnSize;
         continue;
       }
-      if (BC.getCodeMovementMode() == CodeMovementMode::EntryRedirect)
-        return createFatalBOLTError("Mach-O rewrite requires a far branch");
       Modified = true;
+
+      if (BC.getCodeMovementMode() == CodeMovementMode::EntryRedirect &&
+          BC.MIB->isCall(Inst) && !BC.MIB->isTailCall(Inst) &&
+          !usesStub(Func, Inst)) {
+        const MCSymbol *TgtSym = BC.MIB->getTargetSymbol(Inst);
+        assert(TgtSym && "getTargetSymbol failed");
+        if (usesFarCall(BC, *TgtSym)) {
+          InstructionListType Call =
+              BC.MIB->createFarCall(std::move(Inst), TgtSym, BC.Ctx.get());
+          II = BB.replaceInstruction(II, Call);
+          std::advance(II, Call.size() - 1);
+          // The addresses are those of the layout that this iteration
+          // started with, as they are after a stub was inserted. The next
+          // iteration sees the new size.
+          DotAddress += InsnSize;
+          ++NumFarCalls;
+          continue;
+        }
+      }
 
       // Insert stubs close to the patched BB if call, but far away from the
       // hot path if a branch, since this branch target is the cold region
@@ -1987,6 +2032,9 @@ Error LongJmpPass::runOnFunctions(BinaryContext &BC) {
             << " stubs in the hot area and " << NumColdStubs
             << " stubs in the cold area. Shared " << NumSharedStubs
             << " times, iterated " << Iterations << " times.\n";
+  if (NumFarCalls)
+    BC.outs() << "BOLT-INFO: " << NumFarCalls
+              << " calls load the address of their target\n";
   return Error::success();
 }
 } // namespace bolt

@@ -1292,6 +1292,11 @@ public:
     return 0;
   }
 
+  /// Return the register that the stub for a branch to a far target uses.
+  virtual MCPhysReg getFarStubReg() const {
+    llvm_unreachable("not implemented");
+  }
+
   virtual MCPhysReg getFramePointer() const {
     llvm_unreachable("not implemented");
     return 0;
@@ -1845,6 +1850,14 @@ public:
 
   virtual void createShortJmp(InstructionListType &Seq, const MCSymbol *Target,
                               MCContext *Ctx, bool IsTailCall = false) {
+    llvm_unreachable("not implemented");
+  }
+
+  /// Create a call to \p Target that reaches any address of the image and
+  /// changes no register that \p DirectCall does not change. Move the
+  /// annotations of \p DirectCall to the instruction that calls.
+  virtual InstructionListType
+  createFarCall(MCInst &&DirectCall, const MCSymbol *Target, MCContext *Ctx) {
     llvm_unreachable("not implemented");
   }
 

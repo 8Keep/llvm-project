@@ -80,6 +80,11 @@ enum class SkipReason : uint8_t {
   CannotDisassemble,
   UnsupportedControlFlow,
   NoEndOfFunction,
+
+  // A branch between the function and the code that stays in place may need
+  // a stub, and the stub changes a register that the code relies on.
+  BranchToScratchRegReader,
+  CallerReadsScratchReg,
 };
 
 /// Return the text that describes \p Reason to the user.

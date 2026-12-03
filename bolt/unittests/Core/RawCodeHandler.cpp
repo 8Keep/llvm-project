@@ -27,6 +27,10 @@ constexpr uint32_t Ret = 0xd65f03c0;
 constexpr uint32_t RetX1 = 0xd65f0020;
 constexpr uint32_t RetAA = 0xd65f0bff;
 constexpr uint32_t RetAB = 0xd65f0fff;
+/// retaasppc and retabsppc with the address of the instruction 8 bytes before
+/// them.
+constexpr uint32_t RetAASPPC = 0x5500005f;
+constexpr uint32_t RetABSPPC = 0x5520005f;
 constexpr uint32_t BrX16 = 0xd61f0200;
 constexpr uint32_t BraaX16 = 0xd71f0a10;
 constexpr uint32_t BlrX8 = 0xd63f0100;
@@ -77,6 +81,10 @@ bool isTrap(uint32_t Word) { return classify(Word).isTrap(); }
 bool isEndOfExecution(uint32_t Word) {
   return classify(Word).isEndOfExecution();
 }
+bool isControlTransfer(uint32_t Word) {
+  return classify(Word).isControlTransfer();
+}
+
 TEST(AArch64RawCodeHandlerTest, DirectBranchTarget) {
   const uint64_t PC = 0x100000000ULL;
   EXPECT_EQ(directBranchTarget(b(0), PC), PC);
@@ -121,11 +129,22 @@ TEST(AArch64RawCodeHandlerTest, IsEndOfExecution) {
        {Ret, RetX1, RetAA, RetAB, BrX16, b(8), b(-8), Brk1, Udf})
     EXPECT_TRUE(isEndOfExecution(Word)) << Word;
   // Execution can continue after a call, a conditional branch and a trap
-  // that a debugger continues after. An authenticated branch is not
-  // classified as either of the two authenticated returns.
-  for (uint32_t Word : {Nop, BlrX8, bl(8), bne(8), cbz(8), tbz(8), DebuggerTrap,
-                        AddX0X0X1, BraaX16, CompareAndBranch})
+  // that a debugger continues after. The branches that check a pointer and
+  // the returns that check theirs with the address of an instruction are
+  // not in the list.
+  for (uint32_t Word :
+       {Nop, BlrX8, bl(8), bne(8), cbz(8), tbz(8), DebuggerTrap, AddX0X0X1,
+        BraaX16, RetAASPPC, RetABSPPC, CompareAndBranch})
     EXPECT_FALSE(isEndOfExecution(Word)) << Word;
+}
+
+TEST(AArch64RawCodeHandlerTest, IsControlTransfer) {
+  for (uint32_t Word : {Ret, RetX1, RetAA, RetAASPPC, RetABSPPC, BrX16, BraaX16,
+                        BlrX8, b(8), bl(8), bne(8), cbz(8), cbnzw(8), tbz(8),
+                        tbnz(8), Brk1, Udf, CompareAndBranch})
+    EXPECT_TRUE(isControlTransfer(Word)) << Word;
+  for (uint32_t Word : {Nop, AddX0X0X1, DebuggerTrap, Hlt, Svc})
+    EXPECT_FALSE(isControlTransfer(Word)) << Word;
 }
 
 TEST(AArch64RawCodeHandlerTest, BranchKinds) {
@@ -137,42 +156,106 @@ TEST(AArch64RawCodeHandlerTest, BranchKinds) {
   for (uint32_t Word : {bne(8), cbz(8), cbnzw(8), tbz(8), tbnz(8)}) {
     EXPECT_EQ(kind(Word), InstKind::ConditionalBranch) << Word;
     EXPECT_EQ(classify(Word).Displacement, 8) << Word;
+    EXPECT_TRUE(classify(Word).isConditionalBranch()) << Word;
   }
   EXPECT_EQ(classify(bne(-(1 << 20))).Displacement, -(1 << 20));
   EXPECT_EQ(classify(tbnz(-(1 << 15))).Displacement, -(1 << 15));
   // bc.ne: a conditional branch with a destination that BOLT does not emit.
   EXPECT_EQ(kind(bcne(8)), InstKind::HintedConditionalBranch);
+  EXPECT_TRUE(classify(bcne(8)).isConditionalBranch());
+  EXPECT_TRUE(classify(bcne(8)).isControlTransfer());
   EXPECT_EQ(directBranchTarget(bcne(-8), 0x1000), 0xff8u);
   // Compare and branch, with 64 and with 32 bits, with a register and with
   // a number.
   for (uint32_t Word :
        {CompareAndBranch, 0x74010080u, 0xf5010080u, 0x75010080u})
     EXPECT_EQ(kind(Word), InstKind::CompareAndBranch) << Word;
+  EXPECT_FALSE(classify(CompareAndBranch).isConditionalBranch());
   // The bit next to the operation code of b.cond is not a part of it.
   EXPECT_EQ(kind(0x55000001), InstKind::Other);
-  EXPECT_EQ(kind(BrX16), InstKind::IndirectBranch);
-  EXPECT_EQ(kind(0xd61f03e0), InstKind::IndirectBranch);
-  EXPECT_EQ(kind(Ret), InstKind::Return);
-  EXPECT_EQ(kind(RetX1), InstKind::Return);
-  for (uint32_t Word : {RetAA, RetAB})
-    EXPECT_EQ(kind(Word), InstKind::AuthReturn) << Word;
-  for (uint32_t Word : {BraaX16, 0xd69f0bffu, 0xd65f0bfeu, 0xd65f0bdfu,
-                        0xd65f03ffu, 0xd65f0b7fu})
-    EXPECT_NE(kind(Word), InstKind::AuthReturn) << Word;
+  for (uint32_t Word : {Nop, AddX0X0X1, BrX16, BlrX8, Ret, Svc, Brk1})
+    EXPECT_FALSE(classify(Word).isConditionalBranch()) << Word;
 }
 
-TEST(AArch64RawCodeHandlerTest, CallKinds) {
+TEST(AArch64RawCodeHandlerTest, IndirectKinds) {
+  EXPECT_EQ(kind(BrX16), InstKind::IndirectBranch);
+  EXPECT_EQ(classify(BrX16).Reg, 16);
   EXPECT_EQ(kind(BlrX8), InstKind::IndirectCall);
+  EXPECT_EQ(classify(BlrX8).Reg, 8);
+  EXPECT_EQ(kind(Ret), InstKind::Return);
+  EXPECT_EQ(classify(Ret).Reg, 30);
+  EXPECT_EQ(kind(RetX1), InstKind::Return);
+  EXPECT_EQ(classify(RetX1).Reg, 1);
+  // The register 31 of these instructions is the zero register.
+  EXPECT_EQ(kind(0xd61f03e0), InstKind::IndirectBranch);
+  EXPECT_EQ(classify(0xd61f03e0).Reg, 31);
+
   // blraaz x8, blrabz x8, blraa x8, x9 and blrab x8, sp.
-  for (uint32_t Word : {0xd63f091fu, 0xd63f0d1fu, 0xd73f0909u, 0xd73f0d1fu})
+  for (uint32_t Word : {0xd63f091fu, 0xd63f0d1fu, 0xd73f0909u, 0xd73f0d1fu}) {
     EXPECT_EQ(kind(Word), InstKind::AuthIndirectCall) << Word;
+    EXPECT_EQ(classify(Word).Reg, 8) << Word;
+  }
+  // Words with the operation code of blr that are not instructions.
+  for (uint32_t Word : {0xd63e0100u, 0xd63f1100u, 0xd73e0100u, 0xd62f0100u}) {
+    EXPECT_EQ(kind(Word), InstKind::UnknownIndirectCall) << Word;
+    EXPECT_EQ(classify(Word).Reg, 8) << Word;
+  }
+  // retaa and retab: they name no register.
+  for (uint32_t Word : {RetAA, RetAB}) {
+    EXPECT_EQ(kind(Word), InstKind::AuthReturn) << Word;
+    EXPECT_EQ(classify(Word).Reg, 0) << Word;
+  }
+  // braa x16, x16, braaz x16, eret, eretaa, drps, and words with the
+  // operation codes of br and ret that are not instructions.
+  for (uint32_t Word :
+       {BraaX16, 0xd61f0a1fu, 0xd69f03e0u, 0xd69f0bffu, 0xd6bf03e0u,
+        0xd61e0200u, 0xd65f03c1u, 0xd6df03c0u, 0xd7ff0000u})
+    EXPECT_EQ(kind(Word), InstKind::OtherIndirect) << Word;
+  // The words that differ from retaa in one bit: retaasppcr x30, which
+  // checks the address with a register as well, and three that are not
+  // instructions.
+  for (uint32_t Word : {0xd65f0bfeu, 0xd65f0bdfu, 0xd65f03ffu, 0xd65f0b7fu})
+    EXPECT_EQ(kind(Word), InstKind::OtherIndirect) << Word;
+
+  // The returns that check the address with the address of an instruction,
+  // which is in the word: with both keys, and with the smallest and the
+  // largest distance. They name no register.
+  for (uint32_t Word :
+       {RetAASPPC, RetABSPPC, 0x5500001fu, 0x551fffffu, 0x553fffffu}) {
+    EXPECT_EQ(kind(Word), InstKind::OtherIndirect) << Word;
+    EXPECT_EQ(classify(Word).Reg, 0) << Word;
+    EXPECT_EQ(directBranchTarget(Word, 0x1000), std::nullopt) << Word;
+  }
+  // Words that differ from them in the bits that these instructions have
+  // as zeros and as ones are none of the kinds.
+  for (uint32_t Word : {0x5540001fu, 0x5580001fu, 0x5500001eu, 0x5500001du,
+                        0x5500001bu, 0x55000017u, 0x5500000fu, 0x5700001fu})
+    EXPECT_EQ(kind(Word), InstKind::Other) << Word;
+
+  for (uint32_t Word : {BrX16, BlrX8, Ret, 0xd63f091fu, 0xd63e0100u, RetAA,
+                        RetAASPPC, RetABSPPC}) {
+    EXPECT_TRUE(classify(Word).isIndirect()) << Word;
+    EXPECT_TRUE(classify(Word).isControlTransfer()) << Word;
+  }
+  for (uint32_t Word : {Nop, b(8), bl(8), bne(8), Brk1, Svc, 0xd5000000u})
+    EXPECT_FALSE(classify(Word).isIndirect()) << Word;
+
+  // The calls, and the words with the operation code of blr.
   for (uint32_t Word : {bl(8), BlrX8, 0xd63f091fu, 0xd73f0909u})
     EXPECT_TRUE(classify(Word).isCall()) << Word;
-  for (uint32_t Word : {b(8), BrX16, Ret, BraaX16, Svc, Nop})
+  for (uint32_t Word :
+       {b(8), BrX16, Ret, 0xd63e0100u, BraaX16, RetAASPPC, Svc, Nop})
     EXPECT_FALSE(classify(Word).isCall()) << Word;
+  for (uint32_t Word : {BlrX8, 0xd63f091fu, 0xd73f0909u, 0xd63e0100u})
+    EXPECT_TRUE(classify(Word).hasIndirectCallOpcode()) << Word;
+  for (uint32_t Word :
+       {bl(8), BrX16, Ret, BraaX16, RetAA, RetAASPPC, 0xd69f03e0u})
+    EXPECT_FALSE(classify(Word).hasIndirectCallOpcode()) << Word;
 }
 
 TEST(AArch64RawCodeHandlerTest, ExceptionAndSystemKinds) {
+  EXPECT_EQ(kind(Svc), InstKind::SystemCall);
+  EXPECT_EQ(kind(0xd4000001), InstKind::SystemCall);
   EXPECT_EQ(kind(Brk1), InstKind::Trap);
   EXPECT_EQ(kind(0xd4200000), InstKind::Trap);
   EXPECT_EQ(kind(0xd43e0020), InstKind::Trap);
@@ -199,6 +282,95 @@ TEST(AArch64RawCodeHandlerTest, ExceptionAndSystemKinds) {
        {AddX0X0X1, a64::mov(0, 1), a64::movImm(0, 0), a64::ldr(0, 1),
         0x00010000u, 0x20000000u, 0x0c000000u, 0x1e000000u, 0xffffffffu})
     EXPECT_EQ(kind(Word), InstKind::Other) << Word;
+}
+
+TEST(AArch64RawCodeHandlerTest, RegistersWithoutNames) {
+  const RawCodeHandler &Handler = handler();
+  auto mayUse = [&](uint32_t Word, unsigned Reg) {
+    return Handler.classify(Word, Reg).MayUseQueriedReg;
+  };
+  // pacia171615, pacib171615, autia171615 and autib171615 sign and check x17
+  // with x16 and x15. None of their words names x16 or x17; that of autib171615
+  // has the number of x15 in one of the positions where instructions name
+  // registers.
+  for (uint32_t Word : {0xdac18bfeu, 0xdac18ffeu, 0xdac1bbfeu, 0xdac1bffeu}) {
+    for (unsigned Reg : {15u, 16u, 17u})
+      EXPECT_TRUE(mayUse(Word, Reg)) << Word << ' ' << Reg;
+    for (unsigned Reg : {0u, 13u, 18u})
+      EXPECT_FALSE(mayUse(Word, Reg)) << Word << ' ' << Reg;
+  }
+  // Not the words next to them: paciasppc, and two that are not instructions.
+  for (uint32_t Word : {0xdac1a3feu, 0xdac19bfeu, 0xdac1abfeu})
+    EXPECT_FALSE(mayUse(Word, 16)) << Word;
+}
+
+TEST(AArch64RawCodeHandlerTest, ReadsFarStubRegWithNext) {
+  const RawCodeHandler &Handler = handler();
+  constexpr uint32_t Pacm = 0xd50324ff;
+  constexpr uint32_t Paciasp = 0xd503233f;
+  constexpr uint32_t Pacibsp = 0xd503237f;
+  constexpr uint32_t Autiasp = 0xd50323bf;
+  constexpr uint32_t Autibsp = 0xd50323ff;
+  // pacm makes an instruction that checks the return address with the
+  // stack pointer check it with the address in x16 as well.
+  for (uint32_t Next : {Autiasp, Autibsp, RetAA, RetAB})
+    EXPECT_TRUE(Handler.readsFarStubRegWithNext(Pacm, Next)) << Next;
+  // Not an instruction that signs the return address, and no other one.
+  // autia1716 and autib1716 read x16 with and without pacm: their own
+  // descriptions have the register.
+  for (uint32_t Next : {Paciasp, Pacibsp, Pacm, Nop, Ret, BrX16, AddX0X0X1,
+                        0xd503219fu, 0xd50321dfu})
+    EXPECT_FALSE(Handler.readsFarStubRegWithNext(Pacm, Next)) << Next;
+  // No other instruction before the check.
+  for (uint32_t Word : {Nop, Paciasp, Autiasp, 0xd50324dfu, 0xd50320ffu})
+    EXPECT_FALSE(Handler.readsFarStubRegWithNext(Word, Autiasp)) << Word;
+  // Without the instruction that follows: it can.
+  EXPECT_TRUE(Handler.readsFarStubRegWithNext(Pacm, std::nullopt));
+  EXPECT_FALSE(Handler.readsFarStubRegWithNext(Nop, std::nullopt));
+}
+
+TEST(AArch64RawCodeHandlerTest, RegisterUse) {
+  const RawCodeHandler &Handler = handler();
+  auto mayUse = [&](uint32_t Word, unsigned Reg) {
+    return Handler.classify(Word, Reg).MayUseQueriedReg;
+  };
+  // x16 in each of the four places: mov x16, x0; ldr x0, [x16];
+  // add x0, x1, x16; ldp x0, x16, [sp].
+  for (uint32_t Word : {a64::mov(16, 0), a64::ldr(0, 16), a64::addReg(0, 1, 16),
+                        a64::ldp(0, 16, 31)}) {
+    EXPECT_TRUE(mayUse(Word, 16)) << Word;
+    EXPECT_FALSE(mayUse(Word, 17)) << Word;
+  }
+  // add x0, x1, x2 names three registers; the fourth place has 0.
+  for (unsigned Reg : {0u, 1u, 2u})
+    EXPECT_TRUE(mayUse(a64::addReg(0, 1, 2), Reg)) << Reg;
+  for (unsigned Reg : {3u, 16u, 30u, 31u})
+    EXPECT_FALSE(mayUse(a64::addReg(0, 1, 2), Reg)) << Reg;
+  // pacia1716, autia1716, paciasp and bti c name no register.
+  for (uint32_t Word : {0xd503211fu, 0xd503219fu, 0xd503233fu, 0xd503245fu})
+    for (unsigned Reg : {0u, 16u, 17u, 30u})
+      EXPECT_TRUE(mayUse(Word, Reg)) << Word << ' ' << Reg;
+  // nop does not use a register. Its bits name 0, 3, 8 and 31.
+  EXPECT_FALSE(mayUse(Nop, 16));
+  EXPECT_FALSE(mayUse(Nop, 17));
+  EXPECT_TRUE(mayUse(Nop, 31));
+  // svc #0x80, ret and b name no register 16 either, and br x16 does.
+  for (uint32_t Word : {Svc, Ret, b(8)})
+    EXPECT_FALSE(mayUse(Word, 16)) << Word;
+  EXPECT_TRUE(mayUse(BrX16, 16));
+
+  // The rest of the result is that of classify(Word).
+  for (uint32_t Word :
+       {Nop, Ret, BrX16, BlrX8, Brk1, Svc, Udf, AddX0X0X1, b(-8), bl(8), bne(8),
+        tbz(8), CompareAndBranch, RetAASPPC}) {
+    const RawCodeHandler::InstInfo With = Handler.classify(Word, 16);
+    const RawCodeHandler::InstInfo Without = Handler.classify(Word);
+    EXPECT_EQ(With.Kind, Without.Kind) << Word;
+    EXPECT_EQ(With.Reg, Without.Reg) << Word;
+    EXPECT_EQ(With.Displacement, Without.Displacement) << Word;
+    // Without a queried register, nothing is known not to be used.
+    EXPECT_TRUE(Without.MayUseQueriedReg) << Word;
+  }
 }
 
 TEST(AArch64RawCodeHandlerTest, MatchAddress) {
@@ -291,6 +463,49 @@ std::vector<uint8_t> bytes(std::initializer_list<uint32_t> Words) {
   for (uint32_t Word : Words)
     support::endian::write32le(Bytes.data() + 4 * I++, Word);
   return Bytes;
+}
+
+TEST(AArch64RawCodeHandlerTest, MatchThunk) {
+  const RawCodeHandler &Handler = handler();
+  const uint64_t PC = 0x100003ff8ULL;
+  auto match = [&](std::initializer_list<uint32_t> Words) {
+    return Handler.matchThunk(bytes(Words), PC);
+  };
+  // adrp x16, target@PAGE; add x16, x16, target@PAGEOFF; br x16, to a
+  // higher and to a lower page.
+  for (uint64_t Target : {0x10a004abcULL, 0xf0000010ULL, 0x100003000ULL}) {
+    EXPECT_EQ(match({a64::adrp(16, PC, Target),
+                     a64::addImm(16, 16, Target & 0xfff), a64::br(16)}),
+              Target);
+    // What follows does not matter.
+    EXPECT_EQ(match({a64::adrp(16, PC, Target),
+                     a64::addImm(16, 16, Target & 0xfff), a64::br(16), Nop}),
+              Target);
+  }
+  const uint64_t Target = 0x10a004abcULL;
+  const uint32_t Adrp = a64::adrp(16, PC, Target);
+  const uint32_t Add = a64::addImm(16, 16, Target & 0xfff);
+  EXPECT_EQ(match({a64::adrp(17, PC, Target),
+                   a64::addImm(17, 17, Target & 0xfff), a64::br(17)}),
+            Target);
+  // One register in all three instructions.
+  EXPECT_FALSE(match({Adrp, a64::addImm(17, 16, 0xabc), a64::br(16)}));
+  EXPECT_FALSE(match({Adrp, a64::addImm(16, 17, 0xabc), a64::br(16)}));
+  EXPECT_FALSE(match({Adrp, Add, a64::br(17)}));
+  // adr in place of adrp, an add with a shifted number, of 32 bits, and a
+  // call or a return in place of the branch.
+  EXPECT_FALSE(match({a64::adr(16, PC, PC + 8), Add, a64::br(16)}));
+  EXPECT_FALSE(match({Adrp, Add | 0x00400000, a64::br(16)}));
+  EXPECT_FALSE(match({Adrp, Add & 0x7fffffff, a64::br(16)}));
+  EXPECT_FALSE(match({Adrp, Add, a64::blr(16)}));
+  EXPECT_FALSE(match({Adrp, Add, a64::retReg(16)}));
+  EXPECT_FALSE(match({Adrp, Add, BraaX16}));
+  // Code that ends before the branch, or in it.
+  EXPECT_FALSE(match({Adrp, Add}));
+  EXPECT_FALSE(match({}));
+  std::vector<uint8_t> Short = bytes({Adrp, Add, a64::br(16)});
+  Short.pop_back();
+  EXPECT_FALSE(Handler.matchThunk(Short, PC));
 }
 
 TEST(AArch64RawCodeHandlerTest, MatchPCRelativeLoad) {
@@ -738,6 +953,8 @@ TEST(AArch64RawCodeHandlerTest, EncodeBranch) {
   // The longest distance backward, and a branch to itself.
   EXPECT_EQ(Handler.encodeBranch(0x8001000, 0x1000), 0x16000000u);
   EXPECT_EQ(Handler.encodeBranch(0x1000, 0x1000), 0x14000000u);
+  EXPECT_EQ(Handler.getBranchRange().Backward, 0x8000000u);
+  EXPECT_EQ(Handler.getBranchRange().Forward, 0x7fffffcu);
 
   // One instruction more in either direction.
   EXPECT_FALSE(Handler.encodeBranch(0x1000, 0x1000 + 0x8000000));

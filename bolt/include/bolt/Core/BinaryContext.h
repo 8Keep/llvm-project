@@ -72,6 +72,7 @@ namespace bolt {
 
 class BinaryBasicBlock;
 class BinaryFunction;
+class NoReturnAnalysis;
 
 using BinaryFunctionListType = std::vector<BinaryFunction *>;
 using ConstBinaryFunctionListType = std::vector<const BinaryFunction *>;
@@ -341,6 +342,9 @@ class BinaryContext {
 
   /// See getCodeEvidence().
   CodeEvidence Evidence;
+
+  /// See getNoReturnAnalysis().
+  std::unique_ptr<NoReturnAnalysis> NoReturn;
 
   /// See getExceptionTableConstraints().
   ExceptionTableConstraints ExceptionTables;
@@ -1123,6 +1127,10 @@ public:
   /// disassembled. It is empty unless the rewriter fills it.
   CodeEvidence &getCodeEvidence() { return Evidence; }
   const CodeEvidence &getCodeEvidence() const { return Evidence; }
+
+  /// Return the analysis of the calls that do not return, for the code of
+  /// an input that is moved without relocations.
+  NoReturnAnalysis &getNoReturnAnalysis();
 
   /// Return the requirements of the input's personality routines on the
   /// exception tables that BOLT writes.

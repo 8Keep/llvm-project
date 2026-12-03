@@ -77,6 +77,17 @@ public:
     /// A return to the address in the link register that checks the address
     /// first, with the stack pointer. The word names no register.
     AuthReturn,
+    /// Any other word with the operation code of a call to the address in a
+    /// register.
+    UnknownIndirectCall,
+    /// Any other word of the group of the branches, calls and returns
+    /// through a register, like a branch that checks its address and the
+    /// return from an exception. Also a return that checks its address with
+    /// the address of an instruction, which is a word of another group and
+    /// names no register.
+    OtherIndirect,
+    /// A system call.
+    SystemCall,
     /// A trap that ends the execution.
     Trap,
     /// The trap of a breakpoint, after which a debugger can continue.
@@ -95,6 +106,19 @@ public:
   /// The result of classify() for an instruction word.
   struct InstInfo {
     InstKind Kind = InstKind::Other;
+    /// For the words of the group of the branches, calls and returns through
+    /// a register (isIndirect()): bits 9:5 of the word. They are the number
+    /// of the register with the address for the kinds IndirectBranch,
+    /// IndirectCall, Return and AuthIndirectCall, and the field is
+    /// meaningful only for these. A word of the kind OtherIndirect or
+    /// UnknownIndirectCall does not always name a register there: the bits
+    /// of eret are 31. The field is 0 for a word that is classified without
+    /// the bits: of the kind AuthReturn, or a retaasppc or retabsppc with a
+    /// label.
+    uint8_t Reg = 0;
+    /// False if the word was classified with a register (classify(Word,
+    /// Reg)) and the instruction is known not to read or write it.
+    bool MayUseQueriedReg = true;
     /// For the branches and the call to an address in the word: the distance
     /// from the instruction to the address, in bytes.
     int32_t Displacement = 0;
@@ -113,6 +137,32 @@ public:
       }
     }
 
+    /// Return true for a conditional branch to an address in the word.
+    bool isConditionalBranch() const {
+      return Kind == InstKind::ConditionalBranch ||
+             Kind == InstKind::HintedConditionalBranch;
+    }
+
+    /// Return true for a word of the group of the branches, calls and
+    /// returns through a register, and for a return that checks its address
+    /// with the address of an instruction.
+    bool isIndirect() const {
+      return Kind == InstKind::IndirectBranch ||
+             Kind == InstKind::IndirectCall || Kind == InstKind::Return ||
+             Kind == InstKind::AuthIndirectCall ||
+             Kind == InstKind::AuthReturn ||
+             Kind == InstKind::UnknownIndirectCall ||
+             Kind == InstKind::OtherIndirect;
+    }
+
+    /// Return true for a word with the operation code of a call to the address
+    /// in a register.
+    bool hasIndirectCallOpcode() const {
+      return Kind == InstKind::IndirectCall ||
+             Kind == InstKind::AuthIndirectCall ||
+             Kind == InstKind::UnknownIndirectCall;
+    }
+
     /// Return true for a call to an address in the word or to the address in a
     /// register.
     bool isCall() const {
@@ -128,16 +178,43 @@ public:
     /// Return true for an instruction after which execution does not
     /// continue with the next instruction: an unconditional branch, a
     /// branch or a return to the address in a register, a return that
-    /// checks the address first, and a trap.
+    /// checks the address first, and a trap. For OtherIndirect this is not
+    /// known, and the result is false.
     bool isEndOfExecution() const {
       return Kind == InstKind::Return || Kind == InstKind::AuthReturn ||
              Kind == InstKind::IndirectBranch || Kind == InstKind::Branch ||
              isTrap();
     }
+
+    /// Return true for an instruction that can continue somewhere else than
+    /// with the next instruction, or not at all.
+    bool isControlTransfer() const {
+      return Kind == InstKind::Branch || Kind == InstKind::Call ||
+             isConditionalBranch() || Kind == InstKind::CompareAndBranch ||
+             isIndirect() || isTrap();
+    }
   };
 
   /// Return what the instruction word \p Word does.
   virtual InstInfo classify(uint32_t Word) const = 0;
+
+  /// Return what the instruction word \p Word does, and set
+  /// InstInfo::MayUseQueriedReg if the instruction can read or write the
+  /// register with the number \p Reg in instruction words. It can if the word
+  /// names the register, or if it is an instruction that uses registers without
+  /// naming them. An analysis that follows one register decodes only these
+  /// words.
+  virtual InstInfo classify(uint32_t Word, unsigned Reg) const = 0;
+
+  /// Return true if the instruction \p Word makes the instruction that follows
+  /// it, \p Next, read the register that a stub for a far branch changes
+  /// (MCPlusBuilder::getFarStubReg()), although neither word names the
+  /// register. Without \p Next, return true if it does so for some instruction.
+  /// What such a pair does with other registers is not reported.
+  virtual bool readsFarStubRegWithNext(uint32_t Word,
+                                       std::optional<uint32_t> Next) const {
+    return false;
+  }
 
   /// A register that can hold an address is identified by its number in
   /// instruction words. NoRegister stands for an operand that is not such a
@@ -175,6 +252,13 @@ public:
   /// an address, return the registers and the number.
   virtual std::optional<AddImmediate>
   matchAddImmediate(uint32_t Word) const = 0;
+
+  /// If the code at \p PC is a branch to an address that it computes into a
+  /// register, like the code that a linker inserts for a branch that does
+  /// not reach its target, return the address. \p Code has the bytes of the
+  /// input from \p PC on.
+  virtual std::optional<uint64_t> matchThunk(ArrayRef<uint8_t> Code,
+                                             uint64_t PC) const = 0;
 
   /// A word of the group of the loads from a PC-relative address.
   struct PCRelativeLoad {
@@ -284,6 +368,15 @@ public:
   /// Return the padding at the end of \p Code: the instructions and the
   /// zeros that end where the code ends.
   virtual Padding getTrailingPadding(ArrayRef<uint8_t> Code) const = 0;
+
+  /// The largest distances in bytes of a branch to an address in the word
+  /// (encodeBranch()), backward and forward.
+  struct BranchRange {
+    uint64_t Backward;
+    uint64_t Forward;
+  };
+
+  virtual BranchRange getBranchRange() const = 0;
 
   /// Return the instruction at \p From that branches to \p To. No result
   /// if an address is not a multiple of 4 or the distance is not in the

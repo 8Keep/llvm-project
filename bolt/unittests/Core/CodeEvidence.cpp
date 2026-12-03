@@ -14,6 +14,31 @@ using namespace llvm::bolt;
 
 namespace {
 
+TEST(CodeEvidence, ImportStubs) {
+  CodeEvidence Evidence;
+  // Nothing is known about an input whose rewriter records nothing.
+  EXPECT_FALSE(Evidence.isImportStub(0x1000));
+  EXPECT_FALSE(Evidence.isSystemImport(0x1000));
+
+  // Two stubs of 12 bytes. The second one can also be entered after its
+  // first instruction.
+  Evidence.addImportStub(0x1000);
+  Evidence.addImportStub(0x100c);
+  Evidence.addImportStub(0x1010);
+  EXPECT_TRUE(Evidence.isImportStub(0x1000));
+  EXPECT_FALSE(Evidence.isImportStub(0x1004));
+  EXPECT_FALSE(Evidence.isImportStub(0x1008));
+  EXPECT_TRUE(Evidence.isImportStub(0x100c));
+  EXPECT_TRUE(Evidence.isImportStub(0x1010));
+  EXPECT_FALSE(Evidence.isImportStub(0x1018));
+
+  // The library of an import is recorded for the start of its stub only.
+  Evidence.addSystemImport(0x100c);
+  EXPECT_FALSE(Evidence.isSystemImport(0x1000));
+  EXPECT_TRUE(Evidence.isSystemImport(0x100c));
+  EXPECT_FALSE(Evidence.isSystemImport(0x1010));
+}
+
 TEST(CodeEvidence, DataInCode) {
   CodeEvidence Evidence;
   EXPECT_FALSE(Evidence.hasDataInCode(0, UINT64_MAX));

@@ -14,6 +14,8 @@
 # RUN:   | FileCheck %s -DOPTION=macho-no-unwind-functions
 
 # DEFINE: %{macho} = not llvm-bolt %t.macho -o %t.out
+# RUN: %{macho} --macho-indirect-targets-read-x16=all 2>&1 \
+# RUN:   | FileCheck %s -DOPTION=macho-indirect-targets-read-x16
 # RUN: %{macho} --macho-allow-sectionless 2>&1 \
 # RUN:   | FileCheck %s -DOPTION=macho-allow-sectionless
 ## For a Mach-O file the line is in the file that --log-file names too.

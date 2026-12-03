@@ -14,6 +14,7 @@
 #include "bolt/Core/BinaryBasicBlock.h"
 #include "bolt/Core/BinaryEmitter.h"
 #include "bolt/Core/BinaryFunction.h"
+#include "bolt/Core/NoReturnAnalysis.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "bolt/Utils/Utils.h"
 #include "llvm/ADT/STLExtras.h"
@@ -183,6 +184,12 @@ BinaryContext::~BinaryContext() {
   for (std::pair<const uint64_t, JumpTable *> JTI : JumpTables)
     delete JTI.second;
   clearBinaryData();
+}
+
+NoReturnAnalysis &BinaryContext::getNoReturnAnalysis() {
+  if (!NoReturn)
+    NoReturn = std::make_unique<NoReturnAnalysis>(*this);
+  return *NoReturn;
 }
 
 Expected<std::unique_ptr<BinaryContext>> BinaryContext::createBinaryContext(
