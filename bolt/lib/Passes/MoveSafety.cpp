@@ -9,7 +9,6 @@
 #include "bolt/Passes/MoveSafety.h"
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
-#include "bolt/Core/RawCodeHandler.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/Support/Endian.h"
 

@@ -5,17 +5,37 @@
 
 # RUN: %clang %macho_cflags -c %s -o %t.o
 # RUN: %macho_lld %t.o -o %t.exe
-# RUN: llvm-bolt %t.exe -o /dev/null -v=2 | FileCheck %s
+# RUN: llvm-bolt %t.exe -o %t.bolt -v=2 | FileCheck %s
+# RUN: llvm-objdump -d --no-show-raw-insn %t.bolt \
+# RUN:   | FileCheck %s --check-prefix=CODE
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
+
 # CHECK-DAG: BOLT-INFO: _load_zero is skipped: unsupported instruction
 # CHECK-DAG: BOLT-INFO: _hinted_branch is skipped: unsupported instruction
 # CHECK-DAG: BOLT-INFO: _compare_branch is skipped: unsupported instruction
 # CHECK-DAG: BOLT-INFO: _debugger_trap is skipped: debugger trap (brk #0xf000)
 # CHECK-DAG: BOLT-INFO: _address_zero is skipped: PC-relative address with the zero register as destination
 # CHECK-DAG: BOLT-INFO: _page_zero is skipped: PC-relative address with the zero register as destination
-# CHECK:      BOLT-INFO:   3 functions ({{.*}}% of the code) are skipped: unsupported instruction
-# CHECK-NEXT: BOLT-INFO:   1 functions ({{.*}}% of the code) are skipped: debugger trap (brk #0xf000)
-# CHECK-NEXT: BOLT-INFO:   2 functions ({{.*}}% of the code) are skipped: PC-relative address with the zero register as destination
-# CHECK-NOT:  are skipped
+# CHECK:     BOLT-INFO: 1 out of 7 functions ({{.*}}% of the code) were optimized
+
+## The code that stays in place is not changed.
+# CODE:      <_load_zero>:
+# CODE-NEXT:   ldr xzr, 0x
+# CODE:      <_hinted_branch>:
+# CODE-NEXT:   cmp w0, #0x3
+# CODE:      <_debugger_trap>:
+# CODE-NEXT:   brk #0xf000
+# CODE-NEXT:   mov w0, #0x5
+# CODE:      <_address_zero>:
+# CODE-NEXT:   adr xzr, 0x
+# CODE-NEXT:   mov w0, #0x4
+# CODE:      <_page_zero>:
+# CODE-NEXT:   adrp xzr, 0x
+# CODE-NEXT:   mov w0, #0x8
+# CODE:      Disassembly of section __BOLT,__text:
+# CODE-NOT:  <_address_zero>:
+# CODE-NOT:  <_page_zero>:
+
   .text
 
 ## The load is done, and its result is not used.

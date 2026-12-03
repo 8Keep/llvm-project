@@ -7,11 +7,12 @@
 //===----------------------------------------------------------------------===//
 //
 // Finds the bytes of the code sections that the AArch64 code of an image
-// appears to load. When code is moved without relocations, nothing in the file
-// says which bytes of a code section are data that the program reads:
-// constants between functions, tables, or a function whose instructions are
-// compared or copied. Bytes that are loaded cannot be replaced, and what is
-// loaded is not known to be a function.
+// appears to load. When code is moved without relocations
+// (CodeMovementMode::EntryRedirect), nothing in the file says which bytes of a
+// code section are data that the program reads: constants between functions,
+// tables, or a function whose instructions are compared or copied. Bytes that
+// are loaded cannot be replaced, and what is loaded is not known to be a
+// function.
 //
 //===----------------------------------------------------------------------===//
 
@@ -32,10 +33,9 @@ public:
   /// Search the instructions of all functions of \p BC for loads from
   /// addresses in code sections: PC-relative loads, and loads through a
   /// register that one of the four instructions before the load set to an
-  /// address. Where a load takes its offset from a register, like an access to
-  /// a table, all bytes up to the end of the function that contains the address
-  /// count as loaded. Also follow a single direct branch from code that
-  /// computes the address to code that loads through it.
+  /// address, even before a branch to the code of the load. Where a load takes
+  /// its offset from a register, like an access to a table, all bytes up to the
+  /// end of the function that contains the address count as loaded.
   void scan(const BinaryContext &BC);
 
   /// Return true if the scan found a load of bytes between \p Address and \p

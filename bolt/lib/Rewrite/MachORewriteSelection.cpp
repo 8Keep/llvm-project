@@ -296,6 +296,12 @@ Error MachORewriteInstance::selectFunctionsToProcess() {
     }
 
     Unwind.setFunctionEntry(Function, FunctionEntry);
+    // Functions that are unwound differently are not identical.
+    Function.setUnwindInfoKey(
+        (uint64_t(FunctionEntry.Encoding) << 32) |
+        uint32_t(FunctionEntry.Personality
+                     ? FunctionEntry.Personality - ImageBase
+                     : 0));
   }
 
   return Error::success();

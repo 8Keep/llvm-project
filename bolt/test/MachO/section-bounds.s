@@ -12,7 +12,10 @@
 # RUN: %macho_lld %t.o -o %t.exe
 # RUN: llvm-objdump -d --no-show-raw-insn %t.exe \
 # RUN:   | FileCheck %s --check-prefix=INPUT
-# RUN: llvm-bolt %t.exe -o /dev/null -v=2 | FileCheck %s
+# RUN: llvm-bolt %t.exe -o %t.bolt -v=2 | FileCheck %s
+# RUN: llvm-objdump -d --no-show-raw-insn %t.bolt \
+# RUN:   | FileCheck %s --check-prefix=CODE
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
 
 ## The linker has replaced the `adrp` and the `add` of _in_adr.
 # INPUT:      <_in_adr>:
@@ -30,8 +33,31 @@
 # CHECK-DAG: BOLT-INFO: _in_adr is skipped: code or data with the address of the end of its section
 # CHECK-DAG: BOLT-INFO: _in_apart is skipped: code or data with the address of the end of its section
 # CHECK-DAG: BOLT-INFO: _in_left is skipped: code or data with the address of the end of its section
-# CHECK:     BOLT-INFO:   4 functions ({{.*}}% of the code) are skipped: code or data with the address of the end of its section
-# CHECK-NOT: are skipped
+# CHECK:      BOLT-INFO: 6 out of 10 functions ({{.*}}% of the code) were optimized
+# CHECK-NEXT: BOLT-INFO:   4 functions ({{.*}}% of the code) are skipped: code or data with the address of the end of its section
+# CHECK-NOT:  are skipped
+
+# CODE:      <_returns_inside>:
+# CODE-NEXT:   b 0x{{.*}} <_returns_inside>
+# CODE:      <_in_text>:
+# CODE-NEXT:   b 0x{{.*}} <_in_text>
+# CODE:      <_main>:
+# CODE-NEXT:   b 0x{{.*}} <_main>
+# CODE:      <_in_adrp>:
+# CODE-NEXT:   stp x29, x30, [sp, #-0x10]!
+# CODE:      <_in_adr>:
+# CODE-NEXT:   stp x29, x30, [sp, #-0x10]!
+# CODE:      <_in_apart>:
+# CODE-NEXT:   stp x29, x30, [sp, #-0x10]!
+# CODE:      <_in_far_apart>:
+# CODE-NEXT:   b 0x{{.*}} <_in_far_apart>
+# CODE:      <_in_start_only>:
+# CODE-NEXT:   b 0x{{.*}} <_in_start_only>
+# CODE:      <_in_left>:
+# CODE-NEXT:   mov w0, #0x0
+# CODE:      <_in_right>:
+# CODE-NEXT:   b 0x{{.*}} <_in_right>
+
 .macro PROLOGUE
   .cfi_startproc
   stp x29, x30, [sp, #-16]!
@@ -61,8 +87,8 @@ _returns_inside:
   ret
   .cfi_endproc
 
-## The bounds of __TEXT,__text itself are not checked: its functions are not
-## skipped by this check.
+## The bounds of __TEXT,__text itself are not checked: its functions are
+## emitted, and a program that checks like this one gets another result.
   .globl _in_text
   .p2align 2
 _in_text:
@@ -155,7 +181,7 @@ _in_apart:
   EPILOGUE
 
 ## With four instructions between them, which BOLT does not see: the function
-## is not kept in place by this check.
+## is emitted.
   .section __TEXT,__far_apart,regular,pure_instructions
   .globl _in_far_apart
   .p2align 6

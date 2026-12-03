@@ -33,13 +33,90 @@
 # RUN: FileCheck %s --check-prefix=READER --implicit-check-not=BOLT- < %t.stderr
 # RUN: FileCheck %s --check-prefixes=START,PROFILE,END < %t.log
 
+## An option that is not supported for a Mach-O file. BOLT rejects it when
+## it reads the options.
+# RUN: not %macho_bolt %t.exe -o %t.out --inline-memcpy > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefix=START --implicit-check-not=BOLT-ERROR < %t.stdout
+# RUN: FileCheck %s --check-prefixes=OPTION,END -DOPTION=inline-memcpy --implicit-check-not=BOLT-INFO < %t.stderr
+# RUN: not %macho_bolt %t.exe -o %t.out --inline-memcpy --log-file=%t.log > %t.stdout 2> %t.stderr
+# RUN: count 0 < %t.stdout
+# RUN: FileCheck %s --allow-empty --check-prefix=TERMINAL < %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,OPTION,END -DOPTION=inline-memcpy < %t.log
+# RUN: not %macho_bolt %t.exe -o %t.out --memcpy1-spec=_main > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefix=START --implicit-check-not=BOLT-ERROR < %t.stdout
+# RUN: FileCheck %s --check-prefixes=OPTION,END -DOPTION=memcpy1-spec --implicit-check-not=BOLT-INFO < %t.stderr
+# RUN: not %macho_bolt %t.exe -o %t.out --memcpy1-spec=_main --log-file=%t.log > %t.stdout 2> %t.stderr
+# RUN: count 0 < %t.stdout
+# RUN: FileCheck %s --allow-empty --check-prefix=TERMINAL < %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,OPTION,END -DOPTION=memcpy1-spec < %t.log
+
+# RUN: not %macho_bolt %t.exe -o %t.out -plt=hot > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefix=START --implicit-check-not=BOLT-ERROR < %t.stdout
+# RUN: FileCheck %s --check-prefixes=OPTION,END -DOPTION=plt --implicit-check-not=BOLT-INFO < %t.stderr
+# RUN: not %macho_bolt %t.exe -o %t.out -plt=hot --log-file=%t.log > %t.stdout 2> %t.stderr
+# RUN: count 0 < %t.stdout
+# RUN: FileCheck %s --allow-empty --check-prefix=TERMINAL < %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,OPTION,END -DOPTION=plt < %t.log
+
+## A pass that returns a fatal error: a list of functions
+## that cannot be opened. The passes before it have run.
+# RUN: rm -f %t.order
+# DEFINE: %{order} = --reorder-functions=hfsort --function-order=%t.order
+# RUN: not %macho_bolt %t.exe -o %t.out %{order} > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,PASSES --implicit-check-not=BOLT-ERROR < %t.stdout
+# RUN: FileCheck %s --check-prefixes=ORDER,END --implicit-check-not=BOLT-INFO < %t.stderr
+# RUN: not %macho_bolt %t.exe -o %t.out %{order} --log-file=%t.log > %t.stdout 2> %t.stderr
+# RUN: count 0 < %t.stdout
+# RUN: FileCheck %s --allow-empty --check-prefix=TERMINAL < %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,PASSES,ORDER,END < %t.log
+
+## An error on which llvm-bolt exits where it is found, in code that the
+## rewriter calls: a pass that rejects its option, a list of functions that
+## cannot be opened when the functions are selected, and two options that
+## exclude each other. What llvm-bolt printed up to there, and the error, are in
+## the log file.
+# RUN: not %macho_bolt %t.exe -o %t.out --reg-reassign > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,PASSES --implicit-check-not=BOLT-ERROR < %t.stdout
+# RUN: FileCheck %s --check-prefixes=REG-REASSIGN,END --implicit-check-not=BOLT-INFO < %t.stderr
+## Without a log file, the lines of the two standard streams are in the
+## order in which they were printed when both go to one place.
+# RUN: not %macho_bolt %t.exe -o %t.out --reg-reassign 2>&1 \
+# RUN:   | FileCheck %s --check-prefixes=START,PASSES,REG-REASSIGN,END
+# DEFINE: %{log} = not %macho_bolt %t.exe -o %t.out --log-file=%t.log
+# RUN: %{log} --reg-reassign 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
+# RUN: FileCheck %s --check-prefixes=START,PASSES,REG-REASSIGN,END < %t.log
+# RUN: %{log} --three-way-branch 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
+# RUN: FileCheck %s --check-prefixes=START,PASSES,THREE-WAY,END < %t.log
+# RUN: %{log} --cmov-conversion 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
+# RUN: FileCheck %s --check-prefixes=START,PASSES,CMOV,END < %t.log
+# RUN: %{log} --jt-footprint-reduction 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
+# RUN: FileCheck %s --check-prefixes=START,PASSES,JT-FOOTPRINT,END < %t.log
+# RUN: %{log} --insert-retpolines 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
+# RUN: FileCheck %s --check-prefixes=START,PASSES,RETPOLINES,END < %t.log
+# RUN: %{log} --stoke 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
+# RUN: FileCheck %s --check-prefixes=START,PASSES,STOKE,END < %t.log
+# RUN: %{log} --reorder-functions=user --function-order=%t.order 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
+# RUN: FileCheck %s --check-prefixes=START,ORDER,END < %t.log
+# RUN: %{log} --funcs=_main --skip-funcs=_main 2>&1 | FileCheck %s --allow-empty --check-prefix=TERMINAL
+# RUN: FileCheck %s --check-prefixes=START,SELECTION,END < %t.log
+
 # RUN: not ls %t.out
 
 # TERMINAL-NOT: BOLT-
 # START:    BOLT-INFO: Target architecture: aarch64
+# PASSES:   BOLT-INFO: 0 out of 1 functions in the binary (0.0%) have non-empty execution profile
 # RESERVED: {{^}}BOLT-ERROR: the input defines the symbol __BOLT_reserved. Names that start with __BOLT_ are reserved
 # READER:   expected decimal number
 # PROFILE:  {{^}}BOLT-ERROR: 'cannot pre-process profile':
+# OPTION:   {{^}}BOLT-ERROR: -[[OPTION]] is not supported for Mach-O files
+# REG-REASSIGN: {{^}}BOLT-ERROR: reg-reassign is specific to X86
+# THREE-WAY:    {{^}}BOLT-ERROR: three way branch is supported only on X86
+# CMOV:         {{^}}BOLT-ERROR: CMOV conversion is specific to X86
+# JT-FOOTPRINT: {{^}}BOLT-ERROR: jt-footprint-reduction is supported only on X86
+# RETPOLINES:   {{^}}BOLT-ERROR: retpoline-insertion is specific to X86
+# STOKE:        {{^}}BOLT-ERROR: stoke-get-stat is specific to X86
+# ORDER:        {{^}}FATAL BOLT-ERROR: Ordered functions file "{{.*}}.order" can't be opened.
+# SELECTION:    {{^}}BOLT-ERROR: cannot select functions to process and skip at the same time. Please use only one type of selection.
 # END-NOT:  BOLT-
 
   .text

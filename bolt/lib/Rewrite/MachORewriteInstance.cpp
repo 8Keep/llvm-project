@@ -6,26 +6,38 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Reads linked arm64 Mach-O images for inspection.
+// This file implements the steps that MachORewriteInstance runs to turn the
+// input into the output: reading the file, the options, the profile,
+// disassembly, the optimization passes, emission and linking, the layout of the
+// new segments, and writing the file.
 //
 //===----------------------------------------------------------------------===//
 
 #include "bolt/Rewrite/MachORewriteInstance.h"
 #include "MachORewriteInternal.h"
 #include "bolt/Core/BinaryContext.h"
+#include "bolt/Core/BinaryEmitter.h"
 #include "bolt/Core/BinaryFunction.h"
 #include "bolt/Core/MCPlusBuilder.h"
+#include "bolt/Core/ParallelUtilities.h"
 #include "bolt/Passes/BinaryPasses.h"
 #include "bolt/Passes/PLTCall.h"
 #include "bolt/Profile/ProfileReaderBase.h"
+#include "bolt/Rewrite/BinaryPassManager.h"
+#include "bolt/Rewrite/JITLinkLinker.h"
 #include "bolt/Rewrite/MachOWriter.h"
 #include "bolt/Rewrite/RewriteInstance.h"
 #include "bolt/Utils/CommandLineOpts.h"
 #include "bolt/Utils/Utils.h"
 #include "llvm/BinaryFormat/MachO.h"
+#include "llvm/MC/MCObjectStreamer.h"
 #include "llvm/Object/MachO.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/Errc.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/ToolOutputFile.h"
 #include <map>
 #include <memory>
 
@@ -34,15 +46,23 @@ namespace opts {
 using namespace llvm;
 extern cl::opt<bolt::FrameOptimizationType> FrameOptimization;
 extern cl::opt<bolt::IndirectCallPromotionType> ICP;
-extern cl::opt<bolt::PLTCall::OptType> PLT;
-extern cl::opt<std::string> PrintOnlyFile;
+extern cl::opt<bool> KeepTmp;
 extern cl::opt<bool> Lite;
+extern cl::opt<bolt::PLTCall::OptType> PLT;
 extern cl::opt<bool> PrintAll;
 extern cl::opt<bool> PrintCFG;
 extern cl::opt<bool> PrintDisasm;
+extern cl::opt<std::string> PrintOnlyFile;
 extern cl::opt<std::string> SaveProfile;
 // The check that the inliner makes before it does anything.
 extern bool inliningEnabled();
+
+static cl::opt<bool> MachOKeepUUID(
+    "macho-keep-uuid",
+    cl::desc("keep the UUID of a Mach-O input file instead of giving the "
+             "output a new one"),
+    cl::cat(BoltCategory));
+
 } // namespace opts
 
 namespace llvm {
@@ -119,6 +139,12 @@ MachORewriteInstance::create(object::MachOObjectFile *InputFile,
   if (Err)
     return std::move(Err);
   return std::move(MachORI);
+}
+
+StringRef MachORewriteInstance::findOwnOptionOnCommandLine() {
+  if (opts::MachOKeepUUID.getNumOccurrences())
+    return opts::MachOKeepUUID.ArgStr;
+  return StringRef();
 }
 
 MachORewriteInstance::MachORewriteInstance(object::MachOObjectFile *InputFile,
@@ -247,9 +273,13 @@ Error MachORewriteInstance::discoverStorage() {
   if (!WriterOrErr)
     return WriterOrErr.takeError();
   Writer = std::move(*WriterOrErr);
+  Writer->setKeepUUID(opts::MachOKeepUUID);
+  Writer->setOutputName(opts::OutputFilename);
 
   ImageBase = Writer->getImageBase();
   NewSegmentAddress = Writer->getNewSegmentAddress();
+  NewSegmentEndAddress = NewSegmentAddress;
+  NewCodeEndAddress = NewSegmentAddress;
 
   if (NewSegmentAddress - ImageBase > MaxImageSize)
     return createStringError(
@@ -415,11 +445,33 @@ Error MachORewriteInstance::adjustCommandLineOptions() {
   // known about a reference from the code that stays in place is that it uses
   // the original address of its target.
   BC->setCodeMovementMode(CodeMovementMode::EntryRedirect);
+
+  // The entry of the original code is redirected once output addresses are
+  // known.
+  opts::ForcePatch = false;
+
   if (opts::Lite.getNumOccurrences() == 0)
     opts::Lite = true;
   if (opts::Lite)
     BC->outs() << "BOLT-INFO: enabling lite mode\n";
 
+  if (!opts::AlignText.getNumOccurrences())
+    opts::AlignText = 64;
+  if (opts::AlignText < opts::AlignFunctions)
+    opts::AlignText = (unsigned)opts::AlignFunctions;
+
+  // Mirror alignment-related command line options onto BinaryContext so passes
+  // and the emitter can read them via BC instead of touching opts::*.
+  BC->AlignText = opts::AlignText;
+  BC->AlignFunctions = opts::AlignFunctions;
+  BC->AlignBlocks = opts::AlignBlocks;
+  BC->AlignBlocksMinSize = opts::AlignBlocksMinSize;
+  BC->AlignBlocksThreshold = opts::AlignBlocksThreshold;
+  BC->AlignFunctionsMaxBytes = opts::AlignFunctionsMaxBytes;
+  BC->BlockAlignment = opts::BlockAlignment;
+  BC->PreserveBlocksAlignment = opts::PreserveBlocksAlignment;
+  BC->UseCompactAligner = opts::UseCompactAligner;
+  BC->X86AlignBranchBoundaryHotOnly = opts::X86AlignBranchBoundaryHotOnly;
   return Error::success();
 }
 
@@ -596,6 +648,23 @@ Error MachORewriteInstance::checkRuntimeMetadata() const {
                          "update them");
 }
 
+void MachORewriteInstance::registerStubNames() {
+  DyldInfo.forEachImportStub([&](const MachODyldInfo::ImportStub &Stub) {
+    if (!Stub.Name)
+      return;
+    // The names of C functions have a prefix in a Mach-O file. A name can
+    // have a stub in more than one section, or for more than one library:
+    // the first one keeps the name.
+    StringRef Name = *Stub.Name;
+    Name.consume_front("_");
+    const std::string StubName = (Name + "@PLT").str();
+    if (BC->getBinaryDataByName(StubName))
+      return;
+    BC->registerNameAtAddress(StubName, Stub.Address, Stub.Size,
+                              /*Alignment=*/4);
+  });
+}
+
 Error MachORewriteInstance::disassembleFunctions() {
   const auto *FileBegin =
       reinterpret_cast<const uint8_t *>(InputFile->getData().data());
@@ -618,6 +687,32 @@ Error MachORewriteInstance::disassembleFunctions() {
     if (!shouldDisassemble(Function))
       continue;
 
+    // A function with an unknown end or an indirect jump needs more than
+    // the compact description and ordinary control-flow graph.
+    const RawCodeHandler &Raw = BC->getRawCodeHandler();
+    const uint64_t Last = Function.getSize() - 4;
+    const auto End =
+        Raw.classify(support::endian::read32le(FunctionData->data() + Last));
+    if (End.Kind != RawCodeHandler::InstKind::Return &&
+        End.Kind != RawCodeHandler::InstKind::Branch) {
+      skipFunction(Function, SkipReason::UnsupportedControlFlow);
+      continue;
+    }
+    bool HasUnknownJump = false;
+    for (uint64_t Off = 0; Off < Function.getSize(); Off += 4) {
+      const uint32_t Word =
+          support::endian::read32le(FunctionData->data() + Off);
+      const auto Info = Raw.classify(Word);
+      if (Info.Kind == RawCodeHandler::InstKind::IndirectBranch) {
+        HasUnknownJump = true;
+        break;
+      }
+    }
+    if (HasUnknownJump) {
+      skipFunction(Function, SkipReason::UnsupportedControlFlow);
+      continue;
+    }
+
     bool DisasmFailed = false;
     if (Error Fatal = handleErrors(Function.disassemble(),
                                    [&](std::unique_ptr<BOLTError> E) -> Error {
@@ -632,6 +727,21 @@ Error MachORewriteInstance::disassembleFunctions() {
       continue;
     }
 
+    bool UnsupportedAuth = false;
+    for (uint64_t Offset = 0; Offset < Function.getSize(); Offset += 4) {
+      const MCInst *Inst = Function.getInstructionAtOffset(Offset);
+      if (!Inst)
+        continue;
+      if (BC->MIB->usesPCForPAuth(*Inst) || BC->MIB->isPAuthOnLR(*Inst) ||
+          BC->MIB->isPAuthAndRet(*Inst)) {
+        UnsupportedAuth = true;
+        break;
+      }
+    }
+    if (UnsupportedAuth) {
+      skipFunction(Function, SkipReason::UnsupportedInstruction);
+      continue;
+    }
     if (opts::PrintAll || opts::PrintDisasm)
       Function.print(BC->outs(), "after disassembly");
   }
@@ -646,10 +756,8 @@ Error MachORewriteInstance::disassembleFunctions() {
     if (!shouldDisassemble(Function))
       continue;
 
-    if (!Function.isSimple()) {
+    if (!Function.isSimple())
       skipFunction(Function, SkipReason::UnsupportedControlFlow);
-      continue;
-    }
   }
   return Error::success();
 }
@@ -683,6 +791,7 @@ void MachORewriteInstance::postProcessFunctions() {
     BC->TotalScore += Function.getFunctionScore();
     BC->SumExecutionCount += Function.getKnownExecutionCount();
   }
+
   // Without relocations, BOLT cannot find every destination of an indirect
   // branch and all the data that refers to the code. A function is emitted only
   // if its control flow is complete. Its original code stays in place for
@@ -691,11 +800,310 @@ void MachORewriteInstance::postProcessFunctions() {
     BinaryFunction &Function = BFI.second;
     if (Function.isIgnored())
       continue;
-    if (!Function.isSimple() || !Function.hasCFG()) {
+    if (!Function.isSimple() || !Function.hasCFG() ||
+        Function.hasUnknownControlFlow() || Function.hasJumpTables()) {
       skipFunction(Function, SkipReason::UnsupportedControlFlow);
       continue;
     }
   }
+}
+
+Expected<MachOWriter::LayoutPlan>
+MachORewriteInstance::planLayout(unsigned CodeSections, uint64_t Table) const {
+  MachOWriter::LayoutRequest R;
+  R.SegmentCommandBytes = MachOWriter::getSegmentCommandSize(CodeSections);
+  R.UnwindSize = Table;
+  R.AddSymbols = CodeSections != 0;
+  R.NewSectionCount = CodeSections;
+  auto P = Writer->planLayout(R);
+  if (!P)
+    return createRejection("cannot plan Mach-O layout", P.takeError());
+  return *P;
+}
+
+Error MachORewriteInstance::runOptimizationPasses() {
+  // An error of a pass that is not fatal is printed, and the run continues.
+  return handleErrors(BinaryFunctionPassManager::runAllPasses(*BC),
+                      [&](std::unique_ptr<BOLTError> E) -> Error {
+                        if (E->isFatal())
+                          return Error(std::move(E));
+                        if (!E->getMessage().empty())
+                          E->log(BC->errs());
+                        return Error::success();
+                      });
+}
+
+/// Return true if \p Section is a note for the tools that read an ELF file.
+static bool isELFNote(const BinarySection &Section) {
+  return Section.isNote() || Section.getName().starts_with(".note.");
+}
+
+Error MachORewriteInstance::mapFileSections(
+    BOLTLinker::SectionMapper MapSection) {
+  BC->deregisterUnusedSections();
+
+  // Map code first so read-only data cannot split the instruction range.
+  uint64_t Address = BC->LayoutStartAddress;
+  auto mapSection = [&](BinarySection &Section) {
+    Address = alignTo(Address, Section.getAlignment());
+    LLVM_DEBUG(dbgs() << "BOLT: mapping " << Section.getName() << " to 0x"
+                      << Twine::utohexstr(Address) << '\n');
+    Section.setOutputAddress(Address);
+    MapSection(Section, Address);
+    Address += Section.getOutputSize();
+  };
+
+  std::vector<BinarySection *> TextSections;
+  for (BinarySection &Section : BC->textSections())
+    if (Section.hasValidSectionID() && !Section.hasSectionRef())
+      TextSections.push_back(&Section);
+  llvm::stable_sort(
+      TextSections, [&](const BinarySection *A, const BinarySection *B) {
+        return BC->compareSectionNames(A->getName(), B->getName());
+      });
+  for (BinarySection *Section : TextSections)
+    mapSection(*Section);
+  NewCodeEndAddress = Address;
+
+  for (BinarySection &Section : BC->allocatableSections()) {
+    if (Section.isLinkOnly() || !Section.hasValidSectionID() ||
+        Section.hasSectionRef() || Section.isText())
+      continue;
+    if (isELFNote(Section))
+      continue;
+    if (Section.isWritable()) {
+      return createRejection("cannot place writable section " +
+                             Section.getName() + " into a Mach-O file");
+    }
+    mapSection(Section);
+  }
+  NewSegmentEndAddress = Address;
+  return Error::success();
+}
+
+Error MachORewriteInstance::emitAndLink() {
+  SmallString<0> ObjectBuffer;
+  raw_svector_ostream OS(ObjectBuffer);
+
+  // Implicitly MCObjectStreamer takes ownership of MCAsmBackend (MAB)
+  // and MCCodeEmitter (MCE). ~MCObjectStreamer() will delete these
+  // two instances.
+  std::unique_ptr<MCStreamer> Streamer = BC->createStreamer(OS);
+
+  emitBinaryContext(*Streamer, *BC, getOrgSecPrefix());
+  Streamer->finish();
+  if (Streamer->getContext().hadError())
+    return createRejection("Emission failed.");
+
+  if (opts::KeepTmp)
+    saveObject(ObjectBuffer);
+
+  // Get output object as ObjectFile.
+  std::unique_ptr<MemoryBuffer> ObjectMemBuffer =
+      MemoryBuffer::getMemBuffer(ObjectBuffer, "in-memory object file", false);
+
+  auto Concrete = createLinker();
+  // The linker calls this in the middle of the link, which fails with its
+  // rejection.
+  auto Mapper = [this](BOLTLinker::SectionMapper MapSection) {
+    return mapFileSections(std::move(MapSection));
+  };
+  if (Error E =
+          Concrete->linkObject(ObjectMemBuffer->getMemBufferRef(), Mapper)) {
+    if (E.isA<RejectionError>())
+      return E;
+    return createRejection("JITLink failed: " + toString(std::move(E)));
+  }
+  Linker = std::move(Concrete);
+
+  // Update output addresses based on the new section map and layout.
+  updateOutputValues(*Linker);
+  return Error::success();
+}
+
+Error MachORewriteInstance::createNewSegments(MachOWriter::Segment &Code) {
+  // The contents of the new segment.
+  Code.Name = getBOLTSegmentName().str();
+  Code.Address = NewSegmentAddress;
+  Code.Prot = MachO::VM_PROT_READ | MachO::VM_PROT_EXECUTE;
+  Code.Contents.resize(NewSegmentEndAddress - NewSegmentAddress);
+  Code.VMSize = Code.Contents.size();
+  for (BinarySection &Section : BC->allocatableSections()) {
+    if (Section.isLinkOnly() || !Section.hasValidSectionID() ||
+        Section.hasSectionRef() || !Section.getOutputSize() ||
+        isELFNote(Section))
+      continue;
+    if (Section.isWritable())
+      return createStringError(
+          errc::invalid_argument,
+          "internal error: writable linked output section " +
+              Section.getName());
+    uint64_t Offset = Section.getOutputAddress() - Code.Address;
+    if (Offset > Code.VMSize || Section.getOutputSize() > Code.VMSize - Offset)
+      return createStringError(
+          errc::invalid_argument,
+          "internal error: unmapped Mach-O output section " +
+              Section.getName());
+    StringRef Bytes = Section.getOutputContents();
+    if (Bytes.size() != Section.getOutputSize())
+      return createStringError(errc::invalid_argument,
+                               "internal error: inconsistent linked size for " +
+                                   Section.getName());
+    memcpy(Code.Contents.data() + Offset, Bytes.data(), Bytes.size());
+  }
+  return Error::success();
+}
+
+void MachORewriteInstance::addCodeSections(MachOWriter::Segment &Code) const {
+  if (!CodeSections)
+    return;
+  MachOWriter::Section Text;
+  Text.Name = "__text";
+  Text.Address = NewSegmentAddress;
+  Text.Size = NewSegmentEndAddress - NewSegmentAddress;
+  Text.Align = 2;
+  Text.Flags = MachO::S_REGULAR | MachO::S_ATTR_SOME_INSTRUCTIONS;
+  if (NewSegmentEndAddress == NewCodeEndAddress)
+    Text.Flags |= MachO::S_ATTR_PURE_INSTRUCTIONS;
+  Code.Sections.push_back(Text);
+}
+
+Error MachORewriteInstance::finalizeLinkedCode() {
+  uint64_t NumEmitted = 0;
+  for (const BinaryFunction *Function : BC->getAllBinaryFunctions())
+    NumEmitted += Function->isEmitted();
+  if (NumEmitted == 0) {
+    Expected<MachOWriter::LayoutPlan> Minimum = planLayout(0, 0);
+    if (!Minimum)
+      return Minimum.takeError();
+    if (!Minimum->Fits)
+      return createRejection(
+          "Mach-O layout",
+          createStringError(errc::no_space_on_device,
+                            Twine("no room for the load command of a new "
+                                  "segment: ") +
+                                Twine(Minimum->LoadCommandSpace) +
+                                " bytes are free, " +
+                                Twine(MachOWriter::getSegmentCommandSize(0)) +
+                                " are required"));
+    BC->errs() << "BOLT-WARNING: no functions were emitted: the output runs "
+                  "the code of the input\n";
+  }
+
+  MachOWriter::Segment Code;
+  if (Error E = createNewSegments(Code))
+    return E;
+
+  uint64_t NumRedirected = 0;
+  if (NumEmitted) {
+    auto Table = Unwind.buildLinkedUnwindInfo();
+    if (!Table)
+      return Table.takeError();
+    auto Named = planLayout(1, Table->size());
+    if (!Named)
+      return Named.takeError();
+    if (!Named->Fits || !Named->SectionOrdinalsFit)
+      return createRejection(
+          "no room for the new code, its section or the compact unwind table");
+    CodeSections = 1;
+    if (Error E = redirectEntries(NumRedirected))
+      return E;
+    Writer->setUnwindInfo(std::move(*Table));
+    addCodeSections(Code);
+    NewSegments.push_back(std::move(Code));
+  }
+
+  BC->outs() << "BOLT-INFO: " << NumEmitted << " functions were emitted, "
+             << NumRedirected << " of them are redirected from their "
+             << "original code\n";
+  return Error::success();
+}
+
+void MachORewriteInstance::registerNewCode() {
+  // The code has symbols if it has a section.
+  const bool HasSymbols = CodeSections != 0;
+  for (BinaryFunction *Function : BC->getAllBinaryFunctions()) {
+    if (!Function->isEmitted() || Function->isInjected())
+      continue;
+    for (const FunctionFragment &FF : Function->getLayout().fragments()) {
+      const bool IsMain = FF.isMainFragment();
+      const uint64_t Address =
+          IsMain ? Function->getOutputAddress() : FF.getAddress();
+      const uint64_t Size =
+          IsMain ? Function->getOutputSize() : FF.getImageSize();
+      if (!Size)
+        continue;
+      Writer->addFunctionStart(Address);
+      if (!HasSymbols)
+        continue;
+      // The new code of a function has the name of the function.
+      const StringRef Name = NameResolver::restore(
+          Function->getSymbol(FF.getFragmentNum())->getName());
+      Writer->addSymbol(Name, Address);
+    }
+  }
+}
+
+Error MachORewriteInstance::rewriteFile() {
+  registerNewCode();
+  for (MachOWriter::Segment &Segment : NewSegments)
+    Writer->addSegment(std::move(Segment));
+
+  // The kernel caches code signatures by vnode. Replace the destination
+  // with a new vnode, but only after the complete signed image is on disk.
+  SmallString<128> TempPath;
+  int FD;
+  if (std::error_code EC = sys::fs::createUniqueFile(
+          opts::OutputFilename + ".tmp-%%%%%%", FD, TempPath, sys::fs::OF_None,
+          sys::fs::owner_read | sys::fs::owner_write))
+    return createFileError(opts::OutputFilename, EC);
+  ToolOutputFile Out(TempPath, FD);
+  Error E = Writer->write(Out.os());
+  Out.os().close();
+  if (std::error_code EC = Out.os().error()) {
+    Out.os().clear_error();
+    return joinErrors(std::move(E), createFileError(opts::OutputFilename, EC));
+  }
+  if (E)
+    return E;
+  if (std::error_code EC = sys::fs::setPermissions(
+          TempPath, static_cast<sys::fs::perms>(sys::fs::perms::all_all &
+                                                ~sys::fs::getUmask())))
+    return createFileError(opts::OutputFilename, EC);
+  if (std::error_code EC = sys::fs::rename(TempPath, opts::OutputFilename))
+    return createFileError(opts::OutputFilename, EC);
+  Out.keep();
+  for (const std::string &Note : Writer->getNotes())
+    BC->outs() << "BOLT-INFO: " << Note << '\n';
+  return Error::success();
+}
+
+void MachORewriteInstance::printStatistics() const {
+  uint64_t NumFunctions = 0;
+  uint64_t CodeSize = 0;
+  uint64_t NumEmitted = 0;
+  uint64_t EmittedSize = 0;
+  for (const auto &BFI : BC->getBinaryFunctions()) {
+    const BinaryFunction &Function = BFI.second;
+    ++NumFunctions;
+    CodeSize += Function.getSize();
+    if (Function.isEmitted()) {
+      ++NumEmitted;
+      EmittedSize += Function.getSize();
+    }
+  }
+  if (!NumFunctions)
+    return;
+  BC->outs() << "BOLT-INFO: " << NumEmitted << " out of " << NumFunctions
+             << " functions ("
+             << format("%.1f",
+                       100.0 * EmittedSize / std::max<uint64_t>(CodeSize, 1))
+             << "% of the code) were optimized\n";
+  Skipped.print(BC->outs(), CodeSize);
+  const uint64_t NumExplained = NumEmitted + Skipped.getNumFunctions();
+  if (NumExplained < NumFunctions)
+    BC->outs() << "BOLT-INFO:   " << NumFunctions - NumExplained
+               << " functions are skipped: not emitted by a pass\n";
 }
 
 Error MachORewriteInstance::run() { return exitOnRejection(*BC, runSteps()); }
@@ -708,9 +1116,17 @@ Error MachORewriteInstance::runSteps() {
 
   if (Error E = discoverStorage())
     return E;
+  if (opts::Instrument)
+    return createRejection("arm64 Mach-O instrumentation is not supported");
   if (Error E = readSpecialSections())
     return E;
 
+  const auto EH = BC->getSectionByName("__TEXT,__eh_frame");
+  const bool InspectOnly = EH.begin() != EH.end();
+  if (InspectOnly &&
+      !(opts::PrintSections && opts::OutputFilename == "/dev/null"))
+    return createRejection(
+        "Mach-O rewriting requires an image without __TEXT,__eh_frame");
   if (Error E = adjustCommandLineOptions())
     return E;
 
@@ -718,6 +1134,8 @@ Error MachORewriteInstance::runSteps() {
 
   if (Error E = discoverFileObjects())
     return E;
+  registerStubNames();
+
   if (Error E = checkRuntimeMetadata())
     return E;
 
@@ -743,15 +1161,32 @@ Error MachORewriteInstance::runSteps() {
   postProcessFunctions();
   checkSectionBounds();
 
-  uint64_t TotalSize = 0;
-  for (const auto &BFI : BC->getBinaryFunctions())
-    TotalSize += BFI.second.getSize();
-  Skipped.print(BC->outs(), TotalSize);
-  if (opts::Instrument || opts::OutputFilename != "/dev/null")
-    return createRejection("arm64 Mach-O rewriting is not supported; use "
-                           "-v=2 -o /dev/null to inspect the input");
-  BC->outs() << "BOLT-INFO: skipping writing final binary to disk\n";
-  return Error::success();
+  if (InspectOnly) {
+    uint64_t TotalSize = 0;
+    for (const auto &BFI : BC->getBinaryFunctions())
+      TotalSize += BFI.second.getSize();
+    Skipped.print(BC->outs(), TotalSize);
+    BC->outs() << "BOLT-INFO: skipping writing final binary to disk\n";
+    return Error::success();
+  }
+
+  if (Error E = runOptimizationPasses())
+    return E;
+
+  if (Error E = emitAndLink())
+    return E;
+
+  printStatistics();
+
+  if (Error E = finalizeLinkedCode())
+    return E;
+
+  if (opts::OutputFilename == "/dev/null") {
+    BC->outs() << "BOLT-INFO: skipping writing final binary to disk\n";
+    return Error::success();
+  }
+
+  return rewriteFile();
 }
 
 } // namespace bolt

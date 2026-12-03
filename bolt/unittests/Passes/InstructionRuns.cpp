@@ -18,6 +18,10 @@ using namespace llvm::bolt;
 namespace {
 
 using SectionKind = AArch64TestImage::SectionKind;
+
+/// The arguments that forEachBranchContinuation() passes to its callback: the
+/// address and the number of words of the code before a branch with the branch,
+/// and of the code at the target of the branch.
 using Continuation = std::tuple<uint64_t, uint64_t, uint64_t, uint64_t>;
 using Continuations = std::vector<Continuation>;
 

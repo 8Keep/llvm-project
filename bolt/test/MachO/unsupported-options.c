@@ -164,15 +164,20 @@
 // KEEP: keep
 
 // The values of the same options that BOLT supports are accepted.
-// RUN: llvm-bolt %t.exe -o /dev/null --print-sections --align-functions=64 \
-// RUN:   --block-alignment=16 --align-text=16384 \
-// RUN:   --indirect-call-promotion=none --frame-opt=none \
-// RUN:   --split-strategy=profile2 -plt=none \
-// RUN:   | FileCheck %s --check-prefix=INSPECT
-// INSPECT: BOLT-INFO: __TEXT,__text,
-// RUN: not llvm-bolt %t.exe -o %t.out 2>&1 | FileCheck %s --check-prefix=READONLY
-// READONLY: arm64 Mach-O rewriting is not supported
-// RUN: not ls %t.out
+// RUN: llvm-bolt %t.exe -o %t.a4 --align-functions=4 \
+// RUN:   | FileCheck %s --check-prefix=ACCEPTED
+// RUN: llvm-bolt %t.exe -o %t.a64 --align-functions=64 \
+// RUN:   | FileCheck %s --check-prefix=ACCEPTED
+// RUN: llvm-bolt %t.exe -o %t.split --reorder-blocks=reverse \
+// RUN:   --split-functions --split-strategy=random2 --bolt-seed=1 \
+// RUN:   | FileCheck %s --check-prefix=ACCEPTED
+// RUN: llvm-bolt %t.exe -o %t.none --indirect-call-promotion=none \
+// RUN:   --frame-opt=none --split-strategy=profile2 -plt=none \
+// RUN:   | FileCheck %s --check-prefix=ACCEPTED
+// RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe 3 && %t.a4 3 && %t.a64 3 %}
+// RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.split 3 && %t.none 3 %}
+
+// ACCEPTED: BOLT-INFO: 3 out of 3 functions (100.0% of the code) were optimized
 
 __attribute__((noinline)) int odd(int x) { return x * 3 + 1; }
 

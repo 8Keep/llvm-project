@@ -171,6 +171,14 @@ void boltMode(int argc, char **argv) {
     fail("expected -o=<output file> option.");
 }
 
+/// An option that only the rewriter of arm64 Mach-O files reads is an error
+/// for every other input.
+static void rejectArm64MachOOptions(raw_ostream *Log = nullptr) {
+  const StringRef Option = MachORewriteInstance::findOwnOptionOnCommandLine();
+  if (!Option.empty())
+    fail("--" + Option + " requires an arm64 Mach-O input", ToolName, Log);
+}
+
 static std::unique_ptr<RewriteInstanceBase>
 createRewriter(Binary &Bin, int Argc, char **Argv, StringRef ToolPath,
                raw_ostream &Out, raw_ostream &Err, raw_ostream *Log) {
@@ -180,8 +188,10 @@ createRewriter(Binary &Bin, int Argc, char **Argv, StringRef ToolPath,
       report_error(opts::InputFilename, Result.takeError(), Log);
     return std::move(*Result);
   };
-  if (auto *ELF = dyn_cast<ELFObjectFileBase>(&Bin))
+  if (auto *ELF = dyn_cast<ELFObjectFileBase>(&Bin)) {
+    rejectArm64MachOOptions();
     return take(RewriteInstance::create(ELF, Argc, Argv, ToolPath, Out, Err));
+  }
   if (auto *MachO = dyn_cast<MachOObjectFile>(&Bin)) {
     if (opts::AggregateOnly)
       failFile(opts::InputFilename,
@@ -195,8 +205,10 @@ createRewriter(Binary &Bin, int Argc, char **Argv, StringRef ToolPath,
       failFile(opts::InputFilename,
                "--report-json is not supported for Mach-O files", Log);
     // The x86-64 Mach-O rewriter has its own pipeline.
-    if (MachO->getArch() == Triple::x86_64)
+    if (MachO->getArch() == Triple::x86_64) {
+      rejectArm64MachOOptions(Log);
       return take(MachOX86RewriteInstance::create(MachO, ToolPath, Out, Err));
+    }
     return take(MachORewriteInstance::create(MachO, ToolPath, Out, Err));
   }
   if (isa<MachOUniversalBinary>(&Bin))
@@ -311,6 +323,7 @@ int main(int argc, char **argv) {
   Binary &Binary2 = *BinaryOrErr2.get().getBinary();
   if (auto *ELFObj1 = dyn_cast<ELFObjectFileBase>(&Binary1)) {
     if (auto *ELFObj2 = dyn_cast<ELFObjectFileBase>(&Binary2)) {
+      rejectArm64MachOOptions();
       auto RI1OrErr = RewriteInstance::create(ELFObj1, argc, argv, ToolPath);
       if (Error E = RI1OrErr.takeError())
         report_error(opts::InputFilename, std::move(E));

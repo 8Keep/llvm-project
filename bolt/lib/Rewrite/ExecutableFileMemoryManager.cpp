@@ -34,11 +34,10 @@ SmallVector<jitlink::Section *> orderedSections(jitlink::LinkGraph &G) {
   return Sections;
 }
 
-StringRef sectionName(const jitlink::Section &Section,
-                      const BinaryContext &BC) {
+StringRef sectionName(const jitlink::Section &Section, bool IsMachOGraph) {
   auto Name = Section.getName();
 
-  if (BC.isMachO()) {
+  if (IsMachOGraph) {
     // JITLink "normalizes" section names as "SegmentName,SectionName" on
     // Mach-O. BOLT internally refers to sections just by the section name so
     // strip-off the segment name.
@@ -96,9 +95,9 @@ public:
 
 void ExecutableFileMemoryManager::updateSection(
     const jitlink::Section &JLSection, uint8_t *Contents, size_t Size,
-    size_t Alignment) {
+    size_t Alignment, bool IsMachOGraph) {
   auto SectionID = JLSection.getName();
-  auto SectionName = sectionName(JLSection, BC);
+  auto SectionName = sectionName(JLSection, IsMachOGraph);
   auto Prot = JLSection.getMemProt();
   auto IsCode = (Prot & orc::MemProt::Exec) != orc::MemProt::None;
   auto IsReadOnly = (Prot & orc::MemProt::Write) == orc::MemProt::None;
@@ -182,7 +181,8 @@ void ExecutableFileMemoryManager::allocate(const jitlink::JITLinkDylib *JD,
     auto SectionAlloc =
         Alloc->allocateSection(Size, Blocks.front()->getAlignment());
     updateSection(*Section, static_cast<uint8_t *>(SectionAlloc.Address),
-                  SectionAlloc.Size, SectionAlloc.Alignment);
+                  SectionAlloc.Size, SectionAlloc.Alignment,
+                  G.getTargetTriple().isOSBinFormatMachO());
 
     size_t CurrentOffset = 0;
     auto *Buf = static_cast<char *>(SectionAlloc.Address);

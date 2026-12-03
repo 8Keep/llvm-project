@@ -15,6 +15,7 @@
 #include "llvm/ExecutionEngine/Orc/Shared/ExecutorAddress.h"
 #include "llvm/ExecutionEngine/Orc/Shared/ExecutorSymbolDef.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MemoryBuffer.h"
 
 #define DEBUG_TYPE "bolt"
 
@@ -75,13 +76,13 @@ void reassignSectionAddress(jitlink::LinkGraph &LG,
 
 struct JITLinkLinker::Context : jitlink::JITLinkContext {
   JITLinkLinker &Linker;
-  JITLinkLinker::SectionsMapper MapSections;
+  JITLinkLinker::CheckedSectionsMapper MapSections;
   /// The destination of the failure of the link, and the flag that says whether
   /// the link is over: both are read when jitlink::link() returns.
   Error &Failure;
   bool &Done;
 
-  Context(JITLinkLinker &Linker, JITLinkLinker::SectionsMapper Mapper,
+  Context(JITLinkLinker &Linker, JITLinkLinker::CheckedSectionsMapper Mapper,
           Error &Failure, bool &Done)
       : JITLinkContext(&Linker.Dylib), Linker(Linker),
         MapSections(std::move(Mapper)), Failure(Failure), Done(Done) {}
@@ -103,11 +104,10 @@ struct JITLinkLinker::Context : jitlink::JITLinkContext {
   Error modifyPassConfig(jitlink::LinkGraph &G,
                          jitlink::PassConfiguration &Config) override {
     Config.PrePrunePasses.push_back(markSectionsLive);
-    Config.PostAllocationPasses.push_back([this](auto &G) {
-      MapSections([&G](const BinarySection &Section, uint64_t Address) {
+    Config.PostAllocationPasses.push_back([this](auto &G) -> Error {
+      return MapSections([&G](const BinarySection &Section, uint64_t Address) {
         reassignSectionAddress(G, Section, Address);
       });
-      return Error::success();
     });
 
     if (G.getTargetTriple().isRISCV()) {
@@ -195,6 +195,14 @@ JITLinkLinker::JITLinkLinker(BinaryContext &BC,
 
 JITLinkLinker::~JITLinkLinker() { cantFail(MM->deallocate(std::move(Allocs))); }
 
+bool JITLinkLinker::isFresh() const {
+  // Only a link gives a section an ID.
+  return !MM->ObjectsLoaded && !LinkFailed &&
+         llvm::none_of(BC.sections(), [](const BinarySection &Section) {
+           return Section.hasValidSectionID();
+         });
+}
+
 void JITLinkLinker::loadObject(MemoryBufferRef Obj,
                                SectionsMapper MapSections) {
   auto LG = jitlink::createLinkGraphFromObject(Obj, BC.getSymbolStringPool());
@@ -210,7 +218,10 @@ void JITLinkLinker::loadObject(MemoryBufferRef Obj,
     exit(1);
   }
 
-  Error Failure = linkGraph(std::move(*LG), std::move(MapSections));
+  Error Failure = linkGraph(std::move(*LG), [&](SectionMapper MapSection) {
+    MapSections(std::move(MapSection));
+    return Error::success();
+  });
   if (Failure) {
     errs() << "BOLT-ERROR: JITLink failed: " << Failure << '\n';
     // It is printed. Destroy it: a leak checker reports the payload of a
@@ -221,7 +232,8 @@ void JITLinkLinker::loadObject(MemoryBufferRef Obj,
 }
 
 Error JITLinkLinker::linkGraph(std::unique_ptr<jitlink::LinkGraph> G,
-                               SectionsMapper MapSections) {
+                               CheckedSectionsMapper MapSections) {
+  assert(!LinkFailed && "a linker cannot be used after a failed link");
   Error Failure = Error::success();
   bool Done = false;
   jitlink::link(
@@ -229,6 +241,47 @@ Error JITLinkLinker::linkGraph(std::unique_ptr<jitlink::LinkGraph> G,
       std::make_unique<Context>(*this, std::move(MapSections), Failure, Done));
   assert(Done && "the link continues after jitlink::link() has returned");
   return Failure;
+}
+
+Error JITLinkLinker::linkObject(MemoryBufferRef Obj,
+                                CheckedSectionsMapper MapSections) {
+  if (!isFresh())
+    return make_error<jitlink::JITLinkError>("expected a fresh linker");
+  auto G = jitlink::createLinkGraphFromObject(Obj, BC.getSymbolStringPool());
+  if (!G)
+    return G.takeError();
+  if ((*G)->getTargetTriple().getArch() != BC.TheTriple->getArch())
+    return make_error<jitlink::JITLinkError>("incompatible target for " +
+                                             Obj.getBufferIdentifier());
+  // A section gets its name as its ID, by which discardFailedLink() finds
+  // the sections of this link. Every section that is not empty can get
+  // memory, even one that is not loaded.
+  for (const jitlink::Section &S : (*G)->sections())
+    if (S.getName().empty() && !S.empty())
+      return make_error<jitlink::JITLinkError>("section without a name in " +
+                                               Obj.getBufferIdentifier());
+  Error Failure = linkGraph(std::move(*G), std::move(MapSections));
+  if (Failure)
+    discardFailedLink();
+  return Failure;
+}
+
+void JITLinkLinker::discardFailedLink() {
+  LinkFailed = true;
+  // The addresses of a link that did not finish.
+  Symtab.clear();
+  // The linker was fresh, so every section with an ID took part in this
+  // link, whose memory is released. No section may point into it.
+  for (BinarySection &Section : BC.sections()) {
+    if (!Section.hasValidSectionID())
+      continue;
+    Section.updateContents(nullptr, 0);
+    // Only a section of the input has contents that are not from a link. A
+    // section that the link registered has the buffer of the link, and one
+    // that had a buffer of its own lost it when the link replaced it.
+    if (!Section.hasSectionRef())
+      Section.clearContents();
+  }
 }
 
 std::optional<JITLinkLinker::SymbolInfo>

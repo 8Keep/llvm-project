@@ -6,8 +6,13 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// The target operations that inspect 32-bit instruction words in code that
-// BOLT does not disassemble as part of a function.
+// The interface to the target for code that BOLT reads and writes as
+// instruction words, without MC. When code is moved without relocations
+// (CodeMovementMode::EntryRedirect), the analyses read the code of the input
+// that BOLT does not disassemble in this way: the code of functions that are
+// skipped and the code that a linker added. The code that leads from the
+// entry of a function in the input to its new code is written in this way,
+// after the new code is linked.
 //
 // The interface is for targets whose instructions are words of 32 bits. A
 // BinaryContext of a target without an implementation has no handler.
@@ -264,6 +269,13 @@ public:
   /// Return the padding at the end of \p Code: the instructions and the
   /// zeros that end where the code ends.
   virtual Padding getTrailingPadding(ArrayRef<uint8_t> Code) const = 0;
+
+  /// Return the instruction at \p From that branches to \p To. No result
+  /// if an address is not a multiple of 4 or the distance is not in the
+  /// range of the branch; a distance across the end of the address space is
+  /// not accepted.
+  virtual std::optional<uint32_t> encodeBranch(uint64_t From,
+                                               uint64_t To) const = 0;
 };
 
 std::unique_ptr<RawCodeHandler> createAArch64RawCodeHandler();

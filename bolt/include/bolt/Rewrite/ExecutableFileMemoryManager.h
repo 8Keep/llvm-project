@@ -23,7 +23,7 @@ class BinaryContext;
 class ExecutableFileMemoryManager : public jitlink::JITLinkMemoryManager {
 private:
   void updateSection(const jitlink::Section &Section, uint8_t *Contents,
-                     size_t Size, size_t Alignment);
+                     size_t Size, size_t Alignment, bool IsMachOGraph);
 
   BinaryContext &BC;
 

@@ -6,7 +6,12 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Check the original bytes before attempting to move code without relocations.
+// When code is moved without relocations (CodeMovementMode::EntryRedirect), a
+// function is emitted at a new address only if BOLT finds no reference to its
+// code that it does not update, and BOLT can write what the new code needs. The
+// functions of this file search the code and the data of the image for such
+// obstacles. They change no function: the rewriter decides which functions are
+// skipped and reports the reasons to the user.
 //
 //===----------------------------------------------------------------------===//
 

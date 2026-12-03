@@ -521,6 +521,36 @@ TEST_P(MCPlusBuilderTester, AArch64_BTI) {
   ASSERT_TRUE(BC->MIB->isImplicitBTIC(*II));
 }
 
+TEST_P(MCPlusBuilderTester, AArch64_usesPCForPAuth) {
+  if (GetParam() != Triple::aarch64)
+    GTEST_SKIP();
+  // The instructions of FEAT_PAuth_LR that sign or check the return
+  // address, and pacm, which makes one of them of the instruction that
+  // follows it.
+  for (unsigned Opcode :
+       {AArch64::PACM, AArch64::PACIASPPC, AArch64::PACIBSPPC,
+        AArch64::PACNBIASPPC, AArch64::PACNBIBSPPC, AArch64::AUTIASPPCi,
+        AArch64::AUTIBSPPCi, AArch64::AUTIASPPCr, AArch64::AUTIBSPPCr,
+        AArch64::RETAASPPCi, AArch64::RETABSPPCi, AArch64::RETAASPPCr,
+        AArch64::RETABSPPCr}) {
+    const MCInst Inst = MCInstBuilder(Opcode);
+    EXPECT_TRUE(BC->MIB->usesPCForPAuth(Inst))
+        << BC->MII->getName(Opcode).str();
+  }
+  // The instructions that sign and check an address without the address of
+  // an instruction, those of the feature among them that take both
+  // values from registers, and instructions that do neither.
+  for (unsigned Opcode :
+       {AArch64::PACIASP, AArch64::PACIBSP, AArch64::AUTIASP, AArch64::AUTIBSP,
+        AArch64::PACIA1716, AArch64::AUTIA1716, AArch64::PACIA171615,
+        AArch64::PACIB171615, AArch64::AUTIA171615, AArch64::AUTIB171615,
+        AArch64::RETAA, AArch64::RETAB, AArch64::RET, AArch64::HINT}) {
+    const MCInst Inst = MCInstBuilder(Opcode);
+    EXPECT_FALSE(BC->MIB->usesPCForPAuth(Inst))
+        << BC->MII->getName(Opcode).str();
+  }
+}
+
 TEST_P(MCPlusBuilderTester, AArch64_insertBTI_empty) {
   if (GetParam() != Triple::aarch64)
     GTEST_SKIP();

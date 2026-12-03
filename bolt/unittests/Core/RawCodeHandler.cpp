@@ -716,6 +716,41 @@ TEST(AArch64RawCodeHandlerTest, TrailingPadding) {
   EXPECT_EQ(padding(ArrayRef<uint8_t>(Zeros, 3)), Padding(0, 0));
 }
 
+TEST(AArch64RawCodeHandlerTest, EncodeBranch) {
+  const RawCodeHandler &Handler = handler();
+  // b backward by one instruction and forward by the longest distance.
+  EXPECT_EQ(Handler.encodeBranch(0x1000, 0xffc), 0x17ffffffu);
+  EXPECT_EQ(Handler.encodeBranch(0x1000, 0x1000 + 0x7fffffc), 0x15ffffffu);
+  // The longest distance backward, and a branch to itself.
+  EXPECT_EQ(Handler.encodeBranch(0x8001000, 0x1000), 0x16000000u);
+  EXPECT_EQ(Handler.encodeBranch(0x1000, 0x1000), 0x14000000u);
+
+  // One instruction more in either direction.
+  EXPECT_FALSE(Handler.encodeBranch(0x1000, 0x1000 + 0x8000000));
+  EXPECT_FALSE(Handler.encodeBranch(0x8001004, 0x1000));
+  // Addresses that are not multiples of 4.
+  EXPECT_FALSE(Handler.encodeBranch(0x1002, 0x2000));
+  EXPECT_FALSE(Handler.encodeBranch(0x1000, 0x2002));
+  // The address space is not a ring for a branch.
+  EXPECT_FALSE(Handler.encodeBranch(0xfffffffffffffffcULL, 0));
+  EXPECT_FALSE(Handler.encodeBranch(0, 0xfffffffffffffffcULL));
+  EXPECT_EQ(Handler.encodeBranch(0xfffffffffffffffcULL, 0xfffffffffffffff0ULL),
+            0x17fffffdu);
+
+  // The handler reads the branches that it writes.
+  for (uint64_t From : {0x1000ULL, 0x100003ff8ULL, 0xfffffffff0000000ULL})
+    for (int64_t Offset : {4, -4, 0x7fffffc, -0x8000000, 0x123458}) {
+      const uint64_t To = From + Offset;
+      const std::optional<uint32_t> Branch = Handler.encodeBranch(From, To);
+      const bool IsAddress = Offset < 0 ? To < From : To > From;
+      ASSERT_EQ(Branch.has_value(), IsAddress) << From << ' ' << Offset;
+      if (!Branch)
+        continue;
+      EXPECT_EQ(kind(*Branch), InstKind::Branch) << From << ' ' << Offset;
+      EXPECT_EQ(directBranchTarget(*Branch, From), To) << From << ' ' << Offset;
+    }
+}
+
 #endif // AARCH64_AVAILABLE
 
 } // namespace

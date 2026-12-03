@@ -8,7 +8,7 @@
 # RUN: %macho_lld %t.o -o %t.exe
 # RUN: llvm-objdump --macho --private-headers %t.exe \
 # RUN:   | FileCheck %s --check-prefix=SECTION
-# RUN: llvm-bolt %t.exe -o /dev/null --print-sections | FileCheck %s
+# RUN: llvm-bolt %t.exe -o %t.bolt --print-sections | FileCheck %s
 
 # SECTION:      sectname __thread_bss
 # SECTION-NEXT: segname __DATA

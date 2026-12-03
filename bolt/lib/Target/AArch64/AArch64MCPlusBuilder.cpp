@@ -375,6 +375,34 @@ public:
            Inst.getOpcode() == AArch64::RETABSPPCr;
   }
 
+  bool usesPCForPAuth(const MCInst &Inst) const override {
+    // The instructions of FEAT_PAuth_LR that sign or check the return
+    // address. The address of the instruction that signs is part of what
+    // is signed, and an instruction that checks has that address as a
+    // distance in its word or in a register. pacm before an
+    // instruction that signs or checks without it makes it one of these.
+    // The instructions of the feature that sign and check x17 with x16 and
+    // x15 are none: they take both values from registers.
+    switch (Inst.getOpcode()) {
+    default:
+      return false;
+    case AArch64::PACM:
+    case AArch64::PACIASPPC:
+    case AArch64::PACIBSPPC:
+    case AArch64::PACNBIASPPC:
+    case AArch64::PACNBIBSPPC:
+    case AArch64::AUTIASPPCi:
+    case AArch64::AUTIBSPPCi:
+    case AArch64::AUTIASPPCr:
+    case AArch64::AUTIBSPPCr:
+    case AArch64::RETAASPPCi:
+    case AArch64::RETABSPPCi:
+    case AArch64::RETAASPPCr:
+    case AArch64::RETABSPPCr:
+      return true;
+    }
+  }
+
   void createMatchingAuth(const MCInst &AuthAndRet, MCInst &Auth) override {
     Auth.clear();
     Auth.setOperands(AuthAndRet.getOperands());

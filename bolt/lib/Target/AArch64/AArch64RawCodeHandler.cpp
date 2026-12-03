@@ -42,6 +42,9 @@ public:
                         SmallVectorImpl<LoadedBytes> &Loads) const override;
   Padding getTrailingPadding(ArrayRef<uint8_t> Code) const override;
 
+  std::optional<uint32_t> encodeBranch(uint64_t From,
+                                       uint64_t To) const override;
+
 private:
   /// The addresses that instructions put into registers, and the positions of
   /// these instructions in the code that is read. The code at the target of a
@@ -361,6 +364,30 @@ AArch64RawCodeHandler::getTrailingPadding(ArrayRef<uint8_t> Code) const {
   while (Size >= 4 && (getLastWord(Size) == 0 || getLastWord(Size) == Nop))
     Size -= 4;
   return {Code.size() - Size, NumZeroBytes};
+}
+
+namespace {
+
+/// Largest distances of b, backward and forward.
+constexpr uint64_t BranchBackward = 1ULL << 27;
+constexpr uint64_t BranchForward = (1ULL << 27) - 4;
+} // namespace
+
+std::optional<uint32_t> AArch64RawCodeHandler::encodeBranch(uint64_t From,
+                                                            uint64_t To) const {
+  if (From % 4 || To % 4)
+    return std::nullopt;
+  uint64_t Words;
+  if (To >= From) {
+    if (To - From > BranchForward)
+      return std::nullopt;
+    Words = (To - From) / 4;
+  } else {
+    if (From - To > BranchBackward)
+      return std::nullopt;
+    Words = 0 - (From - To) / 4;
+  }
+  return static_cast<uint32_t>(0x14000000 | (Words & 0x03ffffff));
 }
 
 namespace llvm::bolt {

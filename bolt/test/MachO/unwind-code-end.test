@@ -1,0 +1,47 @@
+## Check that BOLT rewrites an arm64 Mach-O executable that has a function start
+## at the first byte of __unwind_info. A data-only object has a zero-sized code
+## atom. When it comes last, ld64.lld can record its function start there. That
+## address denotes the end of code, not a reference into the table.
+# RUN: split-file %s %t
+# RUN: %clang %macho_cflags -O0 -c %t/main.c -o %t/main.o
+# RUN: %clang %macho_cflags -c %t/data.s -o %t/data.o
+# RUN: %macho_lld %t/main.o %t/data.o -o %t/last
+# RUN: %macho_lld %t/data.o %t/main.o -o %t/first
+# RUN: llvm-objdump --macho --function-starts=both --section-headers %t/last | FileCheck %s --check-prefix=LAST
+# RUN: llvm-objdump --macho --function-starts=both --section-headers %t/first | FileCheck %s --check-prefix=FIRST
+# RUN: llvm-objdump --macho --unwind-info %t/last | FileCheck %s --check-prefix=ATOM
+# RUN: %macho_bolt %t/last -o %t/last.bolt | FileCheck %s --check-prefix=BOLT
+# RUN: %macho_bolt %t/first -o %t/first.bolt | FileCheck %s --check-prefix=FIRST-OUTPUT
+# RUN: llvm-objdump --macho --function-starts=both --section-headers %t/last.bolt | FileCheck %s --check-prefix=REWRITTEN
+# RUN: llvm-objdump --macho --unwind-info %t/first.bolt | FileCheck %s --check-prefix=UNWIND
+# RUN: llvm-objdump --macho --unwind-info %t/last.bolt | FileCheck %s --check-prefix=UNWIND
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t/first && %t/last && %t/first.bolt && %t/last.bolt %}
+
+# FIRST: _main
+# FIRST-NEXT: {{[0-9a-f]+}} _get
+# FIRST-EMPTY:
+# LAST: _main
+# LAST-NEXT: {{[0-9a-f]+}} _get
+# LAST-NEXT: [[END:[0-9a-f]+]] ?
+# LAST: __unwind_info {{[0-9a-f]+}} [[END]] DATA
+# ATOM: [1]: function offset=0x[[LIMIT:[0-9a-f]+]], 2nd level page offset=0x00000000
+# ATOM: Second level indices:
+# ATOM: function offset=0x[[LIMIT]], encoding{{.*}}=0x00000000
+# BOLT: 2 functions were emitted, 2 of them are redirected
+# FIRST-OUTPUT: 1 functions were emitted, 1 of them are redirected
+# REWRITTEN: _main
+# REWRITTEN-NEXT: {{[0-9a-f]+}} _get
+# REWRITTEN-NEXT: [[END:[0-9a-f]+]] ?
+# REWRITTEN: __unwind_info {{[0-9a-f]+}} [[END]] DATA
+# UNWIND: Second level indices:
+# UNWIND: function offset=
+
+#--- main.c
+extern int value;
+__attribute__((noinline)) static int get(int x) { return value + x; }
+int main(void) { return get(1) - 6; }
+
+#--- data.s
+.data
+.globl _value
+_value: .long 5

@@ -6,8 +6,19 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// A direct branch can carry an address in a register into another piece of
-// code. Supply both pieces to analyses that look for loads from that address.
+// Enumerates the words to read for the analyses that read the code of an input
+// word by word, without disassembling it. When code is moved without
+// relocations (CodeMovementMode::EntryRedirect), such an analysis looks for
+// uses of the code that BOLT moves by the other code of the image, and BOLT
+// assumes that a use that the analysis does not find does not exist.
+//
+// An analysis that tracks the address that an instruction puts into a
+// register through the instructions that follow reads every function by
+// itself, and the code at the target of a branch to an address in its word,
+// as the continuation of the instructions before the branch, so that it is
+// read with what these leave in the registers (forEachBranchContinuation()).
+// A register that keeps an address over more than one branch, or from a
+// function to code that the function does not branch to, is not followed.
 //
 //===----------------------------------------------------------------------===//
 

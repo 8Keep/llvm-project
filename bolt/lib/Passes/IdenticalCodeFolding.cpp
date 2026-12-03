@@ -208,6 +208,9 @@ static bool hasEquivalentUnwindInfo(const BinaryFunction &A,
   if (!A.getLSDAAddress() != !B.getLSDAAddress())
     return false;
 
+  if (A.getUnwindInfoKey() != B.getUnwindInfoKey())
+    return false;
+
   // The return address signing state is compared per instruction.
   if (A.containedNegateRAState() != B.containedNegateRAState())
     return false;

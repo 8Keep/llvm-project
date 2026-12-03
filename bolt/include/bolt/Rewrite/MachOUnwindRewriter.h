@@ -6,7 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Reads compact unwind information from an arm64 Mach-O image.
+// Reads the compact unwind table of an arm64 Mach-O image and builds the
+// table for the rewritten code.
 //
 //===----------------------------------------------------------------------===//
 
@@ -46,7 +47,13 @@ public:
     FunctionUnwindInfo.erase(&Function);
   }
 
+  /// Build the compact unwind table for the input and the new code.
+  Expected<std::string> buildLinkedUnwindInfo() const;
+
 private:
+  /// Address of the Mach-O header.
+  uint64_t ImageBase{0};
+
   /// The unwind table of the input.
   MachOUnwindInfo UnwindInfo;
 
