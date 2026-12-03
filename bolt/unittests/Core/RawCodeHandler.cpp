@@ -982,6 +982,17 @@ TEST(AArch64RawCodeHandlerTest, EncodeBranch) {
     }
 }
 
+TEST(AArch64RawCodeHandlerTest, RedirectLayout) {
+  const RawCodeHandler::RedirectLayout &Layout = handler().getRedirectLayout();
+  EXPECT_EQ(Layout.IslandSize, 16u);
+  EXPECT_EQ(Layout.LandingSize, 8u);
+  EXPECT_EQ(Layout.LandingBranchOffset, 4u);
+  EXPECT_EQ(Layout.PageSize, 4096u);
+  EXPECT_EQ(Layout.IslandPageOffset, 4u);
+  EXPECT_EQ(Layout.PagesBackward, 1u << 20);
+  EXPECT_EQ(Layout.PagesForward, (1u << 20) - 1);
+}
+
 #endif // AARCH64_AVAILABLE
 
 } // namespace
