@@ -22,7 +22,7 @@ namespace opts {
 
 extern cl::OptionCategory BoltOptCategory;
 
-static cl::opt<bolt::PLTCall::OptType>
+cl::opt<bolt::PLTCall::OptType>
     PLT("plt",
         cl::desc("optimize PLT calls (requires linking with -znow on "
                  "non-x86 architectures)"),

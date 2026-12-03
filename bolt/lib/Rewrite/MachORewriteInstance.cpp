@@ -15,6 +15,8 @@
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
 #include "bolt/Core/MCPlusBuilder.h"
+#include "bolt/Passes/BinaryPasses.h"
+#include "bolt/Passes/PLTCall.h"
 #include "bolt/Profile/ProfileReaderBase.h"
 #include "bolt/Rewrite/MachOWriter.h"
 #include "bolt/Rewrite/RewriteInstance.h"
@@ -26,6 +28,18 @@
 #include "llvm/Support/FileSystem.h"
 #include <map>
 #include <memory>
+
+namespace opts {
+
+using namespace llvm;
+extern cl::opt<bolt::FrameOptimizationType> FrameOptimization;
+extern cl::opt<bolt::IndirectCallPromotionType> ICP;
+extern cl::opt<bolt::PLTCall::OptType> PLT;
+extern cl::opt<std::string> PrintOnlyFile;
+extern cl::opt<std::string> SaveProfile;
+// The check that the inliner makes before it does anything.
+extern bool inliningEnabled();
+} // namespace opts
 
 namespace llvm {
 namespace bolt {
@@ -50,6 +64,17 @@ std::error_code RejectionError::convertToErrorCode() const {
 
 Error createRejection(const Twine &Message) {
   return make_error<RejectionError>(Message);
+}
+
+Error rejectUnsupportedOptions(ArrayRef<UnsupportedOption> Rules) {
+  for (const UnsupportedOption &Rule : Rules) {
+    if (!Rule.Requested)
+      continue;
+    if (Rule.Name.empty())
+      return createRejection(Rule.Reason);
+    return createRejection("-" + Rule.Name + " " + Rule.Reason);
+  }
+  return Error::success();
 }
 
 /// Terminate llvm-bolt if \p E is a rejection by a step or a fatal error of
@@ -262,6 +287,95 @@ Error MachORewriteInstance::readSpecialSections() {
   return Error::success();
 }
 
+Error MachORewriteInstance::adjustCommandLineOptions() {
+  constexpr StringLiteral Unsupported("is not supported for Mach-O files");
+  SmallVector<UnsupportedOption> Rules = {
+      {opts::Hugify.ArgStr, Unsupported, opts::Hugify},
+      {opts::UseOldText.ArgStr, Unsupported, opts::UseOldText},
+      {opts::StrictMode.ArgStr, Unsupported, opts::StrictMode},
+      {opts::UpdateDebugSections.ArgStr, Unsupported,
+       opts::UpdateDebugSections},
+      {"frame-opt", Unsupported, opts::FrameOptimization != FOP_NONE},
+      {opts::HotText.ArgStr, Unsupported, opts::HotText},
+      {opts::HotData.ArgStr, Unsupported, opts::HotData},
+      {"reorder-data", Unsupported, !opts::ReorderData.empty()},
+      // The passes for memcpy look for a function of that name, and the
+      // names of C functions have a prefix here. The stubs for the
+      // functions of other images are not modeled as PLT entries.
+      {"inline-memcpy", Unsupported, opts::StringOps},
+      {"memcpy1-spec", Unsupported, !opts::SpecializeMemcpy1.empty()},
+      {"plt", Unsupported, opts::PLT != PLTCall::OT_NONE},
+  };
+  // Reject the options of passes that do not run or do nothing here, including
+  // an option that turns something off. The unwind information of a Mach-O file
+  // cannot describe the frame of an inlined callee: with its options rejected,
+  // the inliner does nothing.
+  const auto &Options = cl::getRegisteredOptions();
+  for (StringRef Name :
+       {"inline-all", "inline-small-functions", "inline-ap", "force-inline",
+        "skip-inline", "inline-limit", "inline-max-iters",
+        "inline-small-functions-bytes", "inline-ignore-cfi",
+        "inline-ignore-leaf-cfi", "trap-old-code", "use-gnu-stack",
+        "enable-bat", "relax-with-clusters", "compact-code-model", "pad-funcs",
+        "pad-funcs-before", "time-rewrite", "dump-dot-func"}) {
+    auto It = Options.find(Name);
+    Rules.push_back({Name, Unsupported,
+                     It != Options.end() && It->second->getNumOccurrences()});
+  }
+  // The names above are a list, and only the inliner knows whether it would
+  // run. Query it: an option of the inliner that the list does not have must
+  // not turn the inliner on.
+  Rules.push_back({"", "inlining is not supported for Mach-O files",
+                   opts::inliningEnabled()});
+  Rules.push_back({"w", Unsupported, !opts::SaveProfile.empty()});
+  if (Error E = rejectUnsupportedOptions(Rules))
+    return E;
+  // A list of functions that cannot be read is not an empty list.
+  for (const cl::opt<std::string> *Option :
+       {&opts::FunctionNamesFile, &opts::FunctionNamesFileNR,
+        &opts::SkipFunctionNamesFile, &opts::PrintOnlyFile}) {
+    const std::string &File = Option->getValue();
+    if (File.empty())
+      continue;
+    // What comes through a pipe can be read only once.
+    sys::fs::file_status Status;
+    std::error_code EC = sys::fs::status(File, Status);
+    if (!EC && sys::fs::is_directory(Status))
+      EC = std::make_error_code(std::errc::is_a_directory);
+    if (!EC && sys::fs::is_regular_file(Status)) {
+      Expected<sys::fs::file_t> Handle = sys::fs::openNativeFileForRead(File);
+      if (Handle)
+        sys::fs::closeFile(*Handle);
+      else
+        EC = errorToErrorCode(Handle.takeError());
+    }
+    if (EC)
+      return createRejection("-" + Option->ArgStr + ": cannot read " + File +
+                             ": " + EC.message());
+  }
+  if (Error E = rejectUnsupportedOptions(
+          {{"align-functions", "has to be a power of two from 4 to 32768",
+            !isPowerOf2_64(opts::AlignFunctions) || opts::AlignFunctions < 4 ||
+                opts::AlignFunctions > 32768},
+           {"block-alignment",
+            "has to be a power of two that is not greater than 32768",
+            !isPowerOf2_64(opts::BlockAlignment) ||
+                opts::BlockAlignment > 32768},
+           {"align-text",
+            "has to be a power of two that is not greater than the page size",
+            opts::AlignText.getNumOccurrences() &&
+                (!isPowerOf2_64(opts::AlignText) || opts::AlignText > 0x4000)},
+           {"indirect-call-promotion", Unsupported, opts::ICP != ICP_NONE},
+           {"",
+            "splitting functions into more than two fragments is not supported "
+            "for Mach-O files",
+            opts::SplitStrategy != opts::SplitFunctionsStrategy::Profile2 &&
+                opts::SplitStrategy != opts::SplitFunctionsStrategy::Random2}}))
+    return E;
+
+  return Error::success();
+}
+
 Error MachORewriteInstance::discoverFileObjects() {
   // A Mach-O symbol table does not mark functions and has no symbol sizes.
   // Derive the candidate function starts from the symbol table, the function
@@ -440,6 +554,9 @@ Error MachORewriteInstance::runSteps() {
   if (Error E = discoverStorage())
     return E;
   if (Error E = readSpecialSections())
+    return E;
+
+  if (Error E = adjustCommandLineOptions())
     return E;
 
   if (Error E = discoverFileObjects())

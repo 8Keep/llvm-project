@@ -248,7 +248,7 @@ cl::opt<bool> SimplifyRODataLoads(
              "operand with the constant found in the corresponding section"),
     cl::init(false), cl::cat(BoltOptCategory));
 
-static cl::list<std::string> SpecializeMemcpy1(
+cl::list<std::string> SpecializeMemcpy1(
     "memcpy1-spec",
     cl::desc(
         "list of functions with call sites for which to specialize memcpy() "
@@ -259,7 +259,7 @@ static cl::list<std::string> SpecializeMemcpy1(
 static cl::opt<bool> Stoke("stoke", cl::desc("turn on the stoke analysis"),
                            cl::cat(BoltOptCategory));
 
-static cl::opt<bool> StringOps(
+cl::opt<bool> StringOps(
     "inline-memcpy",
     cl::desc(
         "inline memcpy using size-specific optimized instructions "
