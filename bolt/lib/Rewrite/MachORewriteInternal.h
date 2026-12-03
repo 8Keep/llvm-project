@@ -7,7 +7,8 @@
 //===----------------------------------------------------------------------===//
 //
 // Declarations that the source files of MachORewriteInstance share and that are
-// not members of the class: constants and helper functions.
+// not members of the class: command line options, constants, and helper
+// functions.
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,11 +19,26 @@
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <system_error>
+
+namespace opts {
+
+/// The functions without unwind information that the rewriter emits.
+enum MachONoUnwindFunctionsType : char {
+  NUF_NONE,   /// Functions without unwind information are skipped.
+  NUF_CALLED, /// Emit the ones that are called by code that is emitted.
+  NUF_ALL     /// Emit all of them.
+};
+
+// Options of the rewriter. MachORewriteInstance.cpp and
+// MachORewriteSelection.cpp define them.
+extern llvm::cl::opt<MachONoUnwindFunctionsType> MachONoUnwindFunctions;
+} // namespace opts
 
 namespace llvm {
 namespace bolt {

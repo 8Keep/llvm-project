@@ -82,8 +82,14 @@ Error MachORewriteInstance::limitUnwindInfo() {
     return requireCodeSection(Plan);
 
   size_t NumFit = 0;
-  if (Budget.getSize(0) <= Capacity)
+  if (Budget.getSize(0) > Capacity) {
+    // No room for a table that differs from that of the input. New code
+    // that follows all the code that the table describes has no unwind
+    // information, which is right for the functions that have none.
+    KeepsInputUnwindInfo = true;
+  } else {
     NumFit = Budget.fit(Capacity);
+  }
 
   BC->outs() << "BOLT-INFO: the unwind table has room for the new code of "
              << NumFit << " out of " << NumFunctions

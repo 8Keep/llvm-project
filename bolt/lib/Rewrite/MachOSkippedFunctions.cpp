@@ -33,6 +33,14 @@ StringRef getSkipReasonText(SkipReason Reason) {
     return "code or data with the address of the end of its section";
   case SkipReason::NoUnwindInfo:
     return "no unwind information";
+  case SkipReason::NoUnwindInfoNoSymbol:
+    return "no unwind information and no symbol";
+  case SkipReason::NoUnwindInfoLoadOfBytes:
+    return "no unwind information and a load of its bytes";
+  case SkipReason::NoUnwindInfoNoCall:
+    return "no unwind information and no call to it";
+  case SkipReason::NoUnwindInfoNotInstructions:
+    return "no unwind information and bytes that are not instructions";
   case SkipReason::DwarfUnwindInfoWithoutTableEntry:
     return "DWARF unwind information without an entry of the unwind table";
   case SkipReason::DwarfUnwindInfoNotCompact:

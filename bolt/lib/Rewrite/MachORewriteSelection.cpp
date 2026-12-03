@@ -18,12 +18,38 @@
 #include "MachORewriteInternal.h"
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
+#include "bolt/Core/MCPlusBuilder.h"
 #include "bolt/Passes/MoveSafety.h"
 #include "bolt/Rewrite/MachORewriteInstance.h"
+#include "bolt/Utils/CommandLineOpts.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/Object/MachO.h"
 #include "llvm/Support/Endian.h"
 #include <optional>
+
+namespace opts {
+
+using namespace llvm;
+
+cl::opt<MachONoUnwindFunctionsType> MachONoUnwindFunctions(
+    "macho-no-unwind-functions",
+    cl::desc("functions of a Mach-O input file without unwind information "
+             "that BOLT emits"),
+    cl::init(NUF_CALLED),
+    cl::values(
+        clEnumValN(NUF_NONE, "none", "none"),
+        clEnumValN(NUF_CALLED, "called",
+                   "the entry point of the program and functions that are "
+                   "called directly, from a function that is not skipped when "
+                   "BOLT examines the calls or from a function found this way. "
+                   "A later check can still skip the caller"),
+        clEnumValN(NUF_ALL, "all",
+                   "all that have a symbol. This asserts that the symbols in "
+                   "the code sections of the file are functions and not data "
+                   "that the program reads")),
+    cl::cat(BoltOptCategory));
+
+} // namespace opts
 
 namespace llvm {
 namespace bolt {
@@ -34,6 +60,8 @@ static SkipReason getSkipReason(MoveObstacle Obstacle) {
   switch (Obstacle) {
   case MoveObstacle::NoInstructions:
     return SkipReason::NoInstructions;
+  case MoveObstacle::NotInstructions:
+    return SkipReason::NoUnwindInfoNotInstructions;
   case MoveObstacle::UnsupportedInstruction:
     return SkipReason::UnsupportedInstruction;
   case MoveObstacle::DebuggerTrap:
@@ -60,6 +88,7 @@ void MachORewriteInstance::skipFunction(BinaryFunction &Function,
                                         SkipReason Reason) {
   Skipped.add(Function, Reason);
   Unwind.forgetFunction(Function);
+  UnconfirmedFunctions.erase(&Function);
 }
 
 void MachORewriteInstance::removeSkippedFromOutput() {
@@ -188,6 +217,78 @@ Error MachORewriteInstance::collectCodeReferences() {
   return Error::success();
 }
 
+std::optional<SkipReason> MachORewriteInstance::checkFunctionWithoutUnwindInfo(
+    const BinaryFunction &Function) {
+  if (opts::MachONoUnwindFunctions == opts::NUF_NONE)
+    return SkipReason::NoUnwindInfo;
+
+  // Nothing in the file says that a symbol in a code section is a function and
+  // not data that the program reads. An entry of the unwind table is the
+  // evidence that the compiler or the author of the code created a function.
+  // Without it, a function is known to be one if code that is known to be code
+  // calls it, which is determined once that code is disassembled.
+  if (Function.getOneName().starts_with("__BOLT_FUNCat"))
+    return SkipReason::NoUnwindInfoNoSymbol;
+  const uint64_t Address = Function.getAddress();
+  if (LoadedCode.isLoaded(Address, Address + Function.getMaxSize()))
+    return SkipReason::NoUnwindInfoLoadOfBytes;
+  if (opts::MachONoUnwindFunctions == opts::NUF_CALLED &&
+      (!BC->StartFunctionAddress || *BC->StartFunctionAddress != Address))
+    UnconfirmedFunctions.insert(&Function);
+  return std::nullopt;
+}
+
+void MachORewriteInstance::confirmFunctionsWithoutUnwindInfo() {
+  if (UnconfirmedFunctions.empty())
+    return;
+
+  // Calls in the code that execution can reach from the entry of a function
+  // that is known to be one. Bytes after such code that are not code are not
+  // mistaken for calls this way.
+  std::vector<const BinaryFunction *> Worklist;
+  for (const auto &BFI : BC->getBinaryFunctions())
+    if (!BFI.second.isIgnored() && !UnconfirmedFunctions.count(&BFI.second))
+      Worklist.push_back(&BFI.second);
+
+  SmallVector<const BinaryBasicBlock *, 32> Stack;
+  DenseSet<const BinaryBasicBlock *> Visited;
+  while (!Worklist.empty()) {
+    const BinaryFunction *Function = Worklist.back();
+    Worklist.pop_back();
+    Visited.clear();
+    for (const BinaryBasicBlock &BB : *Function)
+      if (BB.isEntryPoint() && Visited.insert(&BB).second)
+        Stack.push_back(&BB);
+    while (!Stack.empty()) {
+      const BinaryBasicBlock *BB = Stack.pop_back_val();
+      for (const MCInst &Inst : *BB) {
+        if (!BC->MIB->isCall(Inst))
+          continue;
+        const MCSymbol *Target = BC->MIB->getTargetSymbol(Inst);
+        if (!Target)
+          continue;
+        uint64_t EntryID = 0;
+        const BinaryFunction *Callee =
+            BC->getFunctionForSymbol(Target, &EntryID);
+        if (Callee && !EntryID && UnconfirmedFunctions.erase(Callee))
+          Worklist.push_back(Callee);
+      }
+      for (const BinaryBasicBlock *Successor : BB->successors())
+        if (Visited.insert(Successor).second)
+          Stack.push_back(Successor);
+      for (const BinaryBasicBlock *LandingPad : BB->landing_pads())
+        if (Visited.insert(LandingPad).second)
+          Stack.push_back(LandingPad);
+    }
+  }
+
+  // Skip in address order for the sake of the output.
+  for (auto &BFI : BC->getBinaryFunctions())
+    if (UnconfirmedFunctions.count(&BFI.second))
+      skipFunction(BFI.second, SkipReason::NoUnwindInfoNoCall);
+  UnconfirmedFunctions.clear();
+}
+
 void MachORewriteInstance::checkSectionBounds() {
   // A program can request the bounds of a section from the linker and expect
   // the functions of the section between them: for the address that a function
@@ -243,6 +344,7 @@ MachORewriteInstance::findMoveObstacle(BinaryFunction &Function,
   // to unwind the copy.
   const CompactUnwindEntry *Entry = Unwind.getInputTable().getEntryFor(Address);
   const bool HasUnwindInfo = Entry && Entry->Encoding != 0;
+  const CompactUnwindEntry NoUnwindInfo{Address, 0, 0, 0};
   // For code that the unwind table does not cover the unwinder looks for DWARF
   // unwind information, which new code would not have.
   if (!Entry) {
@@ -255,16 +357,21 @@ MachORewriteInstance::findMoveObstacle(BinaryFunction &Function,
     if (HasFDE)
       return SkipReason::DwarfUnwindInfoWithoutTableEntry;
   }
-  if (!HasUnwindInfo)
-    return SkipReason::NoUnwindInfo;
+  if (!HasUnwindInfo) {
+    if (const std::optional<SkipReason> Reason =
+            checkFunctionWithoutUnwindInfo(Function))
+      return *Reason;
+    // The new code has no unwind information either.
+    Entry = &NoUnwindInfo;
+  }
   // Entries with the same contents are merged, except if they have an exception
   // table. A personality routine can get the start of the code that an entry
   // describes from the unwinder.
   if (Entry->Address != Address && (Entry->LSDA || Entry->Personality))
     return SkipReason::UnwindInfoOfOtherFunction;
   const uint32_t Mode = Entry->Encoding & UnwindARM64ModeMask;
-  if (Mode != UnwindARM64ModeFrame && Mode != UnwindARM64ModeFrameless &&
-      Mode != UnwindARM64ModeDwarf)
+  if (HasUnwindInfo && Mode != UnwindARM64ModeFrame &&
+      Mode != UnwindARM64ModeFrameless && Mode != UnwindARM64ModeDwarf)
     return SkipReason::UnsupportedUnwindInfo;
   // The unwinder looks for DWARF CFI in a section of the input, which has
   // no room for the CFI of new code. Compilers also use CFI for frames
@@ -287,7 +394,8 @@ MachORewriteInstance::findMoveObstacle(BinaryFunction &Function,
   if (BC->getCodeEvidence().hasDataInCode(Address, EndAddress))
     return SkipReason::DataInCode;
 
-  if (const std::optional<MoveObstacle> Obstacle = checkFunctionBytes(Function))
+  if (const std::optional<MoveObstacle> Obstacle =
+          checkFunctionBytes(Function, HasUnwindInfo))
     return getSkipReason(*Obstacle);
 
   FunctionEntry = *Entry;

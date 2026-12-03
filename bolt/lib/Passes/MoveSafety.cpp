@@ -109,18 +109,31 @@ findSectionsWithAddressOfEnd(const BinaryContext &BC,
   return Sections;
 }
 
-std::optional<MoveObstacle> checkFunctionBytes(const BinaryFunction &Function) {
+std::optional<MoveObstacle> checkFunctionBytes(const BinaryFunction &Function,
+                                               bool HasUnwindInfo) {
   const BinaryContext &BC = Function.getBinaryContext();
   ErrorOr<ArrayRef<uint8_t>> Data = Function.getData();
   if (!Data || Function.getSize() == 0 || Function.getSize() % 4)
     return MoveObstacle::NoInstructions;
 
+  // Zeros that follow the code of a function are padding if the next symbol
+  // is at an address that needs them.
   const RawCodeHandler &RawCode = BC.getRawCodeHandler();
+  const uint64_t NumZeros = RawCode.getTrailingPadding(*Data).NumZeroBytes;
+  if (!HasUnwindInfo && NumZeros &&
+      NumZeros >= (1ULL << llvm::countr_zero(Function.getAddress() +
+                                             Function.getMaxSize())))
+    return MoveObstacle::NotInstructions;
 
   for (uint64_t Offset = 0; Offset < Function.getSize(); Offset += 4) {
     const uint32_t Insn = support::endian::read32le(Data->data() + Offset);
     const RawCodeHandler::InstInfo Info = RawCode.classify(Insn);
     const uint64_t Address = Function.getAddress() + Offset;
+
+    // The encodings of small numbers are instructions that are not defined
+    // to have an effect. Code does not contain them.
+    if (!HasUnwindInfo && Info.Kind == InstKind::Undefined)
+      return MoveObstacle::NotInstructions;
 
     // A conditional branch with a hint for the branch predictor, and the
     // branches that compare two registers or a register and a number.

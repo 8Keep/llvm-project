@@ -54,7 +54,7 @@
 ## An output without new code has no sectionless code: nothing to reject.
 # RUN: %clang %macho_cflags -Wa,-defsym,NOUNWIND=1 -c %s -o %t.none.o
 # RUN: %macho_lld_nopad %t.none.o -headerpad 0x60 -o %t.none
-# RUN: %{bolt} %t.none -o %t.none.out 2>&1 | FileCheck %s --check-prefix=NONE
+# RUN: %{bolt} %t.none --macho-no-unwind-functions=none -o %t.none.out 2>&1 | FileCheck %s --check-prefix=NONE
 # RUN: llvm-objdump --macho --private-headers %t.none.out | FileCheck %s --check-prefix=NONE-HEADERS --implicit-check-not=__BOLT
 # NONE: BOLT-WARNING: no functions were emitted
 # NONE-HEADERS: segname __TEXT

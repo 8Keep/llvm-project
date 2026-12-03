@@ -58,6 +58,10 @@ findSectionsWithAddressOfEnd(const BinaryContext &BC,
 enum class MoveObstacle : uint8_t {
   /// The function has no bytes or a size that is not a multiple of 4 bytes.
   NoInstructions,
+  /// Nothing shows that the bytes are instructions, and something suggests that
+  /// they are not: zero bytes at their end that are not padding, or a word that
+  /// is a `udf` instruction.
+  NotInstructions,
   /// An instruction that BOLT does not support.
   UnsupportedInstruction,
   /// A debugger trap, after which a debugger can continue: BOLT treats a trap
@@ -86,8 +90,11 @@ enum class MoveObstacle : uint8_t {
 /// another address, if there is one: an instruction that does not do the same
 /// at another address and that BOLT does not replace, or bytes that may not be
 /// instructions. The check uses the bytes of the input and runs before the
-/// function is disassembled.
-std::optional<MoveObstacle> checkFunctionBytes(const BinaryFunction &Function);
+/// function is disassembled. \p HasUnwindInfo says whether the file has unwind
+/// information for the function, which is evidence that its bytes are
+/// instructions.
+std::optional<MoveObstacle> checkFunctionBytes(const BinaryFunction &Function,
+                                               bool HasUnwindInfo);
 
 /// Make sure that execution does not continue past the last instruction of
 /// \p Function: after a call, add a branch to what follows the function in

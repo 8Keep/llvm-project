@@ -30,7 +30,7 @@
 # RUN:   %t.covered.exe && %t.covered.bolt %}
 
 # COVERED: BOLT-INFO: _last is skipped: DWARF unwind information that has no compact encoding
-# COVERED: BOLT-INFO: 0 out of 2 functions
+# COVERED: BOLT-INFO: 1 out of 2 functions
 
 .ifdef DATA
   .text

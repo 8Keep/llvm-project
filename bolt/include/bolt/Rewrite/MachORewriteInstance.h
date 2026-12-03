@@ -61,6 +61,10 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// The unwind information of the input and of the new code.
   MachOUnwindRewriter Unwind;
 
+  /// Functions without unwind information that are emitted only if code that
+  /// is known to be code calls them.
+  DenseSet<const BinaryFunction *> UnconfirmedFunctions;
+
   /// The bytes of the code sections that the code appears to load.
   LoadsFromCode LoadedCode;
 
@@ -96,7 +100,8 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// independently of the selection of functions, if there is one: the location
   /// of its code, the references to it, its unwind information, or its
   /// instructions. Otherwise set \p FunctionEntry to the entry of the unwind
-  /// table for the function.
+  /// table for the function. A function without unwind information that passes
+  /// is recorded as one that a call has to confirm.
   std::optional<SkipReason> findMoveObstacle(BinaryFunction &Function,
                                              CompactUnwindEntry &FunctionEntry);
 
@@ -109,9 +114,17 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// way that BOLT cannot update.
   Error checkRuntimeMetadata() const;
 
+  /// Decide which of the functions without unwind information are emitted.
+  void confirmFunctionsWithoutUnwindInfo();
+
   /// Skip the functions of a code section other than __TEXT,__text if the image
   /// has the address of the end of the section.
   void checkSectionBounds();
+
+  /// Return a reason why \p Function, which has no unwind information, cannot
+  /// be confirmed to be a function, if there is one.
+  std::optional<SkipReason>
+  checkFunctionWithoutUnwindInfo(const BinaryFunction &Function);
 
   /// Skip functions so that the unwind table does not have to name more
   /// personality routines than it can.
@@ -127,6 +140,10 @@ class MachORewriteInstance : public RewriteInstanceBase {
   Error limitUnwindInfo();
 
   void registerStubNames();
+
+  /// Ordinary copies can retain the input table if none of the candidates
+  /// with unwind information fit.
+  bool KeepsInputUnwindInfo{false};
 
   /// Plan the complete proposed layout with the writer, including the metadata
   /// for new code.

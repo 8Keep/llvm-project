@@ -13,6 +13,8 @@
 # RUN: llvm-objdump --macho --section-headers %t.exe \
 # RUN:   | FileCheck %s --check-prefix=INPUT --implicit-check-not=__unwind_info
 # RUN: llvm-bolt %t.exe -o %t.bolt -v=2 | FileCheck %s
+# RUN: llvm-bolt %t.exe -o %t.all.bolt -v=2 --macho-no-unwind-functions=all \
+# RUN:   | FileCheck %s
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
 
 ## The unwinder reads one section with the name __TEXT,__eh_frame. An image
@@ -28,12 +30,11 @@
 # INPUT: __eh_frame
 
 ## _main has no DWARF unwind information: without the table it has no unwind
-## information at all, and a function without unwind information is
-## skipped. The FDE of _last starts before _in_fde and has its code as well.
-# CHECK: BOLT-INFO: _main is skipped: no unwind information
+## information at all, and it moves as the entry point of the program.
+## The FDE of _last starts before _in_fde and has its code as well.
 # CHECK: BOLT-INFO: _last is skipped: DWARF unwind information without an entry of the unwind table
 # CHECK: BOLT-INFO: _in_fde is skipped: DWARF unwind information without an entry of the unwind table
-# CHECK: BOLT-INFO: 0 out of 3 functions
+# CHECK: BOLT-INFO: 1 out of 3 functions
 
 # TWO: BOLT-ERROR: cannot read __eh_frame: more than one section has the name __TEXT,__eh_frame
 

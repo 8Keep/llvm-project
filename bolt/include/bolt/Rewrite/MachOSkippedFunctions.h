@@ -46,6 +46,10 @@ enum class SkipReason : uint8_t {
 
   // Nothing shows that the bytes are a function.
   NoUnwindInfo,
+  NoUnwindInfoNoSymbol,
+  NoUnwindInfoLoadOfBytes,
+  NoUnwindInfoNoCall,
+  NoUnwindInfoNotInstructions,
 
   // The unwind information or the exception table of the function cannot be
   // written for code at another address.
