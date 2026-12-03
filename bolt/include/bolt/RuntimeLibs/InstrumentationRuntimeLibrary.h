@@ -31,7 +31,7 @@ public:
     SecNames.push_back(".bolt.instr.counters");
   }
 
-  void adjustCommandLineOptions(const BinaryContext &BC) const final;
+  Error adjustCommandLineOptions(const BinaryContext &BC) const final;
 
   void emitBinary(BinaryContext &BC, MCStreamer &Streamer) final;
 
