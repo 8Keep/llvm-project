@@ -205,40 +205,6 @@ void printStats(const ProfileWriterContext &Ctx) {
 #endif
 }
 
-/// Write a single indirect call <src, target> pair to the fdata file
-void visitIndCallCounter(IndirectCallHashTable::MapEntry &Entry,
-                         int FD, int CallsiteID,
-                         ProfileWriterContext *Ctx) {
-  if (Entry.Val == 0)
-    return;
-  DEBUG(reportNumber("Target func 0x", Entry.Key, 16));
-  DEBUG(reportNumber("Target freq: ", Entry.Val, 10));
-  const IndCallDescription *CallsiteDesc =
-      &Ctx->IndCallDescriptions[CallsiteID];
-  const IndCallTargetDescription *TargetDesc =
-      Ctx->lookupIndCallTarget(Entry.Key - TextBaseAddress);
-  if (!TargetDesc) {
-    DEBUG(report("Failed to lookup indirect call target\n"));
-    BOLT_PROFILE_LINE_BUFFER;
-    char *Ptr = LineBuf;
-    Ptr = serializeLoc(*Ctx, Ptr, *CallsiteDesc, BufSize);
-    Ptr = strCopy(Ptr, "0 [unknown] 0 0 ", BufSize - (Ptr - LineBuf) - 40);
-    Ptr = intToStr(Ptr, Entry.Val, 10);
-    *Ptr++ = '\n';
-    __write(FD, LineBuf, Ptr - LineBuf);
-    return;
-  }
-  Ctx->CallFlowTable->get(TargetDesc->Address).Calls += Entry.Val;
-  BOLT_PROFILE_LINE_BUFFER;
-  char *Ptr = LineBuf;
-  Ptr = serializeLoc(*Ctx, Ptr, *CallsiteDesc, BufSize);
-  Ptr = serializeLoc(*Ctx, Ptr, TargetDesc->Loc, BufSize - (Ptr - LineBuf));
-  Ptr = strCopy(Ptr, "0 ", BufSize - (Ptr - LineBuf) - 25);
-  Ptr = intToStr(Ptr, Entry.Val, 10);
-  *Ptr++ = '\n';
-  __write(FD, LineBuf, Ptr - LineBuf);
-}
-
 /// Write to \p FD all of the indirect call profiles.
 void writeIndirectCallProfile(int FD, ProfileWriterContext &Ctx) {
   for (int I = 0; I < __bolt_instr_num_ind_calls; ++I) {

@@ -14,9 +14,9 @@
 // RUN:   -o %t.file.out
 // DEFINE: %{inspect} = %python -B %S/Inputs/instrument-emitted-hooks.py llvm-objdump
 // RUN: %{inspect} %t.exit %t.zero.out zero > %t.zero.dis
-// RUN: FileCheck %s --check-prefix=HOOK < %t.zero.dis
+// RUN: FileCheck %s --check-prefixes=HOOK,EXIT < %t.zero.dis
 // RUN: %{inspect} %t.exit %t.file.out file > %t.file.dis
-// RUN: FileCheck %s --check-prefix=HOOK < %t.file.dis
+// RUN: FileCheck %s --check-prefixes=HOOK,EXIT < %t.file.dis
 
 // Save the dyld arguments across the call of the setup routine. Call the
 // entry, finalize once, return status.
@@ -54,11 +54,23 @@
 // HOOK-NEXT:  +76: no frame record, stack of 96 bytes
 // HOOK-NEXT:  +80: no frame record, stack of 0 bytes
 
-// A call through a register is not profiled: no code stands between the
-// address of the callee and the call.
-// HOOK-LABEL: entry:
-// HOOK:       address x8, 0x{{[0-9a-f]+}}
-// HOOK-NEXT:  blr x8
+// Before setup the handler pointer is null. The guarded indirect call must
+// return to the original call, without disturbing the arguments or LR.
+// EXIT-LABEL: entry:
+// EXIT:       stp x0, x30, [sp, #-144]!
+// EXIT:       address x8, indirect_handler
+// EXIT-NEXT:  blr x8
+// EXIT-NEXT:  ldr x8, [sp], #16
+// EXIT-NEXT:  ldp x0, x30, [sp], #144
+// EXIT-NEXT:  blr x8
+// EXIT-LABEL: indirect handler:
+// EXIT-NEXT:  address x0, handler_ptr
+// EXIT-NEXT:  ldar x0, [x0]
+// EXIT-NEXT:  cbz x0, return_to_caller
+// EXIT-NEXT:  str x30, [sp, #-16]!
+// EXIT-NEXT:  blr x0
+// EXIT-NEXT:  ldr x30, [sp], #16
+// EXIT-NEXT:  b return_to_caller
 
 // Follow an actual counter update while the leaf's red zone is live. Its
 // address has to be one of the eight-byte slots in the runtime's array.

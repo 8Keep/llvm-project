@@ -18,12 +18,20 @@ extern "C" {
 
 // Defined by BOLT, in addition to the symbols that instr_common.h declares.
 extern const uint8_t __bolt_instr_tables[];
+// Not a pointer or dyld fixup. BOLT patches this word with its own unslid VA.
+extern const uint64_t __bolt_instr_linktime_address;
 
 // Looked up by BOLT. The code it places at the entry of the image calls the
 // setup function before the program starts.
 void __bolt_instr_setup();
 // Publishes the final profile.
 void __bolt_instr_fini();
+
+// Reached from instrumented indirect calls through
+// __bolt_ind_call_counter_func_pointer and
+// __bolt_ind_tailcall_counter_func_pointer.
+void __bolt_instr_indirect_call();
+void __bolt_instr_indirect_tailcall();
 }
 
 namespace {
@@ -48,6 +56,49 @@ ProcessWriter *getProcessWriter() {
   return nullptr;
 }
 
+// Every indirect call site has an append-only list, with its head stored in
+// mmap'd (initially zero) memory. A CAS publishes a fully initialized node;
+// count increments and allocation need neither locks nor signal masking. A
+// signal handler on a thread recording an edge cannot deadlock on that thread.
+struct IndirectTarget {
+  uint64_t Target;
+  uint64_t Count;
+  IndirectTarget *Next;
+};
+IndirectTarget **Sites;
+IndirectTarget *Targets;
+uint32_t Capacity;
+uint32_t NumAllocated;
+bool LostTargets;
+
+bool allocateIndirectCounters() {
+  if (!__bolt_instr_num_ind_calls)
+    return true;
+  size_t HeadBytes = sizeof(*Sites) * size_t(__bolt_instr_num_ind_calls);
+  if (HeadBytes + sizeof(IndirectTarget) > __bolt_instr_max_size)
+    return false;
+  auto *Mem = static_cast<uint8_t *>(
+      __mmap(0, __bolt_instr_max_size, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (Mem == MAP_FAILED)
+    return false;
+  Sites = reinterpret_cast<IndirectTarget **>(Mem);
+  Targets = reinterpret_cast<IndirectTarget *>(Mem + HeadBytes);
+  Capacity = (__bolt_instr_max_size - HeadBytes) / sizeof(IndirectTarget);
+  return true;
+}
+
+void writeDarwinIndirectCalls(int FD, ProfileWriterContext &Ctx) {
+  for (uint32_t I = 0; I < __bolt_instr_num_ind_calls; ++I) {
+    for (auto *N = __atomic_load_n(&Sites[I], __ATOMIC_ACQUIRE); N;
+         N = N->Next) {
+      SimpleHashTableEntryBase Entry{
+          N->Target, __atomic_load_n(&N->Count, __ATOMIC_RELAXED)};
+      visitIndCallCounter(Entry, FD, I, &Ctx);
+    }
+  }
+}
+
 // Only the DumpThread owner enters the recovery point. Keep the arenas in its
 // caller's frame: a recovered error still releases both mappings, and the
 // next request starts with fresh allocators (never an unmapped StackBase).
@@ -60,7 +111,7 @@ bool dumpDarwinProfile(int FD, BumpPtrAllocator &HashAlloc,
   Scratch.setMaxSize(__bolt_instr_max_size);
   Ctx.CallFlowTable = new (HashAlloc, 0) CallFlowHashTable(HashAlloc);
   // A snapshot, not a stop-the-world barrier. Sample each machine counter
-  // once; leave all counters live.
+  // once; leave all counters (including the append-only indirect lists) live.
   auto *Counters = new (HashAlloc) uint64_t[__bolt_num_counters];
   for (uint32_t I = 0; I < __bolt_num_counters; ++I)
     Counters[I] = __atomic_load_n(&__bolt_instr_locations[I], __ATOMIC_RELAXED);
@@ -71,6 +122,7 @@ bool dumpDarwinProfile(int FD, BumpPtrAllocator &HashAlloc,
   }
   assert(Func == reinterpret_cast<const uint8_t *>(Ctx.Strings),
          "invalid instrumentation function table size");
+  writeDarwinIndirectCalls(FD, Ctx);
   Ctx.CallFlowTable->forEachElement(visitCallFlowEntry, FD, &Ctx);
   return true;
 }
@@ -157,6 +209,85 @@ bool publishProfile(uint64_t PID) {
 
 } // namespace
 
+// The caller reserves its red zone, saves its original registers, and passes
+// the slid target and site ID at [entry SP + 16] and [+24]. x18 is reserved.
+// The C++ helper obeys Darwin PCS for x19-x29 and cannot use SIMD/FP registers.
+extern "C" __attribute__((used)) void
+__bolt_instr_record_indirect(uint64_t Target, uint64_t Site) {
+  if (__atomic_load_n(&State, __ATOMIC_ACQUIRE) != Collecting ||
+      Site >= __bolt_instr_num_ind_calls)
+    return;
+  IndirectTarget *Fresh = nullptr;
+  IndirectTarget *Head = __atomic_load_n(&Sites[Site], __ATOMIC_ACQUIRE);
+  for (;;) {
+    for (auto *N = Head; N; N = N->Next) {
+      if (N->Target == Target) {
+        __atomic_fetch_add(&N->Count, uint64_t(1), __ATOMIC_RELAXED);
+        return;
+      }
+    }
+    if (!Fresh) {
+      uint32_t Index = __atomic_load_n(&NumAllocated, __ATOMIC_RELAXED);
+      do {
+        if (Index >= Capacity) {
+          __atomic_store_n(&LostTargets, true, __ATOMIC_RELAXED);
+          return;
+        }
+      } while (!__atomic_compare_exchange_n(&NumAllocated, &Index, Index + 1,
+                                            false, __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED));
+      Fresh = Targets + Index;
+      Fresh->Target = Target;
+      Fresh->Count = 1;
+    }
+    Fresh->Next = Head;
+    if (__atomic_compare_exchange_n(&Sites[Site], &Head, Fresh, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return;
+    // On a race, recheck the list: only one counter for this (site, target)
+    // pair may be published. An unpublished candidate can be reused on retry.
+  }
+}
+
+// A host test of the profile writer supplies the next two functions, which
+// are code of the target machine (bolt/test/runtime/darwin-profile-writer.cpp).
+#if !defined(BOLT_DARWIN_SYSCALL_TEST)
+extern "C" __attribute__((naked)) void __bolt_instr_indirect_call() {
+  asm volatile("stp x29, x30, [sp, #-16]!\n"
+               "mov x29, sp\n"
+               "stp x0, x1, [sp, #-16]!\n"
+               "stp x2, x3, [sp, #-16]!\n"
+               "stp x4, x5, [sp, #-16]!\n"
+               "stp x6, x7, [sp, #-16]!\n"
+               "stp x8, x9, [sp, #-16]!\n"
+               "stp x10, x11, [sp, #-16]!\n"
+               "stp x12, x13, [sp, #-16]!\n"
+               "stp x14, x15, [sp, #-16]!\n"
+               "stp x16, x17, [sp, #-16]!\n"
+               "mrs x0, nzcv\n"
+               "str x0, [sp, #-16]!\n"
+               "ldp x0, x1, [x29, #32]\n"
+               "bl __bolt_instr_record_indirect\n"
+               "ldr x0, [sp], #16\n"
+               "msr nzcv, x0\n"
+               "ldp x16, x17, [sp], #16\n"
+               "ldp x14, x15, [sp], #16\n"
+               "ldp x12, x13, [sp], #16\n"
+               "ldp x10, x11, [sp], #16\n"
+               "ldp x8, x9, [sp], #16\n"
+               "ldp x6, x7, [sp], #16\n"
+               "ldp x4, x5, [sp], #16\n"
+               "ldp x2, x3, [sp], #16\n"
+               "ldp x0, x1, [sp], #16\n"
+               "ldp x29, x30, [sp], #16\n"
+               "ret");
+}
+
+extern "C" __attribute__((naked)) void __bolt_instr_indirect_tailcall() {
+  asm volatile("b __bolt_instr_indirect_call");
+}
+#endif
+
 static void setupDarwin() {
   DarwinState Expected = Cold;
   if (!__atomic_compare_exchange_n(&State, &Expected, Starting, false,
@@ -168,11 +299,22 @@ static void setupDarwin() {
            "only\n");
     return;
   }
+  if (!__bolt_instr_linktime_address || !allocateIndirectCounters()) {
+    report("BOLT: missing slide anchor or insufficient indirect-counter "
+           "storage\n");
+    return;
+  }
   InitialWriter.PID = __getpid();
   __atomic_store_n(&Writer, &InitialWriter, __ATOMIC_RELEASE);
+  TextBaseAddress = reinterpret_cast<uint64_t>(&__bolt_instr_linktime_address) -
+                    __bolt_instr_linktime_address;
   // Static counters are in the writable image. Never zero or remap them:
   // dyld has already run constructors (which can even have started threads).
   __atomic_store_n(&State, Collecting, __ATOMIC_RELEASE);
+  __atomic_store_n(&__bolt_ind_call_counter_func_pointer,
+                   __bolt_instr_indirect_call, __ATOMIC_RELEASE);
+  __atomic_store_n(&__bolt_ind_tailcall_counter_func_pointer,
+                   __bolt_instr_indirect_tailcall, __ATOMIC_RELEASE);
 }
 
 extern "C" void __bolt_instr_setup() { setupDarwin(); }
@@ -224,6 +366,9 @@ int requestProfile(bool Final) {
     Published = publishProfile(W->PID);
     if (!Published)
       report("BOLT: could not publish instrumentation profile\n");
+    if (__atomic_load_n(&LostTargets, __ATOMIC_RELAXED))
+      report(
+          "BOLT: indirect-counter storage exhausted; profile is incomplete\n");
   }
   __atomic_store_n(&DumpThread, Final ? Done : 0, __ATOMIC_RELEASE);
   darwinWakeDumpWaiters(&DumpThread);

@@ -116,6 +116,9 @@ struct InstrumentationSummary {
 
   /// Inter-function control flow via indirect calls
   std::vector<IndCallDescription> IndCallDescriptions;
+  /// The functions that have such a call with the code that records its
+  /// target.
+  DenseSet<const BinaryFunction *> IndCallFunctions;
   std::vector<IndCallTargetDescription> IndCallTargetDescriptions;
 
   static constexpr uint64_t NUM_SERIALIZED_CONTAINERS = 4;

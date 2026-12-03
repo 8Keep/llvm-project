@@ -304,7 +304,13 @@ void Instrumentation::instrumentIndirectTarget(BinaryBasicBlock &BB,
       std::move(*Iter),
       IsTailCall ? IndTailCallHandlerExitBBFunction->getSymbol()
                  : IndCallHandlerExitBBFunction->getSymbol(),
-      IndCallSiteID, &*BC.Ctx);
+      IndCallSiteID, &*BC.Ctx,
+      InstrumentationRuntimeLibrary::get(BC).getABI().usesRewriterHooks());
+  // A target can leave a call as it is, and returns the call alone then:
+  // such a call records nothing.
+  const bool RecordsTarget = CounterInstrs.size() > 1;
+  if (RecordsTarget)
+    Summary->IndCallFunctions.insert(&FromFunction);
 
   Iter = BB.eraseInstruction(Iter);
   Iter =
@@ -541,11 +547,8 @@ void Instrumentation::instrumentFunction(BinaryFunction &Function,
 
       // Handle indirect calls -- could be direct calls with unknown targets
       // or secondary entry points of known functions, so check it is indirect
-      // to be sure. The code that records the target follows the convention
-      // of the trampoline runtime: a runtime with rewriter hooks does not get
-      // it.
-      if (opts::InstrumentCalls && BC.MIB->isIndirectCall(*I) &&
-          !InstrumentationRuntimeLibrary::get(BC).getABI().usesRewriterHooks())
+      // to be sure.
+      if (opts::InstrumentCalls && BC.MIB->isIndirectCall(*I))
         instrumentIndirectTarget(BB, I, Function, FromOffset);
 
     } // End of instructions loop
@@ -708,11 +711,11 @@ void Instrumentation::createAuxiliaryFunctions(BinaryContext &BC) {
       createSimpleFunction("__bolt_instr_ind_call_handler",
                            BC.MIB->createInstrumentedIndCallHandlerExitBB());
 
-  IndCallHandlerExitBBFunction =
-      createSimpleFunction("__bolt_instr_ind_call_handler_func",
-                           BC.MIB->createInstrumentedIndCallHandlerEntryBB(
-                               Summary->IndCallCounterFuncPtr,
-                               IndCallHandlerExitBB->getSymbol(), &*BC.Ctx));
+  IndCallHandlerExitBBFunction = createSimpleFunction(
+      "__bolt_instr_ind_call_handler_func",
+      BC.MIB->createInstrumentedIndCallHandlerEntryBB(
+          Summary->IndCallCounterFuncPtr, IndCallHandlerExitBB->getSymbol(),
+          &*BC.Ctx, RewriterHooks));
 
   BinaryFunction *IndTailCallHandlerExitBB = createSimpleFunction(
       "__bolt_instr_ind_tail_call_handler",
@@ -722,7 +725,7 @@ void Instrumentation::createAuxiliaryFunctions(BinaryContext &BC) {
       "__bolt_instr_ind_tailcall_handler_func",
       BC.MIB->createInstrumentedIndCallHandlerEntryBB(
           Summary->IndTailCallCounterFuncPtr,
-          IndTailCallHandlerExitBB->getSymbol(), &*BC.Ctx));
+          IndTailCallHandlerExitBB->getSymbol(), &*BC.Ctx, RewriterHooks));
 
   // The runtime entered by the rewriter uses symbols in the emitted object;
   // the trampoline runtime also expects the following getters and entry stubs.

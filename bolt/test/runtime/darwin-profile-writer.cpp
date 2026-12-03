@@ -41,15 +41,21 @@ static jmp_buf Recovery;
 #include <unistd.h>
 
 // The data that BOLT defines for the runtime: the options, the counters and the
-// tables of one function, main, with two blocks and a counter on the edge
-// between them. The table of the functions that can be entered from code
-// without counters has main, at address 0x10.
+// tables of one function, main, with two blocks, a counter on the edge
+// between them and a call through a register at main+8. The table of the
+// targets of such calls, which is also the table of the functions that can
+// be entered from code without counters, has main, at address 0x10, and
+// leaf, at address 0x40.
 struct __attribute__((packed)) InstrumentationTables {
-  uint32_t IndirectCallsSize, IndirectTargetsSize;
+  uint32_t IndirectCallsSize;
+  struct {
+    uint32_t Name, Offset;
+  } IndirectCall;
+  uint32_t IndirectTargetsSize;
   struct {
     uint32_t Name, Offset;
     uint64_t Address;
-  } IndirectTarget;
+  } MainTarget, LeafTarget;
   uint32_t FunctionsSize;
   uint32_t NumLeafNodes, NumEdges;
   struct {
@@ -59,13 +65,13 @@ struct __attribute__((packed)) InstrumentationTables {
   struct {
     uint64_t Node, Address;
   } Entry;
-  char Names[5];
+  char Names[10];
 };
 extern "C" {
 uint64_t __bolt_instr_locations[1] = {7};
 uint32_t __bolt_num_counters = 1;
 uint32_t __bolt_instr_num_funcs = 1;
-uint32_t __bolt_instr_num_ind_calls, __bolt_instr_num_ind_targets = 1;
+uint32_t __bolt_instr_num_ind_calls = 1, __bolt_instr_num_ind_targets = 2;
 uint32_t __bolt_instr_max_size = 1 << 20;
 uint32_t __bolt_instr_sleep_time;
 bool __bolt_instr_no_counters_clear, __bolt_instr_wait_forks;
@@ -73,9 +79,11 @@ bool __bolt_instr_use_pid, __bolt_instr_conservative;
 char __bolt_instr_filename[64] = "dir/prof";
 char __bolt_instr_binpath[64];
 extern const InstrumentationTables __bolt_instr_tables = {
-    0,                     // no descriptions of indirect calls
-    16,                    // the size of the table of targets:
+    8,                     // the size of the descriptions of indirect calls
+    {0, 8},                // main+8
+    32,                    // the size of the table of targets:
     {0, 0, 0x10},          // main+0, at address 0x10
+    {5, 0, 0x40},          // leaf+0, at address 0x40
     60,                    // the size of the description of main
     0,                     // no leaf node
     1,                     // one edge:
@@ -83,7 +91,17 @@ extern const InstrumentationTables __bolt_instr_tables = {
     0,                     // no call
     1,                     // one entry:
     {0, 0x10},             // node 0, at address 0x10
-    "main"};
+    "main\0leaf"};
+// The word that BOLT fills with its own address in the file: the image of
+// this test is loaded 0x1000 above that address.
+uint64_t __bolt_instr_linktime_address;
+constexpr uint64_t Slide = 0x1000;
+void (*__bolt_ind_call_counter_func_pointer)();
+void (*__bolt_ind_tailcall_counter_func_pointer)();
+// The two entries from instrumented code are code of the target machine.
+void __bolt_instr_indirect_call() {}
+void __bolt_instr_indirect_tailcall() {}
+void __bolt_instr_record_indirect(uint64_t Target, uint64_t Site);
 void __bolt_instr_setup();
 void __bolt_instr_fini();
 }
@@ -234,7 +252,11 @@ static const char *const Cases[] = {"publishes",
                                     "other-thread",
                                     "other-thread-interrupted",
                                     "wait-fails",
-                                    "same-thread"};
+                                    "same-thread",
+                                    "no-load-address",
+                                    "no-target-storage",
+                                    "targets",
+                                    "target-storage-full"};
 
 static int run() {
   const std::string Earlier = Profile;
@@ -244,23 +266,56 @@ static int run() {
   if (is("name-without-directory"))
     strcpy(__bolt_instr_filename, "prof");
   __bolt_instr_sleep_time = is("unsupported-option");
+  if (!is("no-load-address"))
+    __bolt_instr_linktime_address =
+        reinterpret_cast<uint64_t>(&__bolt_instr_linktime_address) - Slide;
+  // Room for the list of the one call and for no target, or for two.
+  if (is("no-target-storage"))
+    __bolt_instr_max_size = 8;
+  if (is("target-storage-full"))
+    __bolt_instr_max_size = 8 + 2 * 24;
 
+  // Before the setup nothing is recorded, and code of the program does not
+  // reach the recorder.
+  __bolt_instr_record_indirect(Slide + 0x40, 0);
+  CHECK(!__bolt_ind_call_counter_func_pointer);
   __bolt_instr_setup();
   // A second call has no effect.
   __bolt_instr_setup();
-  CHECK(Calls[SysGetPID] == !is("unsupported-option"));
+  const bool SetupFails = is("unsupported-option") || is("no-load-address") ||
+                          is("no-target-storage");
+  CHECK(Calls[SysGetPID] == !SetupFails);
+  CHECK(!__bolt_ind_call_counter_func_pointer == SetupFails);
+  CHECK(!__bolt_ind_tailcall_counter_func_pointer == SetupFails);
+  __bolt_instr_max_size = 1 << 20;
+  if (is("targets") || is("target-storage-full")) {
+    // The call reaches leaf four times and two other addresses, one of them
+    // twice. A call from a site that the tables do not have is not recorded.
+    for (unsigned I = 0; I != 4; ++I)
+      __bolt_instr_record_indirect(Slide + 0x40, 0);
+    for (unsigned I = 0; I != 2; ++I)
+      __bolt_instr_record_indirect(Slide + 0x44, 0);
+    __bolt_instr_record_indirect(Slide + 0x80, 0);
+    __bolt_instr_record_indirect(Slide + 0x40, 1);
+  }
   if (is("fork-child"))
     ++PID;
   __bolt_instr_fini();
 
-  CHECK(!NumMapped && Calls[SysMmap] == Calls[SysMunmap]);
-  if (is("unsupported-option") || is("fork-child")) {
+  // The lists of the targets stay mapped. The writer unmaps what it mapped.
+  CHECK(NumMapped == !SetupFails &&
+        Calls[SysMmap] == Calls[SysMunmap] + !SetupFails);
+  if (SetupFails || is("fork-child")) {
     // The runtime writes nothing and creates nothing.
-    CHECK(Messages == (is("fork-child")
-                           ? ""
-                           : "BOLT: Darwin supports in-memory tables and "
-                             "exit-time profiling only\n"));
-    CHECK(!Calls[SysOpenNoCancel] && !Calls[SysMmap] && Profile == Earlier);
+    if (is("unsupported-option"))
+      CHECK(Messages == "BOLT: Darwin supports in-memory tables and "
+                        "exit-time profiling only\n");
+    else if (SetupFails)
+      CHECK(Messages == "BOLT: missing slide anchor or insufficient "
+                        "indirect-counter storage\n");
+    else
+      CHECK(Messages.empty());
+    CHECK(!Calls[SysOpenNoCancel] && Profile == Earlier);
     return Failures;
   }
 
@@ -286,10 +341,25 @@ static int run() {
   } else {
     CHECK(Calls[SysRenameAt] == 1 && !Calls[SysUnlinkAt]);
     CHECK(ProfileName == (is("name-with-pid") ? "prof.83.fdata" : "prof"));
+    // A target that the tables do not have is written as unknown, each
+    // address in a line of its own. Without room for the third address the
+    // profile has the first two and the runtime says that it is incomplete.
     // No call with a counter enters main: the seven executions of its entry
     // are entries from unknown callers.
-    CHECK(Profile == "1 main 0 1 main 4 0 7\n"
-                     "0 [unknown] 0 1 main 0 0 7\n");
+    if (is("targets"))
+      CHECK(Profile == "1 main 0 1 main 4 0 7\n"
+                       "1 main 8 0 [unknown] 0 0 1\n"
+                       "1 main 8 0 [unknown] 0 0 2\n"
+                       "1 main 8 1 leaf 0 0 4\n"
+                       "0 [unknown] 0 1 main 0 0 7\n");
+    else if (is("target-storage-full"))
+      CHECK(Profile == "1 main 0 1 main 4 0 7\n"
+                       "1 main 8 0 [unknown] 0 0 2\n"
+                       "1 main 8 1 leaf 0 0 4\n"
+                       "0 [unknown] 0 1 main 0 0 7\n");
+    else
+      CHECK(Profile == "1 main 0 1 main 4 0 7\n"
+                       "0 [unknown] 0 1 main 0 0 7\n");
   }
 
   // A thread that finds another one writing waits for it: for twenty waits
@@ -307,13 +377,16 @@ static int run() {
     CHECK(Messages == "BOLT: timed out waiting for another profile writer\n");
   else if (is("wait-fails"))
     CHECK(Messages == "BOLT: failed to wait for another profile writer\n");
+  else if (is("target-storage-full"))
+    CHECK(Messages ==
+          "BOLT: indirect-counter storage exhausted; profile is incomplete\n");
   else if (Profile != Earlier)
     CHECK(Messages.empty());
 
   // The profile is written once: a later request does nothing.
   const unsigned Opened = Calls[SysOpenNoCancel];
   __bolt_instr_fini();
-  CHECK(Calls[SysOpenNoCancel] == Opened && !NumMapped);
+  CHECK(Calls[SysOpenNoCancel] == Opened && NumMapped == 1);
   return Failures;
 }
 

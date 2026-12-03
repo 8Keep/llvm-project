@@ -45,11 +45,18 @@
 # RUN: not %macho_bolt %t.plain -o %t.plain.out -instrument \
 # RUN:   --instrumentation-file=%t.fdata 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=COUNTERS
+## A function with a call through a register counts too: the targets of
+## the call are recorded. Its entry is one that is not redirected.
+# RUN: %clang %macho_cflags -Wa,-defsym,PLAIN=1 -Wa,-defsym,INDIRECT=1 -c %s \
+# RUN:   -o %t.indirect.o
+# RUN: %macho_lld_nopad %t.indirect.o -headerpad 0x230 -o %t.indirect
+# RUN: not %macho_bolt %t.indirect -o %t.indirect.out -instrument \
+# RUN:   --instrumentation-file=%t.fdata --conservative-instrumentation 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=INDIRECT
 # INDIRECT:   {{^}}BOLT-ERROR: Mach-O instrumentation: 1 out of 2 functions with counters cannot have their original entry redirected to the new code
 
-## A function with a branch counts too, and so does one with a call, which
-## has a counter with --conservative-instrumentation. The entry of each is
-## one that is not redirected.
+## So does a function with a branch, and one with a call, which has a
+## counter with --conservative-instrumentation.
 # RUN: %clang %macho_cflags -Wa,-defsym,PLAIN=1 -Wa,-defsym,BRANCH=1 -c %s \
 # RUN:   -o %t.branch.o
 # RUN: %macho_lld_nopad %t.branch.o -headerpad 0x230 -o %t.branch
@@ -63,6 +70,18 @@
 # RUN:   --instrumentation-file=%t.fdata --conservative-instrumentation 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=INDIRECT
 
+## A call through xzr gets no code that records its target: the function
+## with it counts nothing, and the file is instrumented like the one
+## without it.
+# RUN: %clang %macho_cflags -Wa,-defsym,PLAIN=1 -Wa,-defsym,XZR=1 -c %s \
+# RUN:   -o %t.xzr.o
+# RUN: %macho_lld_nopad %t.xzr.o -headerpad 0x230 -o %t.xzr
+# RUN: %macho_bolt %t.xzr -o %t.xzr.out -instrument \
+# RUN:   --instrumentation-file=%t.fdata --conservative-instrumentation \
+# RUN:   > %t.xzr.log 2>&1
+# RUN: FileCheck %s --check-prefix=XZR --implicit-check-not=incomplete \
+# RUN:   --implicit-check-not=BOLT-ERROR < %t.xzr.log
+# XZR:        BOLT-INFO: entry redirects: 0 direct, 6 via branch islands, 20 not redirected
 # PLAIN:      BOLT-INSTRUMENTER: Number of function descriptors: 25
 # PLAIN:      BOLT-INFO: entry redirects: 0 direct, 6 via branch islands, 19 not redirected
 # COUNTERS:   BOLT-INSTRUMENTER: Number of function descriptors: 25
@@ -99,6 +118,36 @@ _exclusive\@:
   .rept 24
   EXCLUSIVE
   .endr
+
+.ifdef INDIRECT
+  .p2align 2
+_indirect:
+  .cfi_startproc
+  stp x29, x30, [sp, #-16]!
+  mov x29, sp
+  .cfi_def_cfa w29, 16
+  .cfi_offset w30, -8
+  .cfi_offset w29, -16
+  blr x0
+  ldp x29, x30, [sp], #16
+  ret
+  .cfi_endproc
+.endif
+
+.ifdef XZR
+  .p2align 2
+_xzr:
+  .cfi_startproc
+  stp x29, x30, [sp, #-16]!
+  mov x29, sp
+  .cfi_def_cfa w29, 16
+  .cfi_offset w30, -8
+  .cfi_offset w29, -16
+  blr xzr
+  ldp x29, x30, [sp], #16
+  ret
+  .cfi_endproc
+.endif
 
 .ifdef BRANCH
   .p2align 2

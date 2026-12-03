@@ -917,10 +917,11 @@ public:
     }
   }
 
-  InstructionListType
-  createInstrumentedIndCallHandlerEntryBB(const MCSymbol *InstrTrampoline,
-                                          const MCSymbol *IndCallHandler,
-                                          MCContext *Ctx) override {
+  InstructionListType createInstrumentedIndCallHandlerEntryBB(
+      const MCSymbol *InstrTrampoline, const MCSymbol *IndCallHandler,
+      MCContext *Ctx, bool RewriterHooks) override {
+    assert(!RewriterHooks && "rewriter-installed instrumentation hooks are not "
+                             "supported on this target");
     // Code sequence used to check whether InstrTampoline was initialized
     // and call it if so, returns via IndCallHandler
     //   sp      -16(sp)
@@ -1050,10 +1051,12 @@ public:
     return Insts;
   }
 
-  InstructionListType createInstrumentedIndirectCall(MCInst &&CallInst,
-                                                     MCSymbol *HandlerFuncAddr,
-                                                     size_t CallSiteID,
-                                                     MCContext *Ctx) override {
+  InstructionListType
+  createInstrumentedIndirectCall(MCInst &&CallInst, MCSymbol *HandlerFuncAddr,
+                                 size_t CallSiteID, MCContext *Ctx,
+                                 bool RewriterHooks) override {
+    assert(!RewriterHooks && "rewriter-installed instrumentation hooks are not "
+                             "supported on this target");
     // Code sequence used to enter indirect call instrumentation helper:
     //   addi  sp, sp, -0x10
     //   sd  a0, 0x0(sp)

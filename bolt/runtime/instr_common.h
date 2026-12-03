@@ -1345,6 +1345,39 @@ ProfileWriterContext::lookupIndCallTarget(uint64_t Target) const {
   return nullptr;
 }
 
+/// Write a single indirect call <src, target> pair to the fdata file
+void visitIndCallCounter(SimpleHashTableEntryBase &Entry, int FD,
+                         int CallsiteID, ProfileWriterContext *Ctx) {
+  if (Entry.Val == 0)
+    return;
+  DEBUG(reportNumber("Target func 0x", Entry.Key, 16));
+  DEBUG(reportNumber("Target freq: ", Entry.Val, 10));
+  const IndCallDescription *CallsiteDesc =
+      &Ctx->IndCallDescriptions[CallsiteID];
+  const IndCallTargetDescription *TargetDesc =
+      Ctx->lookupIndCallTarget(Entry.Key - TextBaseAddress);
+  if (!TargetDesc) {
+    DEBUG(report("Failed to lookup indirect call target\n"));
+    BOLT_PROFILE_LINE_BUFFER;
+    char *Ptr = LineBuf;
+    Ptr = serializeLoc(*Ctx, Ptr, *CallsiteDesc, BufSize);
+    Ptr = strCopy(Ptr, "0 [unknown] 0 0 ", BufSize - (Ptr - LineBuf) - 40);
+    Ptr = intToStr(Ptr, Entry.Val, 10);
+    *Ptr++ = '\n';
+    __write(FD, LineBuf, Ptr - LineBuf);
+    return;
+  }
+  Ctx->CallFlowTable->get(TargetDesc->Address).Calls += Entry.Val;
+  BOLT_PROFILE_LINE_BUFFER;
+  char *Ptr = LineBuf;
+  Ptr = serializeLoc(*Ctx, Ptr, *CallsiteDesc, BufSize);
+  Ptr = serializeLoc(*Ctx, Ptr, TargetDesc->Loc, BufSize - (Ptr - LineBuf));
+  Ptr = strCopy(Ptr, "0 ", BufSize - (Ptr - LineBuf) - 25);
+  Ptr = intToStr(Ptr, Entry.Val, 10);
+  *Ptr++ = '\n';
+  __write(FD, LineBuf, Ptr - LineBuf);
+}
+
 /// Check a single call flow for a callee versus all known callers. If there are
 /// less callers than what the callee expects, write the difference with source
 /// [unknown] in the profile.

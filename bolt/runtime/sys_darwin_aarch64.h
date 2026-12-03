@@ -242,8 +242,8 @@ void __write(int FD, const void *Buf, size_t Size) {
 // buffer rather than nesting 32 KiB frames on a daemon's calling thread.
 #define BOLT_RT_LINE_BUFFER DarwinLineBuffer
 
-// The profile writer and its allocators are private to the single thread
-// that wins finalization.
+// The indirect-call collector is lock-free, and the profile writer and its
+// allocators are private to the single thread that wins finalization.
 #define BOLT_RT_SINGLE_WRITER
 
 #if !defined(BOLT_DARWIN_SYSCALL_TEST)
