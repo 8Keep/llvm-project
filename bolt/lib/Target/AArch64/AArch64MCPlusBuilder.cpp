@@ -3351,7 +3351,7 @@ public:
     loadReg(Insts.back(), AArch64::LR, getStackPointer());
 
     Insts.emplace_back();
-    createDirectBranch(Insts.back(), IndCallHandler, Ctx);
+    createTailCall(Insts.back(), IndCallHandler, Ctx);
 
     return Insts;
   }
