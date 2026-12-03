@@ -53,10 +53,14 @@ public:
   /// It must not add a function, reorder the functions that stay or change
   /// the number of their instructions, not counting pseudo instructions: the
   /// pass manager checks that when the pass has returned without an error.
-  /// A pass that did is defective: the fatal error is an internal error.
+  /// A pass that did is defective: the fatal error is an internal error. If
+  /// the pass checks the branches of the functions that it leaves in the
+  /// output, it stores the result in \p FarStubsAreSafe, which LongJmpPass
+  /// reads when it runs: see its constructor.
   static Error
   runAllPasses(BinaryContext &BC,
-               std::unique_ptr<BinaryFunctionPass> SelectOutput = nullptr);
+               std::unique_ptr<BinaryFunctionPass> SelectOutput = nullptr,
+               const bool *FarStubsAreSafe = nullptr);
 };
 
 } // namespace bolt

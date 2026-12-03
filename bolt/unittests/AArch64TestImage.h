@@ -40,12 +40,14 @@ namespace bolt {
 namespace a64 {
 inline uint32_t nop() { return 0xd503201f; }
 inline uint32_t ret() { return 0xd65f03c0; }
+inline uint32_t retReg(unsigned Reg) { return 0xd65f0000 | (Reg << 5); }
 inline uint32_t retaa() { return 0xd65f0bff; }
 inline uint32_t retab() { return 0xd65f0fff; }
 inline uint32_t br(unsigned Reg) { return 0xd61f0000 | (Reg << 5); }
 inline uint32_t blr(unsigned Reg) { return 0xd63f0000 | (Reg << 5); }
 inline uint32_t brk(unsigned Imm) { return 0xd4200000 | (Imm << 5); }
 inline uint32_t udf(unsigned Imm = 0) { return Imm & 0xffff; }
+inline uint32_t svc(unsigned Imm = 0x80) { return 0xd4000001 | (Imm << 5); }
 inline uint32_t b(uint64_t From, uint64_t To) {
   return 0x14000000 | (((To - From) >> 2) & 0x03ffffff);
 }

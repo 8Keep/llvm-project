@@ -105,6 +105,9 @@ class MachORewriteInstance : public RewriteInstanceBase {
   std::optional<SkipReason> findMoveObstacle(BinaryFunction &Function,
                                              CompactUnwindEntry &FunctionEntry);
 
+  /// Return the register that holds the number of a system call.
+  MCPhysReg getSystemCallNumberReg() const;
+
   /// Collect the evidence that the unwind table, the code and the data of the
   /// image give about the addresses in its code sections and about their use.
   /// Reject an image whose pointers cannot be read.
@@ -139,7 +142,27 @@ class MachORewriteInstance : public RewriteInstanceBase {
   /// their new code. Reject an input whose header cannot describe the new code.
   Error limitUnwindInfo();
 
+  /// Name the stubs that the linker created for the functions of other images
+  /// the way BOLT names the entries of a procedure linkage table, and record
+  /// them in the CodeEvidence of the BinaryContext.
   void registerStubNames();
+
+  /// Skip the functions with a branch that may need a stub that changes x16, if
+  /// the code that the branch goes to can read the value that x16 has when it
+  /// is entered, or if a caller of the function can read x16 after the call.
+  /// Set FarStubsAreSafe.
+  void checkFarBranches();
+
+  /// True if checkFarBranches() has checked the branches of the functions of
+  /// the output: their branches can go through a stub that changes x16. False
+  /// if it found that no branch can need a stub and did not check them.
+  bool FarStubsAreSafe{false};
+
+  /// Return true if the code at \p Address is a stub that a linker created for
+  /// a function of another image. registerStubNames() records the addresses for
+  /// which this holds in the CodeEvidence of the BinaryContext, which all other
+  /// code uses.
+  bool isImportStub(uint64_t Address) const;
 
   /// Ordinary copies can retain the input table if none of the candidates
   /// with unwind information fit.

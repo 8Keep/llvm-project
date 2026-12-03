@@ -37,6 +37,7 @@ add_llvm_library(LLVMBOLTCore
   LSDATable.cpp
   MCInstUtils.cpp
   MCPlusBuilder.cpp
+  NoReturnAnalysis.cpp
   ParallelUtilities.cpp
   Relocation.cpp
 

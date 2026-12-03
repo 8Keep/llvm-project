@@ -26,10 +26,15 @@ namespace {
 class AArch64RawCodeHandler final : public RawCodeHandler {
 public:
   InstInfo classify(uint32_t Word) const override;
+  InstInfo classify(uint32_t Word, unsigned Reg) const override;
+  bool readsFarStubRegWithNext(uint32_t Word,
+                               std::optional<uint32_t> Next) const override;
 
   std::optional<AddressInfo> matchAddress(uint32_t Word,
                                           uint64_t PC) const override;
   std::optional<AddImmediate> matchAddImmediate(uint32_t Word) const override;
+  std::optional<uint64_t> matchThunk(ArrayRef<uint8_t> Code,
+                                     uint64_t PC) const override;
 
   std::optional<PCRelativeLoad> matchPCRelativeLoad(uint32_t Word,
                                                     uint64_t PC) const override;
@@ -43,6 +48,7 @@ public:
                         SmallVectorImpl<LoadedBytes> &Loads) const override;
   Padding getTrailingPadding(ArrayRef<uint8_t> Code) const override;
 
+  BranchRange getBranchRange() const override;
   std::optional<uint32_t> encodeBranch(uint64_t From,
                                        uint64_t To) const override;
 
@@ -78,6 +84,13 @@ constexpr uint32_t DebuggerTrap = 0xd43e0000;
 /// of the space of the hints.
 constexpr uint32_t Nop = 0xd503201f;
 
+/// Return true for pacia171615, pacib171615, autia171615 and autib171615
+/// (FEAT_PAuth_LR): they sign and check x17 with x16 and x15, and none of
+/// their words names x16 or x17.
+bool signsOrChecksX17(uint32_t Word) {
+  return (Word & 0xfffffbff) == 0xdac18bfe || (Word & 0xfffffbff) == 0xdac1bbfe;
+}
+
 /// The number that stands for a register in the results: 31 is the zero
 /// register in some instructions and the stack pointer in others.
 uint8_t getRegister(unsigned Encoding) {
@@ -99,6 +112,15 @@ InstInfo makeDirect(InstKind Kind, uint32_t Word, unsigned Shift) {
   Info.Kind = Kind;
   Info.Displacement = SignExtend32<Bits + 2>(
       ((Word >> Shift) & maskTrailingOnes<uint32_t>(Bits)) << 2);
+  return Info;
+}
+
+/// A word of the kind \p Kind of the group of the branches, calls and
+/// returns through a register.
+InstInfo makeIndirect(InstKind Kind, uint32_t Word) {
+  InstInfo Info;
+  Info.Kind = Kind;
+  Info.Reg = (Word >> 5) & 0x1f;
   return Info;
 }
 
@@ -127,21 +149,36 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE InstInfo classifyBranchOrSystem(uint32_t Word) {
   // br, blr, ret and the like.
   if ((Word & 0xfe000000) == 0xd6000000) {
     if ((Word & 0xfffffc1f) == 0xd61f0000)
-      return makeInfo(InstKind::IndirectBranch);
+      return makeIndirect(InstKind::IndirectBranch, Word);
     if ((Word & 0xfffffc1f) == 0xd63f0000)
-      return makeInfo(InstKind::IndirectCall);
+      return makeIndirect(InstKind::IndirectCall, Word);
     if ((Word & 0xfffffc1f) == 0xd65f0000)
-      return makeInfo(InstKind::Return);
+      return makeIndirect(InstKind::Return, Word);
     // retaa and retab.
     if ((Word & 0xfffffbff) == 0xd65f0bff)
       return makeInfo(InstKind::AuthReturn);
     // blraa, blrab, blraaz and blrabz.
     if ((Word & 0xfefff000) == 0xd63f0000)
-      return makeInfo(InstKind::AuthIndirectCall);
+      return makeIndirect(InstKind::AuthIndirectCall, Word);
+    // The operation code of blr.
+    if (((Word >> 21) & 7) == 1)
+      return makeIndirect(InstKind::UnknownIndirectCall, Word);
+    // braa, eret and others.
+    return makeIndirect(InstKind::OtherIndirect, Word);
   }
-  if ((Word & 0xffe0001f) == 0xd4200000)
+  // retaasppc and retabsppc with a label: returns that check the address
+  // with the address of an instruction. The word names no register.
+  if ((Word & 0xffc0001f) == 0x5500001f)
+    return makeInfo(InstKind::OtherIndirect);
+  switch (Word & 0xffe0001f) {
+  case 0xd4000001: // svc
+    return makeInfo(InstKind::SystemCall);
+  case 0xd4200000: // brk
     return makeInfo(Word == DebuggerTrap ? InstKind::DebuggerTrap
                                          : InstKind::Trap);
+  default:
+    break;
+  }
   if (Word == Nop)
     return makeInfo(InstKind::NoOp);
   return makeInfo(InstKind::Other);
@@ -175,6 +212,34 @@ InstInfo AArch64RawCodeHandler::classify(uint32_t Word) const {
   return classifyWord(Word);
 }
 
+InstInfo AArch64RawCodeHandler::classify(uint32_t Word, unsigned Reg) const {
+  InstInfo Info = classifyWord(Word);
+  // Instructions name a register in one of four places. Some use registers
+  // that they do not name: instructions in the space of the hints other
+  // than nop sign or check x17 with x16, and four other instructions sign
+  // or check x17 with x16 and x15.
+  Info.MayUseQueriedReg = (Word & 0x1f) == Reg || ((Word >> 5) & 0x1f) == Reg ||
+                          ((Word >> 10) & 0x1f) == Reg ||
+                          ((Word >> 16) & 0x1f) == Reg ||
+                          ((Word & 0xfffff01f) == Nop && Word != Nop) ||
+                          (Reg >= 15 && Reg <= 17 && signsOrChecksX17(Word));
+  return Info;
+}
+
+bool AArch64RawCodeHandler::readsFarStubRegWithNext(
+    uint32_t Word, std::optional<uint32_t> Next) const {
+  // The register of the stubs is x16. pacm before an instruction that
+  // checks the return address with the stack pointer (autiasp, autibsp,
+  // retaa, retab): the instruction then also checks it with the address of
+  // the instruction that signed it, which x16 has (FEAT_PAuth_LR). Before
+  // autia1716 and autib1716, pacm adds x15 to what they read;
+  // their own descriptions have x16.
+  if (Word != 0xd50324ff)
+    return false;
+  return !Next || *Next == 0xd50323bf || *Next == 0xd50323ff ||
+         *Next == 0xd65f0bff || *Next == 0xd65f0fff;
+}
+
 std::optional<RawCodeHandler::AddressInfo>
 AArch64RawCodeHandler::matchAddress(uint32_t Word, uint64_t PC) const {
   // adr and adrp.
@@ -198,6 +263,24 @@ AArch64RawCodeHandler::matchAddImmediate(uint32_t Word) const {
   const bool IsShifted = Word & 0x00400000;
   return AddImmediate{getRegister(Word & 31), getRegister((Word >> 5) & 31),
                       IsShifted ? Imm << 12 : Imm};
+}
+
+std::optional<uint64_t>
+AArch64RawCodeHandler::matchThunk(ArrayRef<uint8_t> Code, uint64_t PC) const {
+  // adrp Reg, page; add Reg, Reg, #offset; br Reg
+  if (Code.size() < 12)
+    return std::nullopt;
+  const uint32_t Adrp = support::endian::read32le(Code.data());
+  const uint32_t Add = support::endian::read32le(Code.data() + 4);
+  const uint32_t Br = support::endian::read32le(Code.data() + 8);
+  const unsigned Reg = Adrp & 0x1f;
+  if ((Adrp & 0x9f000000) != 0x90000000 || (Add & 0xffc00000) != 0x91000000 ||
+      (Add & 0x1f) != Reg || ((Add >> 5) & 0x1f) != Reg ||
+      Br != (0xd61f0000 | (Reg << 5)))
+    return std::nullopt;
+  const uint64_t Pages = ((Adrp >> 5 & 0x7ffff) << 2) | (Adrp >> 29 & 3);
+  return (PC & ~0xfffULL) + (uint64_t(SignExtend64<21>(Pages)) << 12) +
+         ((Add >> 10) & 0xfff);
 }
 
 std::optional<RawCodeHandler::PCRelativeLoad>
@@ -381,6 +464,10 @@ namespace {
 constexpr uint64_t BranchBackward = 1ULL << 27;
 constexpr uint64_t BranchForward = (1ULL << 27) - 4;
 } // namespace
+
+RawCodeHandler::BranchRange AArch64RawCodeHandler::getBranchRange() const {
+  return {BranchBackward, BranchForward};
+}
 
 std::optional<uint32_t> AArch64RawCodeHandler::encodeBranch(uint64_t From,
                                                             uint64_t To) const {

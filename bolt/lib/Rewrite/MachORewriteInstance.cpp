@@ -19,8 +19,10 @@
 #include "bolt/Core/BinaryEmitter.h"
 #include "bolt/Core/BinaryFunction.h"
 #include "bolt/Core/MCPlusBuilder.h"
+#include "bolt/Core/NoReturnAnalysis.h"
 #include "bolt/Core/ParallelUtilities.h"
 #include "bolt/Passes/BinaryPasses.h"
+#include "bolt/Passes/FarStubSafety.h"
 #include "bolt/Passes/MoveSafety.h"
 #include "bolt/Passes/PLTCall.h"
 #include "bolt/Profile/ProfileReaderBase.h"
@@ -50,6 +52,8 @@ extern cl::opt<bolt::FrameOptimizationType> FrameOptimization;
 extern cl::opt<bolt::IndirectCallPromotionType> ICP;
 extern cl::opt<bool> KeepTmp;
 extern cl::opt<bool> Lite;
+extern cl::opt<bolt::FarStubSafety::IndirectTargets>
+    MachOIndirectTargetsReadX16;
 extern cl::opt<bolt::PLTCall::OptType> PLT;
 extern cl::opt<bool> PrintAll;
 extern cl::opt<bool> PrintCFG;
@@ -156,9 +160,9 @@ MachORewriteInstance::create(object::MachOObjectFile *InputFile,
 StringRef MachORewriteInstance::findOwnOptionOnCommandLine() {
   // Every option that only this rewriter reads. The order decides which
   // of several the caller names.
-  const cl::Option *const Options[] = {&opts::MachOAllowSectionless,
-                                       &opts::MachOKeepUUID,
-                                       &opts::MachONoUnwindFunctions};
+  const cl::Option *const Options[] = {
+      &opts::MachOAllowSectionless, &opts::MachOIndirectTargetsReadX16,
+      &opts::MachOKeepUUID, &opts::MachONoUnwindFunctions};
   for (const cl::Option *Option : Options)
     if (Option->getNumOccurrences())
       return Option->ArgStr;
@@ -665,7 +669,30 @@ Error MachORewriteInstance::checkRuntimeMetadata() const {
 }
 
 void MachORewriteInstance::registerStubNames() {
+  // The functions of the libraries of macOS that do not return: of the C
+  // library, of the Objective-C runtime and of the Swift runtime.
+  BC->getNoReturnAnalysis().setSystemNoReturnFunctions(
+      {"abort", "exit", "_exit", "_Exit", "__assert_rtn", "__stack_chk_fail",
+       "__chk_fail", "longjmp", "_longjmp", "siglongjmp", "pthread_exit",
+       "objc_exception_throw", "objc_exception_rethrow", "objc_terminate",
+       "swift_unexpectedError", "swift_deletedMethodError"});
+
+  // The addresses in the stub sections at which a stub can be entered.
+  CodeEvidence &Evidence = BC->getCodeEvidence();
+  for (const BinarySection &Section : BC->textSections()) {
+    if (!Section.hasSectionRef() ||
+        (InputFile->getSectionType(Section.getSectionRef()) &
+         MachO::SECTION_TYPE) != MachO::S_SYMBOL_STUBS)
+      continue;
+    for (uint64_t Address = Section.getAddress();
+         Address < Section.getEndAddress(); Address += 4)
+      if (isImportStub(Address))
+        Evidence.addImportStub(Address);
+  }
+
   DyldInfo.forEachImportStub([&](const MachODyldInfo::ImportStub &Stub) {
+    if (Stub.IsSystemImport)
+      Evidence.addSystemImport(Stub.Address);
     if (!Stub.Name)
       return;
     // The names of C functions have a prefix in a Mach-O file. A name can
@@ -679,6 +706,25 @@ void MachORewriteInstance::registerStubNames() {
     BC->registerNameAtAddress(StubName, Stub.Address, Stub.Size,
                               /*Alignment=*/4);
   });
+}
+
+bool MachORewriteInstance::isImportStub(uint64_t Address) const {
+  ErrorOr<BinarySection &> Section = BC->getSectionForAddress(Address);
+  if (!Section || !Section->isText() || !Section->hasSectionRef() ||
+      (InputFile->getSectionType(Section->getSectionRef()) &
+       MachO::SECTION_TYPE) != MachO::S_SYMBOL_STUBS)
+    return false;
+  return MachODyldInfo::isImportStubCode(Section->getContents(),
+                                         Address - Section->getAddress());
+}
+
+MCPhysReg MachORewriteInstance::getSystemCallNumberReg() const {
+  // The kernel takes the number of a system call in x16, the register with
+  // the DWARF number 16.
+  const std::optional<MCRegister> Reg =
+      BC->MRI->getLLVMRegNum(16, /*isEH=*/false);
+  assert(Reg && "arm64 has a register with this number");
+  return *Reg;
 }
 
 Error MachORewriteInstance::disassembleFunctions() {
@@ -975,6 +1021,7 @@ public:
   const char *getName() const override { return "finalize-emitted-functions"; }
 
   Error runOnFunctions(BinaryContext &BC) override {
+    RI.checkFarBranches();
     Error E = RI.limitUnwindInfo();
     // The pass manager prints the statistics of a pass before it returns the
     // error of the pass: a rejection terminates llvm-bolt here. The pass
@@ -986,7 +1033,8 @@ public:
 Error MachORewriteInstance::runOptimizationPasses() {
   // An error of a pass that is not fatal is printed, and the run continues.
   return handleErrors(BinaryFunctionPassManager::runAllPasses(
-                          *BC, std::make_unique<SelectOutputFunctions>(*this)),
+                          *BC, std::make_unique<SelectOutputFunctions>(*this),
+                          &FarStubsAreSafe),
                       [&](std::unique_ptr<BOLTError> E) -> Error {
                         if (E->isFatal())
                           return Error(std::move(E));

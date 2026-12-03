@@ -32,6 +32,19 @@ class BranchLivenessInfo;
 //  then executes an unconditional indirect branch on this register. By using a
 /// 64-bit range, we guarantee it can reach any code location.
 ///
+/// A stub changes the register that it loads the address into. The stubs of a
+/// linker do the same under the contract between functions, but with entry
+/// redirection (CodeMovementMode::EntryRedirect) the output separates code that
+/// the linker left together, such as the functions of one assembly source,
+/// which may pass values in that register. There, a call that is out of range
+/// gets no stub: it becomes a "far call", which loads the address of its target
+/// into the link register and calls through it (MCPlusBuilder::createFarCall).
+/// The call sets the link register anyway. Only the calls to the linker's stubs
+/// for other images, which change the stub register themselves, go through a
+/// stub of this pass. In that mode the pass creates a stub that changes the
+/// register only if the rewriter reports that it has checked the branches of
+/// the output: see the constructor.
+///
 class LongJmpPass : public BinaryFunctionPass {
   /// Used to implement stub grouping (reusing a stub from one function into
   /// another)
@@ -69,6 +82,18 @@ class LongJmpPass : public BinaryFunctionPass {
   uint32_t NumHotStubs{0};
   uint32_t NumColdStubs{0};
   uint32_t NumSharedStubs{0};
+  /// Number of calls that were turned into far calls.
+  uint32_t NumFarCalls{0};
+
+  /// See the constructor.
+  const bool *FarStubsAreSafe;
+
+  /// Return true if a stub that changes a register can be used.
+  bool areFarStubsSafe(const BinaryContext &BC) const {
+    if (BC.getCodeMovementMode() != CodeMovementMode::EntryRedirect)
+      return true;
+    return FarStubsAreSafe && *FarStubsAreSafe;
+  }
 
   /// The shortest distance for any branch instruction on AArch64.
   static constexpr size_t ShortestJumpBits = 11;
@@ -155,8 +180,18 @@ class LongJmpPass : public BinaryFunctionPass {
 public:
   /// BinaryPass public interface
 
-  explicit LongJmpPass(const cl::opt<bool> &PrintPass)
-      : BinaryFunctionPass(PrintPass) {}
+  /// With entry redirection, a stub gets the form that changes a register
+  /// only if \p FarStubsAreSafe is true when the pass runs: the rewriter has
+  /// checked that no code relies on the value of the register across a
+  /// branch that can go through a stub, and has removed from the output the
+  /// functions for which it cannot determine that. Without \p FarStubsAreSafe,
+  /// a branch that needs such a stub in that mode is an error. If it is false,
+  /// the rewriter has found that no branch can need a stub, and one that does
+  /// is an internal error. In the other modes a stub is what a linker would
+  /// have inserted.
+  explicit LongJmpPass(const cl::opt<bool> &PrintPass,
+                       const bool *FarStubsAreSafe = nullptr)
+      : BinaryFunctionPass(PrintPass), FarStubsAreSafe(FarStubsAreSafe) {}
 
   const char *getName() const override { return "long-jmp"; }
 

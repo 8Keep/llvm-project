@@ -215,6 +215,7 @@ public:
   }
 
   MCPhysReg getStackPointer() const override { return AArch64::SP; }
+  MCPhysReg getFarStubReg() const override { return AArch64::X16; }
   MCPhysReg getFramePointer() const override { return AArch64::FP; }
   MCPhysReg getFlagsReg() const override { return AArch64::NZCV; }
 
@@ -2881,6 +2882,22 @@ public:
     if (IsTailCall)
       setTailCall(Inst);
     Seq.swap(Insts);
+  }
+
+  InstructionListType createFarCall(MCInst &&DirectCall, const MCSymbol *Target,
+                                    MCContext *Ctx) override {
+    // The call sets the link register, so the register can hold the address
+    // of the target:
+    //  adrp x30, imm
+    //  add x30, x30, imm
+    //  blr x30
+    InstructionListType Code = materializeAddress(Target, Ctx, AArch64::LR);
+    MCInst Call;
+    Call.setOpcode(AArch64::BLR);
+    Call.addOperand(MCOperand::createReg(AArch64::LR));
+    moveAnnotations(std::move(DirectCall), Call);
+    Code.emplace_back(std::move(Call));
+    return Code;
   }
 
   /// Matching pattern here is

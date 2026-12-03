@@ -17,6 +17,7 @@ add_bolt_unittest(CoreTests
   LSDATable.cpp
   MCPlusBuilder.cpp
   MemoryMaps.cpp
+  NoReturnAnalysis.cpp
   RawCodeHandler.cpp
   DynoStats.cpp
 
