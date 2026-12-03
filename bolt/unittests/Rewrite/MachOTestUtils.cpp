@@ -159,6 +159,7 @@ Expected<std::unique_ptr<TestImage>> TestImage::create(StringRef Bytes,
 
   const object::MachOObjectFile &Obj = *Image->Obj;
   unsigned Index = 0;
+  unsigned Ordinal = 1;
   for (const object::MachOObjectFile::LoadCommandInfo &L :
        Obj.load_commands()) {
     Image->Commands.push_back(
@@ -169,8 +170,10 @@ Expected<std::unique_ptr<TestImage>> TestImage::create(StringRef Bytes,
       Segment S;
       S.CommandIndex = Index;
       S.Cmd = Obj.getSegment64LoadCommand(L);
+      S.FirstOrdinal = Ordinal;
       for (unsigned I = 0; I != S.Cmd.nsects; ++I)
         S.Sections.push_back(Obj.getSection64(L, I));
+      Ordinal += S.Cmd.nsects;
       Image->Segments.push_back(std::move(S));
     }
     ++Index;
@@ -208,6 +211,13 @@ const MachO::section_64 *TestImage::findSection(StringRef SegmentName,
   return nullptr;
 }
 
+unsigned TestImage::numSections() const {
+  unsigned Count = 0;
+  for (const Segment &S : Segments)
+    Count += S.Sections.size();
+  return Count;
+}
+
 std::optional<MachO::linkedit_data_command>
 TestImage::linkEditData(uint32_t Cmd) const {
   const LoadCommand *C = findCommand(Cmd);
@@ -234,11 +244,52 @@ uint64_t TestImage::imageBase() const {
   return Text ? Text->Cmd.vmaddr : 0;
 }
 
+uint64_t TestImage::firstSectionOffset() const {
+  uint64_t First = size();
+  for (const Segment &S : Segments)
+    for (const MachO::section_64 &Sec : S.Sections)
+      if (Sec.offset && Sec.size)
+        First = std::min<uint64_t>(First, Sec.offset);
+  return First;
+}
+
 std::optional<uint64_t> TestImage::fileOffsetOf(uint64_t Address) const {
   for (const Segment &S : Segments)
     if (Address >= S.Cmd.vmaddr && Address - S.Cmd.vmaddr < S.Cmd.filesize)
       return S.Cmd.fileoff + (Address - S.Cmd.vmaddr);
   return std::nullopt;
+}
+
+unsigned TestImage::sectionOrdinalOf(uint64_t Address) const {
+  for (const Segment &S : Segments)
+    for (unsigned I = 0, E = S.Sections.size(); I != E; ++I)
+      if (Address >= S.Sections[I].addr &&
+          Address - S.Sections[I].addr < S.Sections[I].size)
+        return S.FirstOrdinal + I;
+  return 0;
+}
+
+StringRef TestImage::uuid() const {
+  const LoadCommand *C = findCommand(MachO::LC_UUID);
+  return C ? C->Data.substr(8, 16) : StringRef();
+}
+
+bool TestImage::requiresSignature() const {
+  if (const LoadCommand *C = findCommand(MachO::LC_BUILD_VERSION))
+    return read32le(C->Data.data() + 8) == MachO::PLATFORM_MACOS;
+  return findCommand(MachO::LC_VERSION_MIN_MACOSX) != nullptr;
+}
+
+StringRef TestImage::installBaseName() const {
+  const LoadCommand *C = findCommand(MachO::LC_ID_DYLIB);
+  if (!C)
+    return StringRef();
+  uint32_t NameOffset = read32le(C->Data.data() + 8);
+  if (NameOffset >= C->Data.size())
+    return StringRef();
+  StringRef Name = C->Data.substr(NameOffset);
+  return sys::path::filename(Name.substr(0, Name.find('\0')),
+                             sys::path::Style::posix);
 }
 
 std::unique_ptr<TestImage> machotest::imageFromYAML(StringRef YAML,
@@ -896,6 +947,101 @@ std::string machotest::buildImage(const ImageSpec &Spec,
 //===----------------------------------------------------------------------===//
 // __LINKEDIT
 //===----------------------------------------------------------------------===//
+
+StringRef machotest::toString(PieceKind Kind) {
+  switch (Kind) {
+  case PieceKind::Rebase:
+    return "rebase";
+  case PieceKind::Bind:
+    return "bind";
+  case PieceKind::WeakBind:
+    return "weak bind";
+  case PieceKind::LazyBind:
+    return "lazy bind";
+  case PieceKind::Export:
+    return "export";
+  case PieceKind::ChainedFixups:
+    return "chained fixups";
+  case PieceKind::ExportsTrie:
+    return "exports trie";
+  case PieceKind::SplitInfo:
+    return "split info";
+  case PieceKind::FunctionStarts:
+    return "function starts";
+  case PieceKind::DataInCode:
+    return "data in code";
+  case PieceKind::CodeSignDRs:
+    return "code sign DRs";
+  case PieceKind::Symbols:
+    return "symbols";
+  case PieceKind::IndirectSymbols:
+    return "indirect symbols";
+  case PieceKind::Strings:
+    return "strings";
+  case PieceKind::CodeSignature:
+    return "code signature";
+  }
+  llvm_unreachable("unknown piece");
+}
+
+std::vector<LinkEditPiece>
+machotest::getLinkEditPieces(const TestImage &Image) {
+  std::vector<LinkEditPiece> Pieces;
+  auto Add = [&](PieceKind Kind, uint64_t Offset, uint64_t Size) {
+    if (Size)
+      Pieces.push_back({Kind, Offset, Size});
+  };
+  for (const LoadCommand &C : Image.commands()) {
+    auto Field = [&](unsigned Offset) -> uint32_t {
+      return Offset + 4 <= C.Data.size() ? read32le(C.Data.data() + Offset) : 0;
+    };
+    switch (C.Cmd) {
+    case MachO::LC_DYLD_INFO:
+    case MachO::LC_DYLD_INFO_ONLY:
+      Add(PieceKind::Rebase, Field(8), Field(12));
+      Add(PieceKind::Bind, Field(16), Field(20));
+      Add(PieceKind::WeakBind, Field(24), Field(28));
+      Add(PieceKind::LazyBind, Field(32), Field(36));
+      Add(PieceKind::Export, Field(40), Field(44));
+      break;
+    case MachO::LC_SYMTAB:
+      Add(PieceKind::Symbols, Field(8),
+          uint64_t(Field(12)) * sizeof(MachO::nlist_64));
+      Add(PieceKind::Strings, Field(16), Field(20));
+      break;
+    case MachO::LC_DYSYMTAB:
+      Add(PieceKind::IndirectSymbols, Field(56), uint64_t(Field(60)) * 4);
+      break;
+    case MachO::LC_DYLD_CHAINED_FIXUPS:
+      Add(PieceKind::ChainedFixups, Field(8), Field(12));
+      break;
+    case MachO::LC_DYLD_EXPORTS_TRIE:
+      Add(PieceKind::ExportsTrie, Field(8), Field(12));
+      break;
+    case MachO::LC_SEGMENT_SPLIT_INFO:
+      Add(PieceKind::SplitInfo, Field(8), Field(12));
+      break;
+    case MachO::LC_FUNCTION_STARTS:
+      Add(PieceKind::FunctionStarts, Field(8), Field(12));
+      break;
+    case MachO::LC_DATA_IN_CODE:
+      Add(PieceKind::DataInCode, Field(8), Field(12));
+      break;
+    case MachO::LC_DYLIB_CODE_SIGN_DRS:
+      Add(PieceKind::CodeSignDRs, Field(8), Field(12));
+      break;
+    case MachO::LC_CODE_SIGNATURE:
+      Add(PieceKind::CodeSignature, Field(8), Field(12));
+      break;
+    default:
+      break;
+    }
+  }
+  llvm::stable_sort(Pieces, [](const LinkEditPiece &A, const LinkEditPiece &B) {
+    return A.Offset < B.Offset;
+  });
+  return Pieces;
+}
 
 Expected<std::vector<Symbol>> machotest::readSymbols(const TestImage &Image) {
   std::vector<Symbol> Symbols;
@@ -1555,5 +1701,29 @@ Expected<std::string> machotest::resignImage(const TestImage &Image,
         &File[SegmentOffset + offsetof(MachO::segment_command_64, vmsize)],
         alignTo(LinkEditSize, 0x4000));
   File += Sign();
+  return File;
+}
+
+Expected<std::string> machotest::stripSignature(const TestImage &Image) {
+  const LoadCommand *SignatureCommand =
+      Image.findCommand(MachO::LC_CODE_SIGNATURE);
+  const Segment *LinkEdit = Image.findSegment("__LINKEDIT");
+  if (!SignatureCommand || !LinkEdit ||
+      SignatureCommand != &Image.commands().back())
+    return makeError("LC_CODE_SIGNATURE is not the last load command");
+  uint64_t End = LinkEdit->Cmd.fileoff;
+  for (const LinkEditPiece &Piece : getLinkEditPieces(Image))
+    if (Piece.Kind != PieceKind::CodeSignature)
+      End = std::max(End, Piece.Offset + Piece.Size);
+
+  std::string File = Image.data().substr(0, End).str();
+  write32le(&File[offsetof(MachO::mach_header_64, ncmds)],
+            Image.header().ncmds - 1);
+  write32le(&File[offsetof(MachO::mach_header_64, sizeofcmds)],
+            Image.header().sizeofcmds - SignatureCommand->Data.size());
+  memset(&File[SignatureCommand->Offset], 0, SignatureCommand->Data.size());
+  write64le(&File[Image.commands()[LinkEdit->CommandIndex].Offset +
+                  offsetof(MachO::segment_command_64, filesize)],
+            End - LinkEdit->Cmd.fileoff);
   return File;
 }
