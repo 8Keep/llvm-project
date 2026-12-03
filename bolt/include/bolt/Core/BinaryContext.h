@@ -113,6 +113,18 @@ enum class MemoryContentsType : char {
   POSSIBLE_PIC_JUMP_TABLE, /// Possibly a PIC jump table.
 };
 
+/// The way in which the code that BOLT emits replaces the code of the input.
+enum class CodeMovementMode : uint8_t {
+  /// A function is rewritten in the space that it takes in the input. Code
+  /// that does not fit there, such as a cold fragment, goes to a new section.
+  /// This is what BOLT's messages call non-relocation mode.
+  InPlace,
+  /// Functions are emitted at new addresses, and BOLT relies on the relocations
+  /// that the linker kept in the input to update the references to them:
+  /// relocation mode.
+  Relocations,
+};
+
 /// Helper function to truncate a \p Value to given size in \p Bytes.
 inline int64_t truncateToSize(int64_t Value, unsigned Bytes) {
   return Value & ((uint64_t)(int64_t)-1 >> (64 - Bytes * 8));
@@ -295,6 +307,9 @@ class BinaryContext {
 
   /// Mutex used for parallel processing of DWP type units.
   std::mutex DWPUnitsMutex;
+
+  /// See getCodeMovementMode().
+  CodeMovementMode MovementMode{CodeMovementMode::InPlace};
 
 public:
   static Expected<std::unique_ptr<BinaryContext>>
@@ -799,7 +814,8 @@ public:
   /// Indicates if the binary is Linux kernel.
   bool IsLinuxKernel{false};
 
-  /// Indicates if relocations are available for usage.
+  /// Whether functions move. Code that needs input relocations should use
+  /// usesInputRelocations(). Set only by setCodeMovementMode().
   bool HasRelocations{false};
 
   /// Indicates if the binary is stripped
@@ -1038,6 +1054,29 @@ public:
 
   /// Return true if code is emitted as an ELF object.
   bool emitsELF() const { return TheTriple->isOSBinFormatELF(); }
+
+  /// Return how the code that BOLT emits replaces the code of the input.
+  CodeMovementMode getCodeMovementMode() const { return MovementMode; }
+
+  /// Return true if functions are emitted at new addresses.
+  bool relocatesFunctions() const {
+    return MovementMode != CodeMovementMode::InPlace;
+  }
+
+  /// Return true if the code movement mode is CodeMovementMode::Relocations:
+  /// BOLT relies on the relocations of the input to update the references to a
+  /// function that it moves, and the function's original code is no longer
+  /// executed. The method tests the mode and does not check that the
+  /// relocations are complete.
+  bool usesInputRelocations() const {
+    return MovementMode == CodeMovementMode::Relocations;
+  }
+
+  /// Select how code moves. HasRelocations follows the mode.
+  void setCodeMovementMode(CodeMovementMode Mode) {
+    MovementMode = Mode;
+    HasRelocations = Mode != CodeMovementMode::InPlace;
+  }
 
   const RelocationHandler &getRelocationHandler() const {
     assert(RelocHandler && "relocation handler is not initialized");

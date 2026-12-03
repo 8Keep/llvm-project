@@ -1699,7 +1699,7 @@ bool BinaryFunction::scanExternalRefs() {
 
     // Can't find more references. Not creating relocations since we are not
     // moving code.
-    if (!BC.HasRelocations)
+    if (!BC.usesInputRelocations())
       continue;
 
     if (BranchTargetSymbol) {
@@ -1899,7 +1899,7 @@ bool BinaryFunction::scanExternalRefs() {
   clearList(Relocations);
   clearList(ExternallyReferencedOffsets);
 
-  if (Success && BC.HasRelocations)
+  if (Success && BC.usesInputRelocations())
     HasExternalRefRelocations = true;
 
   if (opts::Verbosity >= 1 && !Success)
@@ -2250,7 +2250,7 @@ bool BinaryFunction::postProcessIndirectBranches(
     LastIndirectJumpBB->updateJumpTableSuccessors();
   }
 
-  if (HasUnknownControlFlow && !BC.HasRelocations)
+  if (HasUnknownControlFlow && !BC.usesInputRelocations())
     return false;
 
   return true;
@@ -3354,7 +3354,7 @@ void BinaryFunction::setIgnored() {
   resetState();
 
   // Fix external references in the original function body.
-  if (BC.HasRelocations) {
+  if (BC.usesInputRelocations()) {
     LLVM_DEBUG(dbgs() << "Scanning refs in " << *this << '\n');
     scanExternalRefs();
   }

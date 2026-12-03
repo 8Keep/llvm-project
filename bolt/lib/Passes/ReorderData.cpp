@@ -432,7 +432,7 @@ bool ReorderData::markUnmoveableSymbols(BinaryContext &BC,
 Error ReorderData::runOnFunctions(BinaryContext &BC) {
   static const char *DefaultSections[] = {".rodata", ".data", ".bss", nullptr};
 
-  if (!BC.HasRelocations || opts::ReorderData.empty())
+  if (!BC.usesInputRelocations() || opts::ReorderData.empty())
     return Error::success();
 
   // For now

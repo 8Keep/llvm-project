@@ -1863,10 +1863,10 @@ Expected<bool> ClusteredRelaxation::run() {
 
 Error LongJmpPass::runOnFunctions(BinaryContext &BC) {
   const bool RelaxWithClusters =
-      BC.HasRelocations &&
+      BC.relocatesFunctions() &&
       opts::RelaxWithClusters != cl::boolOrDefault::BOU_FALSE;
 
-  if (!BC.HasRelocations) {
+  if (!BC.relocatesFunctions()) {
     if (opts::RelaxWithClusters == cl::boolOrDefault::BOU_TRUE)
       return createFatalBOLTError(
           "clustered relaxation requires code relocations; "

@@ -2528,12 +2528,15 @@ Error RewriteInstance::readSpecialSections() {
     exit(1);
   }
 
-  BC->HasRelocations = HasTextRelocations &&
-                       (opts::RelocationMode != cl::boolOrDefault::BOU_FALSE);
+  const bool UseRelocations =
+      HasTextRelocations &&
+      (opts::RelocationMode != cl::boolOrDefault::BOU_FALSE);
+  BC->setCodeMovementMode(UseRelocations ? CodeMovementMode::Relocations
+                                         : CodeMovementMode::InPlace);
 
   if (BC->IsLinuxKernel && BC->HasRelocations) {
     BC->outs() << "BOLT-INFO: disabling relocation mode for Linux kernel\n";
-    BC->HasRelocations = false;
+    BC->setCodeMovementMode(CodeMovementMode::InPlace);
   }
 
   BC->IsStripped = !HasSymbolTable;
@@ -2547,7 +2550,7 @@ Error RewriteInstance::readSpecialSections() {
 
   // Force non-relocation mode for heatmap generation
   if (opts::HeatmapMode == opts::HeatmapModeKind::HM_Exclusive)
-    BC->HasRelocations = false;
+    BC->setCodeMovementMode(CodeMovementMode::InPlace);
 
   if (BC->HasRelocations)
     BC->outs() << "BOLT-INFO: enabling " << (opts::StrictMode ? "strict " : "")
