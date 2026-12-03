@@ -262,6 +262,17 @@ protected:
     setWord(Image, HelperFileOffset + 4, Nop);
   }
 
+  /// Give the import of atexit the name exit: the symbol and the lazy bind
+  /// record, whose shorter name leaves all later records at their offsets.
+  static void renameToExit(std::string &Image) {
+    size_t Pos = Image.find(StringRef("_atexit\0\x90", 9));
+    ASSERT_NE(Pos, std::string::npos);
+    Image.replace(Pos, 9, "_exit\0\x90\0\0", 9);
+    Pos = Image.find(StringRef("_atexit\0", 8));
+    ASSERT_NE(Pos, std::string::npos);
+    Image.replace(Pos, 7, "_exit\0\0", 7);
+  }
+
   /// Plan the exit hook of \p Image with the rebase \p Extra after the
   /// rebases of the linker.
   ExitHookPlan planRebased(std::string Image, StringRef Extra) {
@@ -299,6 +310,7 @@ protected:
     EXPECT_EQ(Plan.Import.Symbol, "_atexit");
     EXPECT_EQ(Plan.Import.Library, "/usr/lib/libSystem.B.dylib");
     EXPECT_THAT(Plan.Import.Notes, IsEmpty());
+    EXPECT_THAT(Plan.ExitStubs, IsEmpty());
   }
 
   /// The image has nothing else that makes the exit routine run.
@@ -306,6 +318,7 @@ protected:
     EXPECT_EQ(Plan.Mode, ExitHookMode::ReturnFromMain);
     EXPECT_FALSE(Plan.Import.isUsable());
     EXPECT_THAT(Plan.Import.Notes, Contains(HasSubstr(Reason.str())));
+    EXPECT_THAT(Plan.ExitStubs, IsEmpty());
   }
 };
 
@@ -444,6 +457,21 @@ TEST_F(MachOExitHook, RebaseOfPointerToBinder) {
   expectNoImport(planRebased(Image, ""), Reason);
 }
 
+TEST_F(MachOExitHook, SecondRebasePreventsExitStubWrapping) {
+  std::string Image = Bytes;
+  renameToExit(Image);
+
+  const auto Good = planRebased(Image, "");
+  ASSERT_EQ(Good.Mode, ExitHookMode::ExitWrappers);
+  ASSERT_EQ(Good.ExitStubs.size(), 1u);
+  EXPECT_EQ(Good.ExitStubs.front().Address, Stub);
+  EXPECT_TRUE(Good.ExitStubs.front().IsLazy);
+  const auto Bad = planRebased(Image, rebase(PointerSegment, PointerOffset));
+  EXPECT_EQ(Bad.Mode, ExitHookMode::ReturnFromMain);
+  EXPECT_THAT(Bad.ExitStubs, IsEmpty());
+  EXPECT_THAT(Bad.Notes, Contains(HasSubstr("also rebases it")));
+}
+
 TEST_F(MachOExitHook, InvalidRebases) {
   // A rebase of four bytes.
   std::string Image = Bytes;
@@ -522,6 +550,17 @@ TEST_F(MachOExitHook, LiteralLoadStubHelper) {
   expectRegistration(planRebased(Image, ""));
   relaxCache(Image);
   expectRegistration(planRebased(Image, ""));
+
+  // With an exit stub of the same shape instead of a registration.
+  std::string Exit = Image;
+  renameToExit(Exit);
+  relaxLoad(Exit, StubFileOffset, Stub, Pointer);
+  const ExitHookPlan Plan = planRebased(Exit, "");
+  EXPECT_EQ(Plan.Mode, ExitHookMode::ExitWrappers);
+  ASSERT_EQ(Plan.ExitStubs.size(), 1u);
+  EXPECT_EQ(Plan.ExitStubs.front().Address, Stub);
+  EXPECT_EQ(Plan.ExitStubs.front().Pointer, Pointer);
+  EXPECT_TRUE(Plan.ExitStubs.front().IsLazy);
 
   const char *NoHeader = "without the code that calls dyld_stub_binder";
   // x16 instead of x17, and something else than the nop.

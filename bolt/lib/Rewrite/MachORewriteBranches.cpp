@@ -13,6 +13,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "MachORewriteInstrumentation.h"
 #include "MachORewriteInternal.h"
 #include "bolt/Core/BinaryContext.h"
 #include "bolt/Core/BinaryFunction.h"
@@ -94,6 +95,18 @@ Error MachORewriteInstance::prepareLandingAreas() {
     Far |= NewSegmentAddress >= F->getAddress() &&
            NewSegmentAddress - F->getAddress() >= Reach;
   }
+  countInstrumentationEntries(Count, Far);
+  // Place optional call targets at the front of __BOLT. Otherwise a stub near
+  // the end of a large original __text could require a 128 MiB detour just
+  // because instrumented code grew. Reserve this prefix *before* relaxation.
+  uint64_t Front = NewSegmentAddress, FarHooks = 0;
+  if (hasFrontHooks()) {
+    Expected<uint64_t> Hooks = placeFrontInstrumentationHooks(Front);
+    if (!Hooks)
+      return Hooks.takeError();
+    FarHooks = *Hooks;
+    Far |= FarHooks != 0;
+  }
   // Always retain a front landing option for large functions/images, even
   // when instrumentation or splitting is what finally makes the copy far.
   if (!Count || !Unwind.hasInputTable() || (!Far && Bytes < Reach / 2))
@@ -103,15 +116,24 @@ Error MachORewriteInstance::prepareLandingAreas() {
   Expected<MachOWriter::LayoutPlan> Named = planLayout(1);
   if (!Named)
     return Named.takeError();
-  const uint64_t Size = getLeadingLandingsSize(
-      Count, Bytes, Named->Islands.Size, BC->getRawCodeHandler());
+  const RawCodeHandler &RawCode = BC->getRawCodeHandler();
+  uint64_t Size =
+      getLeadingLandingsSize(Count, Bytes, Named->Islands.Size, RawCode);
+  // An image that is too small for a landing for each function gets one for
+  // each hook that is far, and not more than there is room for islands.
+  if (Bytes < Reach / 2 && Count < Reach / 1024) {
+    const RawCodeHandler::RedirectLayout &Redirect =
+        RawCode.getRedirectLayout();
+    Size = std::min(FarHooks, Named->Islands.Size / Redirect.IslandSize) *
+           Redirect.LandingSize;
+  }
   if (Size) {
-    if (Size > UINT64_MAX - NewSegmentAddress)
+    if (Size > UINT64_MAX - Front)
       return createRejection(
           "Mach-O landing bank VM address overflow",
           errorCodeToError(make_error_code(errc::result_out_of_range)));
-    LandingAreas.emplace_back(NewSegmentAddress, Size);
-    BC->LayoutStartAddress = NewSegmentAddress + Size;
+    LandingAreas.emplace_back(Front, Size);
+    BC->LayoutStartAddress = Front + Size;
   }
   return Error::success();
 }
@@ -225,6 +247,7 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
         "no eligible functions for Mach-O instrumentation");
 
   const size_t NumFunctions = Entries.size();
+  const size_t ExitEnd = addInstrumentationEntries(Entries, NeedsIslands);
   Expected<MachOWriter::LayoutPlan> LayoutOrErr =
       planLayout(CodeSections, BaseTable.size());
   if (!LayoutOrErr)
@@ -314,6 +337,12 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
   EntriesLackMoreThanReach = Routes.count(RouteKind::IslandCapacity) ||
                              NumEntriesWithoutLanding ||
                              NumEntriesWithoutLandingInReach;
+  Expected<InstrumentationRedirects> Hooks = checkInstrumentationRedirects(
+      Entries, Routes, NumFunctions, ExitEnd, Layout, Table);
+  if (!Hooks)
+    return Hooks.takeError();
+  const uint64_t DirectHooks = Hooks->DirectHooks;
+  const uint64_t IslandHooks = Hooks->IslandHooks;
   for (auto [I, R] : enumerate(Routes.Routes)) {
     if (!R.isRedirected())
       continue;
@@ -349,12 +378,12 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
           "internal error: Mach-O landing bank outside the new code segment");
     memcpy(Code.data() + Offset, Use.Code.data(), Use.Code.size());
   }
-  NumRedirected = Routes.getNumRedirected();
+  NumRedirected = Routes.getNumRedirected() - DirectHooks - IslandHooks;
   uint64_t Missed = NumFunctions - NumRedirected;
   BC->outs() << "BOLT-INFO: entry redirects: "
-             << Routes.count(RouteKind::Direct) << " direct, "
-             << Routes.count(RouteKind::Island) << " via branch islands, "
-             << Missed << " not redirected\n";
+             << Routes.count(RouteKind::Direct) - DirectHooks << " direct, "
+             << Routes.count(RouteKind::Island) - IslandHooks
+             << " via branch islands, " << Missed << " not redirected\n";
   if (Missed) {
     // An image without a bank of branch islands lacks what a bank needs, and
     // none of its entries is out of reach of a branch island. Report what it
@@ -425,8 +454,8 @@ Error MachORewriteInstance::redirectEntries(std::string &Code,
           "branch island" +
               (Advice.Text.empty() ? std::string() : ". " + Advice.Text));
   }
-  if (opts::Instrument)
-    printInstrumentationRedirects();
+  if (ExitHooks)
+    printInstrumentationRedirects(*Hooks);
   if (!Table.empty())
     Writer->setUnwindInfo(std::move(Table));
   return Error::success();

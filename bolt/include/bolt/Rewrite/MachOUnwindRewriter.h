@@ -184,12 +184,13 @@ public:
   /// the functions for which \p IsEmitted returns true, before the addresses
   /// of the new code are known. \p Ranges has the new code of all functions
   /// in the order in which it is emitted, with addresses that are estimates.
+  /// The table also describes \p NumExitStubs wrappers of exit routines.
   /// If \p LiveInputEntries is given, the code of the input has these
   /// entries. Return UINT64_MAX if there is no table for this code.
   uint64_t estimateUnwindInfoSize(
       ArrayRef<std::pair<const BinaryFunction *, UnwindRange>> Ranges,
       function_ref<bool(const BinaryFunction &)> IsEmitted,
-      uint64_t NewSegmentAddress,
+      uint64_t NewSegmentAddress, size_t NumExitStubs,
       const std::vector<CompactUnwindEntry> *LiveInputEntries = nullptr) const;
 
   /// The maximum number of personality routines in an unwind table.
@@ -231,7 +232,7 @@ public:
     /// If \p Dead is given, the table leaves out the entries of the input for
     /// the code that no longer runs, see getLiveInputEntries().
     TableBudget(const MachOUnwindRewriter &Unwind, uint64_t NewSegmentAddress,
-                const DeadCode *Dead = nullptr);
+                size_t NumExitStubs, const DeadCode *Dead = nullptr);
 
     size_t getNumFunctions() const { return Functions.size(); }
 
@@ -296,6 +297,7 @@ public:
     const MachOUnwindRewriter &Unwind;
     /// The address at which the sizes assume that the new code starts.
     uint64_t NewCodeAddress;
+    size_t NumExitStubs;
     std::vector<const BinaryFunction *> Functions;
     DenseMap<const BinaryFunction *, size_t> Ranks;
     std::vector<std::pair<const BinaryFunction *, UnwindRange>> Ranges;

@@ -909,15 +909,16 @@ public:
   /// Return the size that a budget for new code at \p Segment has for the
   /// functions \p Emitted: the size of the unwind table for code of the
   /// sizes of the functions, one after the other after the code of the
-  /// input, 64 bytes for the startup code, and 16 bytes for every 16 MB of
-  /// code.
+  /// input, 64 bytes for the startup code and for each of \p NumExitStubs
+  /// wrappers of exit routines, and 16 bytes for every 16 MB of code.
   ///
   /// With \p LiveEntries, the table has these entries for the code of the
   /// input and is built for its size. The size of the code of a function
   /// is then the bound of the size of its new code, and the table has 24
   /// bytes more, and 24 for every 16 MB of code.
   uint64_t getExpectedSize(
-      ArrayRef<unsigned> Emitted, uint64_t Segment = NewSegmentAddress,
+      ArrayRef<unsigned> Emitted, unsigned NumExitStubs = 0,
+      uint64_t Segment = NewSegmentAddress,
       const std::vector<CompactUnwindEntry> *LiveEntries = nullptr) {
     const uint64_t Start =
         std::max(Segment, Unwind.getInputTable().getEndAddress());
@@ -943,7 +944,7 @@ public:
       return 0;
     }
     const uint64_t NumPieces = (Address - Start) >> 24;
-    return Table->size() + 64 +
+    return Table->size() + 64 * (1 + NumExitStubs) +
            (LiveEntries ? 24 * (1 + NumPieces) : 16 * NumPieces);
   }
 };
@@ -965,7 +966,7 @@ TEST(MachOUnwindRewriter, BudgetCandidates) {
   Image.Functions[4]->setExecutionCount(20);
   Image.Functions[4]->setIgnored();
   Image.Functions[6]->setExecutionCount(30);
-  TableBudget Budget(Image.Unwind, NewSegmentAddress);
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, 0);
   EXPECT_EQ(Budget.getNumFunctions(), 3u);
   EXPECT_EQ(Image.getIndices(Budget.getFunctions()), Indices({2, 0, 3}));
 }
@@ -980,7 +981,7 @@ TEST(MachOUnwindRewriter, BudgetCandidatesOfManyFunctions) {
   ASSERT_TRUE(Image.IsValid);
   for (unsigned I = 0; I < 40; ++I)
     Image.setEntry(I, ModeFrame | 1);
-  TableBudget Budget(Image.Unwind, NewSegmentAddress);
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, 0);
   EXPECT_EQ(Image.getIndices(Budget.getFunctions()), Order);
 }
 
@@ -995,7 +996,7 @@ TEST(MachOUnwindRewriter, BudgetSizes) {
     Image.Functions[I]->setExecutionCount(100 - I);
   }
   Image.setEntry(7, 0);
-  TableBudget Budget(Image.Unwind, NewSegmentAddress);
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, 0);
   ASSERT_EQ(Budget.getNumFunctions(), 7u);
   std::vector<uint64_t> Sizes;
   for (unsigned N = 0; N <= 7; ++N) {
@@ -1008,6 +1009,11 @@ TEST(MachOUnwindRewriter, BudgetSizes) {
   }
   for (unsigned N = 0; N < 7; ++N)
     EXPECT_LT(Sizes[N], Sizes[N + 1]) << N;
+
+  // Room for the startup code and for every wrapper of an exit routine.
+  TableBudget WithHooks(Image.Unwind, NewSegmentAddress, 2);
+  for (unsigned N = 0; N <= 7; ++N)
+    EXPECT_EQ(WithHooks.getSize(N), Sizes[N] + 128) << N;
 
   // As many functions as have room, starting with the ones that execute
   // most. The table has no room for all of them.
@@ -1034,7 +1040,7 @@ TEST(MachOUnwindRewriter, BudgetOfOtherCode) {
     Image.Functions[4]->setIgnored();
     Image.Unwind.forgetFunction(*Image.Functions[6]);
     Image.setEntry(7, 0);
-    TableBudget Budget(Image.Unwind, NewSegmentAddress);
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, 0);
     EXPECT_EQ(Image.getIndices(Budget.getFunctions()), Indices({0, 1, 2, 5}));
     EXPECT_EQ(Budget.getSize(0), Image.getExpectedSize({7}));
     EXPECT_EQ(Budget.getSize(3), Image.getExpectedSize({0, 1, 2, 7}));
@@ -1049,11 +1055,11 @@ TEST(MachOUnwindRewriter, BudgetOfOtherCode) {
     Image.setEntry(1, ModeFrame | 2, P1);
     Image.setEntry(7, 0);
     const uint64_t WithTable =
-        TableBudget(Image.Unwind, NewSegmentAddress).getSize(2);
+        TableBudget(Image.Unwind, NewSegmentAddress, 0).getSize(2);
     EXPECT_EQ(WithTable, Image.getExpectedSize({0, 1, 7}));
     Image.setEntry(0, ModeFrame | 1, P1);
     EXPECT_GT(WithTable,
-              TableBudget(Image.Unwind, NewSegmentAddress).getSize(2));
+              TableBudget(Image.Unwind, NewSegmentAddress, 0).getSize(2));
   }
 
   // No table names four personality routines: there is no size for it.
@@ -1062,7 +1068,7 @@ TEST(MachOUnwindRewriter, BudgetOfOtherCode) {
     ASSERT_TRUE(Image.IsValid);
     for (unsigned I = 0; I < 4; ++I)
       Image.setEntry(I, ModeFrame, GotAddress + 8 * I);
-    TableBudget Budget(Image.Unwind, NewSegmentAddress);
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, 0);
     EXPECT_EQ(Budget.getSize(3), Image.getExpectedSize({0, 1, 2}));
     EXPECT_EQ(Budget.getSize(4), UINT64_MAX);
   }
@@ -1074,9 +1080,9 @@ TEST(MachOUnwindRewriter, BudgetOfOtherCode) {
     ASSERT_TRUE(Image.IsValid);
     Image.setEntry(0, ModeFrame | 1);
     Image.setEntry(7, 0);
-    TableBudget Small(Image.Unwind, NewSegmentAddress);
+    TableBudget Small(Image.Unwind, NewSegmentAddress, 0);
     Image.Functions[0]->setSize(uint64_t(1) << 24);
-    TableBudget Large(Image.Unwind, NewSegmentAddress);
+    TableBudget Large(Image.Unwind, NewSegmentAddress, 0);
     EXPECT_EQ(Large.getSize(1), Image.getExpectedSize({0, 7}));
     EXPECT_GE(Large.getSize(1), Small.getSize(1) + 16);
   }
@@ -1089,8 +1095,8 @@ TEST(MachOUnwindRewriter, BudgetOfOtherCode) {
     ASSERT_TRUE(Image.IsValid);
     Image.setEntry(0, ModeFrame | 1);
     Image.setEntry(7, 0);
-    TableBudget Budget(Image.Unwind, TextAddress);
-    EXPECT_EQ(Budget.getSize(1), Image.getExpectedSize({0, 7}, TextAddress));
+    TableBudget Budget(Image.Unwind, TextAddress, 0);
+    EXPECT_EQ(Budget.getSize(1), Image.getExpectedSize({0, 7}, 0, TextAddress));
     EXPECT_LT(Budget.getSize(1), UINT32_MAX);
   }
 }
@@ -1106,7 +1112,7 @@ TEST(MachOUnwindRewriter, BudgetOrder) {
     Image.setEntry(I, ModeFrame | 1);
     Image.setEntry(4 + I, ModeFrame | 2);
   }
-  TableBudget Budget(Image.Unwind, NewSegmentAddress);
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, 0);
   ASSERT_EQ(Budget.getNumFunctions(), 6u);
   EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
             Indices({0, 4, 1, 5, 2, 6}));
@@ -1121,7 +1127,7 @@ TEST(MachOUnwindRewriter, BudgetOrder) {
 
   // The order of the addresses is used if it has room for more functions.
   // Otherwise the order and the sizes stay.
-  TableBudget SameFit(Image.Unwind, NewSegmentAddress);
+  TableBudget SameFit(Image.Unwind, NewSegmentAddress, 0);
   std::vector<uint64_t> Sizes;
   for (unsigned N = 0; N <= 6; ++N)
     Sizes.push_back(SameFit.getSize(N));
@@ -1133,7 +1139,7 @@ TEST(MachOUnwindRewriter, BudgetOrder) {
 
   // It is the order of functions that execute equally often.
   Image.Functions[4]->setExecutionCount(7);
-  TableBudget ByCount(Image.Unwind, NewSegmentAddress);
+  TableBudget ByCount(Image.Unwind, NewSegmentAddress, 0);
   EXPECT_EQ(Image.getIndices(ByCount.getFunctions()),
             Indices({4, 0, 1, 5, 2, 6}));
   EXPECT_EQ(ByCount.fit(OneEntry), 1u);
@@ -1573,8 +1579,8 @@ TEST(MachOUnwindRewriter, ReuseBudgetSizes) {
   ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, ReuseImage::getOwnEntries());
   ASSERT_TRUE(Image.IsValid);
   const DeadCode Dead;
-  TableBudget Keep(Image.Unwind, NewSegmentAddress);
-  TableBudget Reuse(Image.Unwind, NewSegmentAddress, &Dead);
+  TableBudget Keep(Image.Unwind, NewSegmentAddress, 0);
+  TableBudget Reuse(Image.Unwind, NewSegmentAddress, 0, &Dead);
   ASSERT_EQ(Reuse.getNumFunctions(), 8u);
   EXPECT_EQ(Image.getIndices(Reuse.getFunctions()),
             Indices({0, 1, 2, 3, 4, 5, 6, 7}));
@@ -1586,7 +1592,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetSizes) {
   for (unsigned N = 0; N <= 8; ++N) {
     const std::vector<CompactUnwindEntry> Live = Image.getLiveEntries(Emitted);
     EXPECT_EQ(Reuse.getSize(N),
-              Image.getExpectedSize(Emitted, NewSegmentAddress, &Live))
+              Image.getExpectedSize(Emitted, 0, NewSegmentAddress, &Live))
         << N;
     EXPECT_EQ(Reuse.getNumReused(N), N);
     Emitted.push_back(N);
@@ -1602,12 +1608,16 @@ TEST(MachOUnwindRewriter, ReuseBudgetSizes) {
   }
   EXPECT_EQ(Keep.getNumReused(8), 0u);
 
+  // Room for the startup code and for every wrapper of an exit routine.
+  TableBudget WithHooks(Image.Unwind, NewSegmentAddress, 2, &Dead);
+  EXPECT_EQ(WithHooks.getSize(8), Reuse.getSize(8) + 128);
+
   // The size of the code of the input does not matter for the pages: the
   // new code is as far apart as the bounds of its sizes say.
   Image.Functions[1]->setSize(uint64_t(1) << 24);
-  TableBudget Large(Image.Unwind, NewSegmentAddress, &Dead);
+  TableBudget Large(Image.Unwind, NewSegmentAddress, 0, &Dead);
   EXPECT_EQ(Large.getSize(2), Reuse.getSize(2));
-  EXPECT_EQ(TableBudget(Image.Unwind, NewSegmentAddress).getSize(2),
+  EXPECT_EQ(TableBudget(Image.Unwind, NewSegmentAddress, 0).getSize(2),
             Keep.getSize(2) + 16);
 }
 
@@ -1626,7 +1636,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetLargeCode) {
     Ranges.push_back({Image.Functions[0], {0, CodeSize, Entry}});
     return Image.Unwind.estimateUnwindInfoSize(
         Ranges, [](const BinaryFunction &) { return true; }, NewSegmentAddress,
-        BuiltForSize ? &Live : nullptr);
+        0, BuiltForSize ? &Live : nullptr);
   };
   const uint64_t Piece = uint64_t(1) << 24;
   EXPECT_EQ(getSize(2 * Piece, true), getSize(Piece - 4, true) + 2 * 24);
@@ -1639,14 +1649,14 @@ TEST(MachOUnwindRewriter, ReuseBudgetDeadCode) {
   ASSERT_TRUE(Image.IsValid);
   auto getNumReused = [&](const DeadCode &Dead,
                           uint64_t Segment = NewSegmentAddress) {
-    return TableBudget(Image.Unwind, Segment, &Dead).getNumReused(8);
+    return TableBudget(Image.Unwind, Segment, 0, &Dead).getNumReused(8);
   };
   auto getReused = [&](const DeadCode &Dead, unsigned I,
                        uint64_t Segment = NewSegmentAddress) {
     // The table for the function alone leaves out its entry or does not.
     Image.Functions[I]->setExecutionCount(1000);
     const size_t Num =
-        TableBudget(Image.Unwind, Segment, &Dead).getNumReused(1);
+        TableBudget(Image.Unwind, Segment, 0, &Dead).getNumReused(1);
     Image.Functions[I]->setExecutionCount(0);
     return Num;
   };
@@ -1659,12 +1669,12 @@ TEST(MachOUnwindRewriter, ReuseBudgetDeadCode) {
   EXPECT_EQ(getReused(Entered, 2), 0u);
   EXPECT_EQ(getReused(Entered, 3), 1u);
   {
-    TableBudget Budget(Image.Unwind, NewSegmentAddress, &Entered);
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, 0, &Entered);
     const std::vector<CompactUnwindEntry> Live =
         Image.getLiveEntries({0, 1, 3, 4, 6, 7});
     EXPECT_EQ(Budget.getSize(8),
-              Image.getExpectedSize({0, 1, 2, 3, 4, 5, 6, 7}, NewSegmentAddress,
-                                    &Live));
+              Image.getExpectedSize({0, 1, 2, 3, 4, 5, 6, 7}, 0,
+                                    NewSegmentAddress, &Live));
   }
 
   // Code of a function that is not emitted is not dead.
@@ -1740,9 +1750,9 @@ TEST(MachOUnwindRewriter, ReuseBudgetFit) {
   DeadCode Dead;
   Dead.EnteredInside = Image.getSet({0, 1, 2, 3});
   const uint64_t Size0 =
-      TableBudget(Image.Unwind, NewSegmentAddress, &Dead).getSize(0);
+      TableBudget(Image.Unwind, NewSegmentAddress, 0, &Dead).getSize(0);
   {
-    TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, 0, &Dead);
     EXPECT_EQ(Budget.getSize(8), Size0 + 8 + 16);
     EXPECT_EQ(Budget.fit(Size0 + 8 + 8), 6u);
     EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
@@ -1756,18 +1766,18 @@ TEST(MachOUnwindRewriter, ReuseBudgetFit) {
 
     // The table that keeps the entries of the input has no room for more
     // than two functions in as many bytes.
-    TableBudget Keep(Image.Unwind, NewSegmentAddress);
+    TableBudget Keep(Image.Unwind, NewSegmentAddress, 0);
     EXPECT_EQ(Keep.fit(Keep.getSize(0) + 8 + 8), 2u);
   }
   {
     // As many as have room, and as few as do not.
-    TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, 0, &Dead);
     EXPECT_EQ(Budget.fit(Size0 + 8 + 15), 7u);
-    TableBudget Exact(Image.Unwind, NewSegmentAddress, &Dead);
+    TableBudget Exact(Image.Unwind, NewSegmentAddress, 0, &Dead);
     EXPECT_EQ(Exact.fit(Size0 + 8 + 12), 7u);
-    TableBudget Small(Image.Unwind, NewSegmentAddress, &Dead);
+    TableBudget Small(Image.Unwind, NewSegmentAddress, 0, &Dead);
     EXPECT_EQ(Small.fit(Size0 + 8), 4u);
-    TableBudget None(Image.Unwind, NewSegmentAddress, &Dead);
+    TableBudget None(Image.Unwind, NewSegmentAddress, 0, &Dead);
     EXPECT_EQ(None.fit(Size0 + 7), 0u);
   }
 
@@ -1776,7 +1786,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetFit) {
   Image.Functions[1]->setExecutionCount(100);
   Image.Functions[2]->setExecutionCount(50);
   {
-    TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, 0, &Dead);
     EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
               Indices({1, 2, 0, 3, 4, 5, 6, 7}));
     EXPECT_EQ(Budget.fit(Size0 + 8 + 8), 6u);
@@ -1787,14 +1797,14 @@ TEST(MachOUnwindRewriter, ReuseBudgetFit) {
     EXPECT_EQ(Budget.getGain(4), std::make_pair(uint64_t(0), uint64_t(80)));
   }
   {
-    TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, 0, &Dead);
     EXPECT_EQ(Budget.fit(Size0 + 8 + 4), 5u);
     EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
               Indices({4, 5, 6, 7, 1, 2, 0, 3}));
   }
   {
     // A function that executes and has no room.
-    TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+    TableBudget Budget(Image.Unwind, NewSegmentAddress, 0, &Dead);
     EXPECT_EQ(Budget.fit(Size0 + 8), 4u);
     EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
               Indices({4, 5, 6, 7, 1, 2, 0, 3}));
@@ -1816,7 +1826,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetFitOfSharedEntries) {
   ASSERT_TRUE(Image.IsValid);
   DeadCode Dead;
   Dead.EnteredInside = Image.getSet({0});
-  TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, 0, &Dead);
   const uint64_t Size0 = Budget.getSize(0);
   EXPECT_EQ(Budget.getSize(8), Size0 + 8 + 8);
   EXPECT_EQ(Budget.fit(Size0 + 8), 6u);
@@ -1835,7 +1845,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetFitOfSharedEntries) {
   ASSERT_TRUE(Later.IsValid);
   DeadCode LaterDead;
   LaterDead.EnteredInside = Later.getSet({0});
-  TableBudget LaterBudget(Later.Unwind, NewSegmentAddress, &LaterDead);
+  TableBudget LaterBudget(Later.Unwind, NewSegmentAddress, 0, &LaterDead);
   EXPECT_EQ(LaterBudget.fit(Size0 + 8), 6u);
   EXPECT_EQ(Later.getIndices(LaterBudget.getFunctions()),
             Indices({4, 5, 6, 1, 2, 7, 3, 0}));
@@ -1857,7 +1867,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetFitAfterOtherEntries) {
   ASSERT_TRUE(Image.IsValid);
   Image.Functions[1]->setIgnored();
   const DeadCode Dead;
-  TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, 0, &Dead);
   ASSERT_EQ(Budget.getNumFunctions(), 7u);
   const uint64_t Size0 = Budget.getSize(0);
   EXPECT_EQ(Budget.getSize(7), Size0 + 8 + 8);
@@ -1868,7 +1878,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetFitAfterOtherEntries) {
   EXPECT_EQ(Budget.getSize(6), Size0 + 8 + 4);
   EXPECT_EQ(Budget.getNumReused(7), 7u);
 
-  TableBudget Keep(Image.Unwind, NewSegmentAddress);
+  TableBudget Keep(Image.Unwind, NewSegmentAddress, 0);
   EXPECT_EQ(Keep.getSize(0) + 24, Size0);
   EXPECT_EQ(Keep.fit(Keep.getSize(0) + 8), 0u);
 }
@@ -1878,7 +1888,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetFitAfterOtherEntries) {
 /// bytes larger than the one for no new code.
 void checkReuseFit(ReuseImage &Image, const DeadCode &Dead, uint64_t Room,
                    size_t NumFit, const Indices &Order) {
-  TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, 0, &Dead);
   const uint64_t Capacity = Budget.getSize(0) + Room;
   ASSERT_GT(Budget.getSize(Budget.getNumFunctions()), Capacity);
   EXPECT_EQ(Budget.fit(Capacity), NumFit);
@@ -2063,7 +2073,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetFitWithoutRoomForNoFunction) {
   ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries);
   ASSERT_TRUE(Image.IsValid);
   const DeadCode Dead;
-  TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, 0, &Dead);
   const uint64_t Size0 = Budget.getSize(0);
   ASSERT_GT(Budget.getSize(8), Size0);
   EXPECT_EQ(Budget.fit(Size0 - 4), 4u);
@@ -2072,7 +2082,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetFitWithoutRoomForNoFunction) {
   EXPECT_EQ(Budget.getSize(4), Size0 - 4);
 
   // No room for any of these tables.
-  TableBudget Small(Image.Unwind, NewSegmentAddress, &Dead);
+  TableBudget Small(Image.Unwind, NewSegmentAddress, 0, &Dead);
   EXPECT_EQ(Small.fit(Size0 - 8), 0u);
   EXPECT_GT(Small.getSize(0), Size0 - 8);
 }
@@ -2123,10 +2133,10 @@ TEST(MachOUnwindRewriter, ReuseBudgetAfterCodeWithoutUnwindInfo) {
   const auto Ranges = getBoundedRanges(Image, {1, 2, 3, 4, 5, 6, 7});
   auto getSize = [&](uint64_t Address) {
     return Image.Unwind.estimateUnwindInfoSize(
-        Ranges, [](const BinaryFunction &) { return true; }, Address, &Live);
+        Ranges, [](const BinaryFunction &) { return true; }, Address, 0, &Live);
   };
   ASSERT_EQ(getSize(Segment + FrontSize), getSize(Segment) + 24);
-  TableBudget Budget(Image.Unwind, Segment, &Dead);
+  TableBudget Budget(Image.Unwind, Segment, 0, &Dead);
   ASSERT_EQ(Budget.getNumFunctions(), 7u);
   EXPECT_EQ(Budget.getSize(7), getSize(Segment + FrontSize));
 }
@@ -2167,12 +2177,12 @@ TEST(MachOUnwindRewriter, ReuseBudgetAroundCodeWithoutUnwindInfo) {
   auto getSize = [&](uint64_t After) {
     return Image.Unwind.estimateUnwindInfoSize(
         getBoundedRanges(Image, WithEntry, WithoutEntry - 1, After),
-        [](const BinaryFunction &) { return true; }, Segment, &Live);
+        [](const BinaryFunction &) { return true; }, Segment, 0, &Live);
   };
   // With that code between them, the entries of the new code need one more
   // page: 24 bytes with its entry of the index.
   ASSERT_EQ(getSize(Size), getSize(0) + 24);
-  TableBudget Budget(Image.Unwind, Segment, &Dead);
+  TableBudget Budget(Image.Unwind, Segment, 0, &Dead);
   ASSERT_EQ(Budget.getNumFunctions(), NumFunctions - 1);
   EXPECT_EQ(Budget.getSize(NumFunctions - 1), getSize(Size));
 }
@@ -2194,7 +2204,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetFitOfEqualProfiles) {
     Image.Functions[I]->setSize(Sizes[I]);
   DeadCode Dead;
   Dead.EnteredInside = Image.getSet({2, 4, 5});
-  TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, 0, &Dead);
   ASSERT_GT(Budget.getSize(8), 188u);
   EXPECT_EQ(Budget.fit(188), 3u);
   EXPECT_EQ(Image.getIndices(Budget.getFunctions()),
@@ -2213,7 +2223,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetCounts) {
                    8);
   ASSERT_TRUE(Image.IsValid);
   const DeadCode Dead;
-  TableBudget Budget(Image.Unwind, NewSegmentAddress, &Dead);
+  TableBudget Budget(Image.Unwind, NewSegmentAddress, 0, &Dead);
   EXPECT_EQ(Budget.getNumReused(8), 8u);
   EXPECT_EQ(Budget.getDeadIfEmitted(), Image.getSet({0, 1, 2, 3, 4, 5, 6, 7}));
 
@@ -2221,7 +2231,7 @@ TEST(MachOUnwindRewriter, ReuseBudgetCounts) {
   // then the size of the code.
   Image.Functions[0]->setExecutionCount(UINT64_MAX - 2);
   Image.Functions[1]->setExecutionCount(10);
-  TableBudget Counted(Image.Unwind, NewSegmentAddress, &Dead);
+  TableBudget Counted(Image.Unwind, NewSegmentAddress, 0, &Dead);
   EXPECT_EQ(Counted.getGain(1), std::make_pair(UINT64_MAX - 2, uint64_t(20)));
   EXPECT_EQ(Counted.getGain(2), std::make_pair(UINT64_MAX, uint64_t(40)));
   EXPECT_EQ(Counted.getGain(8), std::make_pair(UINT64_MAX, uint64_t(160)));
@@ -2238,9 +2248,9 @@ TEST(MachOUnwindRewriter, ReuseBudgetPages) {
   ReuseImage Image({0, 1, 2, 3, 4, 5, 6, 7}, Entries, 8);
   ASSERT_TRUE(Image.IsValid);
   const DeadCode Dead;
-  EXPECT_EQ(TableBudget(Image.Unwind, NewSegmentAddress).getSize(0),
+  EXPECT_EQ(TableBudget(Image.Unwind, NewSegmentAddress, 0).getSize(0),
             28 + 2 * 12 + (12 + 8 * 8) + 64u);
-  EXPECT_EQ(TableBudget(Image.Unwind, NewSegmentAddress, &Dead).getSize(0),
+  EXPECT_EQ(TableBudget(Image.Unwind, NewSegmentAddress, 0, &Dead).getSize(0),
             28 + 2 * 12 + (8 + 8 * 8) + 64u + 24u);
 }
 

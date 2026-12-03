@@ -10,10 +10,12 @@
 // instrumentation: the options and their requirements on the image, the plan
 // for what makes the runtime write the profile, the link with the runtime
 // library, and the code that calls the library: its addresses, the room for it
-// in the new segment, its contents, and its symbols.
+// in the new segment, the entries of the input that are redirected to it, its
+// contents, and its symbols.
 //
 //===----------------------------------------------------------------------===//
 
+#include "MachORewriteInstrumentation.h"
 #include "MachOInstrumentationHooks.h"
 #include "MachOInstrumentationLinker.h"
 #include "MachORewriteInternal.h"
@@ -104,12 +106,52 @@ Error MachORewriteInstance::planInstrumentation() {
   return Error::success();
 }
 
+uint64_t MachORewriteInstance::getExitWrapperAddress(size_t Index) const {
+  return StartupAddress + macho_hooks::getStartupStubSize() +
+         Index * macho_hooks::getExitWrapperSize();
+}
+
+bool MachORewriteInstance::hasFrontHooks() const {
+  return ExitHooks && !ExitHooks->ExitStubs.empty();
+}
+
 uint64_t MachORewriteInstance::reservedHookBytes() const {
-  return macho_hooks::getStartupStubSize();
+  return ExitHooks->getCodeSize();
+}
+
+void MachORewriteInstance::countInstrumentationEntries(uint64_t &Count,
+                                                       bool &Far) const {
+  const uint64_t Reach = BC->getRawCodeHandler().getBranchRange().Backward;
+  if (ExitHooks) {
+    Count += ExitHooks->ExitStubs.size();
+    for (const auto &S : ExitHooks->ExitStubs)
+      Far |= NewSegmentAddress >= S.Address &&
+             NewSegmentAddress - S.Address >= Reach;
+  }
+}
+
+Expected<uint64_t>
+MachORewriteInstance::placeFrontInstrumentationHooks(uint64_t &Front) {
+  uint64_t FarHooks = 0;
+  StartupAddress = NewSegmentAddress;
+  const uint64_t Size = reservedHookBytes();
+  if (Front > UINT64_MAX - Size)
+    return createRejection(
+        "Mach-O hook addresses overflow",
+        errorCodeToError(make_error_code(errc::result_out_of_range)));
+  Front += Size;
+  BC->LayoutStartAddress = Front;
+  const RawCodeHandler &RawCode = BC->getRawCodeHandler();
+  for (auto [I, Stub] : enumerate(ExitHooks->ExitStubs))
+    FarHooks += !RawCode.encodeBranch(Stub.Address, getExitWrapperAddress(I))
+                     .has_value();
+  return FarHooks;
 }
 
 Expected<uint64_t>
 MachORewriteInstance::reserveInstrumentationHooks(uint64_t Address) {
+  if (hasFrontHooks())
+    return Address;
   StartupAddress = alignTo<4>(Address);
   const uint64_t Size = reservedHookBytes();
   if (StartupAddress > UINT64_MAX - Size)
@@ -185,6 +227,15 @@ Error MachORewriteInstance::installInstrumentationHooks(
   if (Error E =
           placeHook(StartupAddress, *Stub, macho_hooks::getStartupStubSize()))
     return E;
+  for (auto [I, S] : enumerate(ExitHooks->ExitStubs)) {
+    const uint64_t Address = getExitWrapperAddress(I);
+    auto Wrapper = macho_hooks::buildExitWrapper(S, Address, Fini->Address);
+    if (!Wrapper)
+      return Wrapper.takeError();
+    if (Error E =
+            placeHook(Address, *Wrapper, macho_hooks::getExitWrapperSize()))
+      return E;
+  }
   auto Word = Linker->lookupSymbolInfo(
       InstrumentationRuntimeLibrary::get(*BC).getABI().SlideWord);
   if (!Word || Word->Address < Data.Address ||
@@ -211,27 +262,89 @@ Error MachORewriteInstance::installInstrumentationHooks(
   return Error::success();
 }
 
-void MachORewriteInstance::printInstrumentationRedirects() const {
-  BC->outs() << "BOLT-INFO: Mach-O instrumentation: " << ExitHooks->describe()
-             << '\n';
-  // Without a registration a return from main is the only end of the
-  // program that llvm-bolt hooks.
-  if (!ExitHooks->Import.isUsable()) {
-    BC->errs() << "BOLT-WARNING: Mach-O instrumentation: profiles are written "
-                  "only when main returns: no atexit import is usable, so "
-                  "exit() itself will not write a final profile\n";
-    return;
+size_t MachORewriteInstance::addInstrumentationEntries(
+    std::vector<EntryRedirect::Entry> &Entries, bool &NeedsIslands) const {
+  using namespace EntryRedirect;
+  const RawCodeHandler &RawCode = BC->getRawCodeHandler();
+  if (ExitHooks) {
+    for (auto [I, S] : enumerate(ExitHooks->ExitStubs)) {
+      // The exit hooks have priority when branch islands are scarce.
+      const uint64_t To = getExitWrapperAddress(I);
+      Entries.push_back({S.Address, To, UINT64_MAX});
+      NeedsIslands |= !RawCode.encodeBranch(S.Address, To).has_value();
+    }
   }
-  for (const auto &Note : ExitHooks->Import.Notes)
-    BC->outs() << "BOLT-INFO: " << Note << '\n';
+  return Entries.size();
+}
+
+Expected<MachORewriteInstance::InstrumentationRedirects>
+MachORewriteInstance::checkInstrumentationRedirects(
+    ArrayRef<EntryRedirect::Entry> Entries, const EntryRedirect::Plan &Routes,
+    size_t NumFunctions, size_t ExitEnd, const MachOWriter::LayoutPlan &Layout,
+    const std::string &Table) const {
+  using namespace EntryRedirect;
+  InstrumentationRedirects Hooks;
+  for (size_t I = NumFunctions; I != Entries.size(); ++I) {
+    const Route &R = Routes.Routes[I];
+    const auto *S =
+        I < ExitEnd ? &ExitHooks->ExitStubs[I - NumFunctions] : nullptr;
+    if (!R.isRedirected()) {
+      const std::string Why = (getRouteKindName(R.Kind) + " at 0x" +
+                               Twine::utohexstr(Entries[I].OldAddress))
+                                  .str();
+      if (S && S->Kind == macho_hooks::ExitStubKind::Exit) {
+        BC->outs() << "BOLT-INFO: calls through the original libc exit stub "
+                      "are not profiled: "
+                   << Why << '\n';
+        continue;
+      }
+    }
+    const bool Direct = R.Kind == RouteKind::Direct;
+    Hooks.DirectHooks += Direct;
+    Hooks.IslandHooks += !Direct;
+    if (!S)
+      continue;
+    Hooks.ActiveExits.push_back(*S);
+    Hooks.DirectExit += Direct;
+    Hooks.IslandExit += !Direct;
+  }
+  return Hooks;
+}
+
+void MachORewriteInstance::printInstrumentationRedirects(
+    const InstrumentationRedirects &Hooks) const {
+  auto Active = *ExitHooks;
+  Active.ExitStubs.assign(Hooks.ActiveExits.begin(), Hooks.ActiveExits.end());
+  if (Active.ExitStubs.empty() && !Active.Import.isUsable())
+    Active.Mode = macho_hooks::ExitHookMode::ReturnFromMain;
+  BC->outs() << "BOLT-INFO: Mach-O instrumentation: " << Active.describe()
+             << '\n';
+  if (Hooks.DirectExit || Hooks.IslandExit)
+    BC->outs() << "BOLT-INFO: Mach-O exit stub redirects: " << Hooks.DirectExit
+               << " direct, " << Hooks.IslandExit << " via branch islands\n";
+  // Without a registration and without a redirected stub of exit(), a return
+  // from main is the only exit of the program that llvm-bolt hooked by default.
+  if (!Active.Import.isUsable() && !Hooks.DirectExit && !Hooks.IslandExit)
+    BC->errs() << "BOLT-WARNING: Mach-O instrumentation: profiles are written "
+                  "only when main returns: no atexit import or exit() stub is "
+                  "usable, so exit() itself will not write a final profile\n";
+  if (ExitHooks->Import.isUsable())
+    for (const auto &Note : ExitHooks->Import.Notes)
+      BC->outs() << "BOLT-INFO: " << Note << '\n';
 }
 
 void MachORewriteInstance::registerInstrumentationHooks() {
   Writer->setEntryAddress(StartupAddress);
   Writer->addFunctionStart(StartupAddress);
+  for (size_t I = 0; I != ExitHooks->ExitStubs.size(); ++I)
+    Writer->addFunctionStart(getExitWrapperAddress(I));
   // The code has symbols if it has a section.
-  if (CodeSections != 0)
+  if (CodeSections != 0) {
     Writer->addSymbol("__bolt_instr_startup", StartupAddress);
+    for (size_t I = 0; I != ExitHooks->ExitStubs.size(); ++I)
+      Writer->addSymbol(("__bolt_instr_exit_stub." + Twine(I)).str(),
+                        getExitWrapperAddress(I));
+  }
 }
 
 } // namespace bolt

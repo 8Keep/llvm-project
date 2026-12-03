@@ -1148,8 +1148,11 @@ MachORewriteInstance::planRoomForAll() const {
   // The code that the runtime is entered through, and the bank of branch
   // islands.
   uint64_t NumHooks = 1;
-  if (opts::Instrument)
-    ++NumHooks;
+  if (ExitHooks) {
+    NumHooks += 1 + ExitHooks->ExitStubs.size();
+    for (const auto &Stub : ExitHooks->ExitStubs)
+      Entries.push_back(Stub.Address);
+  }
 
   // The sections by address, with a bound of how far a link with other
   // room moves each of them, apart from that room.
@@ -1409,8 +1412,9 @@ Error MachORewriteInstance::runOptimizationPasses() {
 }
 
 uint64_t MachORewriteInstance::getMaxFrontBytes() const {
+  const size_t NumExitStubs = ExitHooks ? ExitHooks->ExitStubs.size() : 0;
   return BC->getRawCodeHandler().getRedirectLayout().LandingSize *
-             (BC->getOutputBinaryFunctions().size() + 1) +
+             (BC->getOutputBinaryFunctions().size() + NumExitStubs + 1) +
          (ExitHooks ? reservedHookBytes() : 0) + BC->AlignText;
 }
 

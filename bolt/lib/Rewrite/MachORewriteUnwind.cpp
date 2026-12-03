@@ -422,7 +422,8 @@ Error MachORewriteInstance::limitUnwindInfo() {
   // An input without an unwind section still needs a legal segment layout.
   // It has no table capacity to budget, and its ordinary copies need none.
 
-  MachOUnwindRewriter::TableBudget Budget(Unwind, NewSegmentAddress);
+  MachOUnwindRewriter::TableBudget Budget(
+      Unwind, NewSegmentAddress, ExitHooks ? ExitHooks->ExitStubs.size() : 0);
   const size_t NumFunctions = Budget.getNumFunctions();
 
   const uint64_t Size =
@@ -466,10 +467,11 @@ Error MachORewriteInstance::limitUnwindInfo() {
   size_t NumReused = 0;
   size_t NumFitWithoutSection = 0;
   if (opts::MachOReuseUnwindEntries) {
+    const size_t NumExitStubs = ExitHooks ? ExitHooks->ExitStubs.size() : 0;
     MachOUnwindRewriter::DeadCode Dead;
     Dead.EnteredInside = findFunctionsEnteredInside();
     Dead.MaxFrontBytes = getMaxFrontBytes();
-    ReuseBudget.emplace(Unwind, NewSegmentAddress, &Dead);
+    ReuseBudget.emplace(Unwind, NewSegmentAddress, NumExitStubs, &Dead);
     size_t NumReuseFit = NumFunctions;
     if (ReuseBudget->getSize(NumFunctions) > Capacity)
       NumReuseFit = ReuseBudget->fit(Capacity);
