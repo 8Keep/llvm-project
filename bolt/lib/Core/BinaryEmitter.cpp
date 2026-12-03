@@ -187,7 +187,7 @@ void BinaryEmitter::emitAll(StringRef OrgSecPrefix) {
   Streamer.initSections(*BC.STI);
   Streamer.setUseAssemblerInfoForParsing(false);
 
-  if (opts::UpdateDebugSections && BC.isELF()) {
+  if (opts::UpdateDebugSections && BC.emitsELF()) {
     // Force the emission of debug line info into allocatable section to ensure
     // JITLink will process it.
     //
@@ -215,8 +215,8 @@ void BinaryEmitter::emitAll(StringRef OrgSecPrefix) {
 
   emitDataSections(OrgSecPrefix);
 
-  // TODO Enable for Mach-O once BinaryContext::getDataSection supports it.
-  if (BC.isELF())
+  // The address maps are link-only sections of the emitted ELF object.
+  if (BC.emitsELF())
     AddressMap::emit(Streamer, BC);
   Streamer.setUseAssemblerInfoForParsing(true);
 }

@@ -456,8 +456,8 @@ RewriteInstance::RewriteInstance(ELFObjectFileBase *File, const int Argc,
   }
 
   auto BCOrErr = BinaryContext::createBinaryContext(
-      TheTriple, std::make_shared<orc::SymbolStringPool>(), File->getFileName(),
-      Features.get(), IsPIC,
+      TheTriple, TheTriple, std::make_shared<orc::SymbolStringPool>(),
+      File->getFileName(), Features.get(), IsPIC,
       DWARFContext::create(*File, DWARFContext::ProcessDebugRelocations::Ignore,
                            nullptr, opts::DWPPathName,
                            WithColor::defaultErrorHandler,

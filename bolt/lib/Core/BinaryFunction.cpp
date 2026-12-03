@@ -198,7 +198,7 @@ findDebugLineInformationForInstructionAt(
 
 static std::string buildSectionName(StringRef Prefix, StringRef Name,
                                     const BinaryContext &BC) {
-  if (BC.isELF())
+  if (BC.emitsELF())
     return (Prefix + Name).str();
   static NameShortener NS;
   return (Prefix + Twine(NS.getID(Name))).str();
@@ -220,13 +220,14 @@ static raw_ostream &operator<<(raw_ostream &OS,
 
 std::string BinaryFunction::buildCodeSectionName(StringRef Name,
                                                  const BinaryContext &BC) {
-  return buildSectionName(BC.isELF() ? ".local.text." : ".l.text.", Name, BC);
+  return buildSectionName(BC.emitsELF() ? ".local.text." : ".l.text.", Name,
+                          BC);
 }
 
 std::string BinaryFunction::buildColdCodeSectionName(StringRef Name,
                                                      const BinaryContext &BC) {
-  return buildSectionName(BC.isELF() ? ".local.cold.text." : ".l.c.text.", Name,
-                          BC);
+  return buildSectionName(BC.emitsELF() ? ".local.cold.text." : ".l.c.text.",
+                          Name, BC);
 }
 
 uint64_t BinaryFunction::Count = 0;

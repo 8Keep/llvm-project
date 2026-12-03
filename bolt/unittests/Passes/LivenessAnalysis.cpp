@@ -65,8 +65,9 @@ protected:
   }
 
   void initializeBolt() {
+    const Triple TT = ObjFile->makeTriple();
     BC = cantFail(BinaryContext::createBinaryContext(
-        ObjFile->makeTriple(), std::make_shared<orc::SymbolStringPool>(),
+        TT, TT, std::make_shared<orc::SymbolStringPool>(),
         ObjFile->getFileName(), nullptr, true, DWARFContext::create(*ObjFile),
         {llvm::outs(), llvm::errs()}));
     ASSERT_FALSE(!BC);

@@ -149,23 +149,21 @@ void BinaryContext::logBOLTErrorsAndQuitOnFatal(Error E) {
   });
 }
 
-BinaryContext::BinaryContext(std::unique_ptr<MCContext> Ctx,
-                             std::unique_ptr<DWARFContext> DwCtx,
-                             std::unique_ptr<Triple> TheTriple,
-                             std::shared_ptr<orc::SymbolStringPool> SSP,
-                             const Target *TheTarget, std::string TripleName,
-                             std::unique_ptr<MCCodeEmitter> MCE,
-                             std::unique_ptr<MCObjectFileInfo> MOFI,
-                             std::unique_ptr<const MCAsmInfo> AsmInfo,
-                             std::unique_ptr<const MCInstrInfo> MII,
-                             std::unique_ptr<const MCSubtargetInfo> STI,
-                             std::unique_ptr<MCInstPrinter> InstPrinter,
-                             std::unique_ptr<const MCInstrAnalysis> MIA,
-                             std::unique_ptr<MCPlusBuilder> MIB,
-                             std::unique_ptr<const MCRegisterInfo> MRI,
-                             std::unique_ptr<MCDisassembler> DisAsm,
-                             JournalingStreams Logger)
-    : Ctx(std::move(Ctx)), DwCtx(std::move(DwCtx)),
+BinaryContext::BinaryContext(
+    std::unique_ptr<MCContext> Ctx, std::unique_ptr<DWARFContext> DwCtx,
+    Triple::ObjectFormatType InputFormat, std::unique_ptr<Triple> TheTriple,
+    std::shared_ptr<orc::SymbolStringPool> SSP, const Target *TheTarget,
+    std::string TripleName, std::unique_ptr<MCCodeEmitter> MCE,
+    std::unique_ptr<MCObjectFileInfo> MOFI,
+    std::unique_ptr<const MCAsmInfo> AsmInfo,
+    std::unique_ptr<const MCInstrInfo> MII,
+    std::unique_ptr<const MCSubtargetInfo> STI,
+    std::unique_ptr<MCInstPrinter> InstPrinter,
+    std::unique_ptr<const MCInstrAnalysis> MIA,
+    std::unique_ptr<MCPlusBuilder> MIB,
+    std::unique_ptr<const MCRegisterInfo> MRI,
+    std::unique_ptr<MCDisassembler> DisAsm, JournalingStreams Logger)
+    : Ctx(std::move(Ctx)), DwCtx(std::move(DwCtx)), InputFormat(InputFormat),
       TheTriple(std::move(TheTriple)), SSP(std::move(SSP)),
       TheTarget(TheTarget), TripleName(TripleName), MCE(std::move(MCE)),
       MOFI(std::move(MOFI)), AsmInfo(std::move(AsmInfo)), MII(std::move(MII)),
@@ -187,15 +185,16 @@ BinaryContext::~BinaryContext() {
   clearBinaryData();
 }
 
-/// Create BinaryContext for a given architecture \p ArchName and
-/// triple \p TripleName.
 Expected<std::unique_ptr<BinaryContext>> BinaryContext::createBinaryContext(
-    Triple TheTriple, std::shared_ptr<orc::SymbolStringPool> SSP,
-    StringRef InputFileName, SubtargetFeatures *Features, bool IsPIC,
+    const Triple &InputTriple, Triple EmitTriple,
+    std::shared_ptr<orc::SymbolStringPool> SSP, StringRef InputFileName,
+    SubtargetFeatures *Features, bool IsPIC,
     std::unique_ptr<DWARFContext> DwCtx, JournalingStreams Logger) {
+  assert(InputTriple.getArch() == EmitTriple.getArch() &&
+         "cannot change architecture");
   StringRef ArchName = "";
   std::string FeaturesStr = "";
-  switch (TheTriple.getArch()) {
+  switch (EmitTriple.getArch()) {
   case llvm::Triple::x86_64:
     if (Features)
       return createFatalBOLTError(
@@ -212,7 +211,7 @@ Expected<std::unique_ptr<BinaryContext>> BinaryContext::createBinaryContext(
     break;
   case llvm::Triple::riscv64:
   case llvm::Triple::riscv32: {
-    ArchName = TheTriple.getArchName();
+    ArchName = EmitTriple.getArchName();
     if (!Features)
       return createFatalBOLTError("RISCV target needs SubtargetFeatures");
     // We rely on relaxation for some transformations (e.g., promoting all calls
@@ -227,17 +226,17 @@ Expected<std::unique_ptr<BinaryContext>> BinaryContext::createBinaryContext(
                              "BOLT-ERROR: Unrecognized machine in ELF file");
   }
 
-  const std::string TripleName = TheTriple.str();
+  const std::string TripleName = EmitTriple.str();
 
   std::string Error;
   const Target *TheTarget =
-      TargetRegistry::lookupTarget(ArchName, TheTriple, Error);
+      TargetRegistry::lookupTarget(ArchName, EmitTriple, Error);
   if (!TheTarget)
     return createStringError(make_error_code(std::errc::not_supported),
                              Twine("BOLT-ERROR: ", Error));
 
   std::unique_ptr<const MCRegisterInfo> MRI(
-      TheTarget->createMCRegInfo(TheTriple));
+      TheTarget->createMCRegInfo(EmitTriple));
   if (!MRI)
     return createStringError(
         make_error_code(std::errc::not_supported),
@@ -252,7 +251,7 @@ Expected<std::unique_ptr<BinaryContext>> BinaryContext::createBinaryContext(
     return Options;
   }();
   std::unique_ptr<MCAsmInfo> AsmInfo(
-      TheTarget->createMCAsmInfo(*MRI, TheTriple, MCOptions));
+      TheTarget->createMCAsmInfo(*MRI, EmitTriple, MCOptions));
   if (!AsmInfo)
     return createStringError(
         make_error_code(std::errc::not_supported),
@@ -264,7 +263,7 @@ Expected<std::unique_ptr<BinaryContext>> BinaryContext::createBinaryContext(
   AsmInfo->setAllowAtInName(true);
 
   std::unique_ptr<const MCSubtargetInfo> STI(
-      TheTarget->createMCSubtargetInfo(TheTriple, "", FeaturesStr));
+      TheTarget->createMCSubtargetInfo(EmitTriple, "", FeaturesStr));
   if (!STI)
     return createStringError(
         make_error_code(std::errc::not_supported),
@@ -277,7 +276,7 @@ Expected<std::unique_ptr<BinaryContext>> BinaryContext::createBinaryContext(
         Twine("BOLT-ERROR: no instruction info for target ", TripleName));
 
   std::unique_ptr<MCContext> Ctx(
-      new MCContext(TheTriple, *AsmInfo, *MRI, *STI));
+      new MCContext(EmitTriple, *AsmInfo, *MRI, *STI));
   std::unique_ptr<MCObjectFileInfo> MOFI(
       TheTarget->createMCObjectFileInfo(*Ctx, IsPIC));
   Ctx->setObjectFileInfo(MOFI.get());
@@ -300,7 +299,7 @@ Expected<std::unique_ptr<BinaryContext>> BinaryContext::createBinaryContext(
 
   int AsmPrinterVariant = AsmInfo->getAssemblerDialect();
   std::unique_ptr<MCInstPrinter> InstructionPrinter(
-      TheTarget->createMCInstPrinter(TheTriple, AsmPrinterVariant, *AsmInfo,
+      TheTarget->createMCInstPrinter(EmitTriple, AsmPrinterVariant, *AsmInfo,
                                      *MII, *MRI));
   if (!InstructionPrinter)
     return createStringError(
@@ -312,16 +311,17 @@ Expected<std::unique_ptr<BinaryContext>> BinaryContext::createBinaryContext(
       TheTarget->createMCCodeEmitter(*MII, *Ctx));
 
   auto BC = std::make_unique<BinaryContext>(
-      std::move(Ctx), std::move(DwCtx), std::make_unique<Triple>(TheTriple),
-      std::move(SSP), TheTarget, std::string(TripleName), std::move(MCE),
-      std::move(MOFI), std::move(AsmInfo), std::move(MII), std::move(STI),
+      std::move(Ctx), std::move(DwCtx), InputTriple.getObjectFormat(),
+      std::make_unique<Triple>(EmitTriple), std::move(SSP), TheTarget,
+      std::string(TripleName), std::move(MCE), std::move(MOFI),
+      std::move(AsmInfo), std::move(MII), std::move(STI),
       std::move(InstructionPrinter), std::move(MIA), nullptr, std::move(MRI),
       std::move(DisAsm), Logger);
 
   // Use large code model encoding for AArch64 (always). For X86, this is
   // updated after detecting .ltext if unset.
   // Otherwise allow the user to force it via `--large-code-model` flag.
-  if (TheTriple.getArch() == llvm::Triple::aarch64)
+  if (EmitTriple.getArch() == llvm::Triple::aarch64)
     BC->UseLargeCodeModel = true;
   else if (opts::LargeCodeModel.getNumOccurrences())
     BC->UseLargeCodeModel = opts::LargeCodeModel;

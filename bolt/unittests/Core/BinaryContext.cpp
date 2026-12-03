@@ -60,7 +60,7 @@ protected:
     // feature set for +relax, while other targets reject a non-null one.
     SubtargetFeatures Features;
     BC = cantFail(BinaryContext::createBinaryContext(
-        TheTriple, std::make_shared<orc::SymbolStringPool>(),
+        TheTriple, TheTriple, std::make_shared<orc::SymbolStringPool>(),
         ObjFile->getFileName(), TheTriple.isRISCV() ? &Features : nullptr, true,
         DWARFContext::create(*ObjFile), {llvm::outs(), llvm::errs()}));
     ASSERT_FALSE(!BC);
@@ -93,6 +93,26 @@ INSTANTIATE_TEST_SUITE_P(RISCV, BinaryContextTester,
 
 INSTANTIATE_TEST_SUITE_P(AArch64, BinaryContextTester,
                          ::testing::Values(Triple::aarch64));
+
+TEST(BinaryContextFormats, IndependentInputAndObjectFormat) {
+  LLVMInitializeAArch64TargetInfo();
+  LLVMInitializeAArch64TargetMC();
+  LLVMInitializeAArch64Disassembler();
+  const Triple Input("aarch64-apple-darwin");
+  for (auto ObjectFormat : {Triple::MachO, Triple::ELF}) {
+    Triple Emit = Input;
+    Emit.setObjectFormat(ObjectFormat);
+    auto BC = cantFail(BinaryContext::createBinaryContext(
+        Input, Emit, std::make_shared<orc::SymbolStringPool>(), "input",
+        nullptr, true, nullptr, {outs(), errs()}));
+    EXPECT_TRUE(BC->isMachO());
+    EXPECT_FALSE(BC->isELF());
+    EXPECT_EQ(BC->emitsELF(), ObjectFormat == Triple::ELF);
+    EXPECT_EQ(BC->Ctx->getTargetTriple(), Emit);
+    EXPECT_EQ(BC->getCodeSection("__test")->getBeginSymbol() != nullptr,
+              ObjectFormat == Triple::ELF);
+  }
+}
 
 TEST_P(BinaryContextTester, FlushPendingRelocCALL26) {
   if (GetParam() != Triple::aarch64)

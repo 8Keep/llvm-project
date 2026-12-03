@@ -2108,9 +2108,10 @@ namespace {
 
 std::unique_ptr<BinaryContext>
 createDwarfOnlyBC(const object::ObjectFile &File) {
+  const Triple TT = File.makeTriple();
   return cantFail(BinaryContext::createBinaryContext(
-      File.makeTriple(), std::make_shared<orc::SymbolStringPool>(),
-      File.getFileName(), nullptr, false,
+      TT, TT, std::make_shared<orc::SymbolStringPool>(), File.getFileName(),
+      nullptr, false,
       DWARFContext::create(File, DWARFContext::ProcessDebugRelocations::Ignore,
                            nullptr, "", WithColor::defaultErrorHandler,
                            WithColor::defaultWarningHandler),
