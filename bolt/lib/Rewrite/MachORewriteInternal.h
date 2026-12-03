@@ -35,6 +35,10 @@ enum : uint32_t {
   UnwindARM64ModeFrame = 0x04000000,
 };
 
+/// The bytes that the -headerpad value for a large header has for load
+/// commands that another tool adds.
+constexpr uint64_t HeaderReserve = 256;
+
 /// The address space that the segments of an image can take. The new code
 /// refers to the code and the data of the image with fields of 32 bits: the
 /// exception tables to the type information relative to themselves, the

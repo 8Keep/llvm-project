@@ -41,6 +41,7 @@
 #include "llvm/Support/ToolOutputFile.h"
 #include <map>
 #include <memory>
+#include <optional>
 
 namespace opts {
 
@@ -57,6 +58,16 @@ extern cl::opt<std::string> PrintOnlyFile;
 extern cl::opt<std::string> SaveProfile;
 // The check that the inliner makes before it does anything.
 extern bool inliningEnabled();
+
+static cl::opt<bool> MachOAllowSectionless(
+    "macho-allow-sectionless",
+    cl::desc(
+        "let the optimizer emit the new code of an arm64 Mach-O file without "
+        "a section or symbols if the load commands have no room for a section "
+        "header. llvm-strip, llvm-objcopy and other tools that rebuild a file "
+        "from its sections drop such code without a diagnostic. Without this "
+        "option BOLT stops and prints the -Wl,-headerpad value to relink with"),
+    cl::init(false), cl::cat(BoltCategory));
 
 static cl::opt<bool> MachOKeepUUID(
     "macho-keep-uuid",
@@ -143,8 +154,13 @@ MachORewriteInstance::create(object::MachOObjectFile *InputFile,
 }
 
 StringRef MachORewriteInstance::findOwnOptionOnCommandLine() {
-  if (opts::MachOKeepUUID.getNumOccurrences())
-    return opts::MachOKeepUUID.ArgStr;
+  // Every option that only this rewriter reads. The order decides which
+  // of several the caller names.
+  const cl::Option *const Options[] = {&opts::MachOAllowSectionless,
+                                       &opts::MachOKeepUUID};
+  for (const cl::Option *Option : Options)
+    if (Option->getNumOccurrences())
+      return Option->ArgStr;
   return StringRef();
 }
 
@@ -351,9 +367,7 @@ Error MachORewriteInstance::readSpecialSections() {
     BC->printSections(BC->outs());
   }
 
-  if (Error E = Unwind.read(*BC, ImageBase))
-    return createRejection(toString(std::move(E)));
-  return Error::success();
+  return readUnwindInfo();
 }
 
 Error MachORewriteInstance::adjustCommandLineOptions() {
@@ -829,9 +843,127 @@ MachORewriteInstance::planLayout(unsigned CodeSections, uint64_t Table) const {
   return *P;
 }
 
+static std::string headerPadOption(const MachOWriter::LayoutPlan &Plan) {
+  const uint64_t Pad = Plan.RequiredHeaderPad >= 2048
+                           ? Plan.RequiredHeaderPad + HeaderReserve
+                           : Plan.RequiredHeaderPad;
+  return ("-Wl,-headerpad,0x" + Twine::utohexstr(Pad)).str();
+}
+
+/// The error for new code that fits only without a section header. \p Named
+/// is the layout that has one.
+static Error rejectSectionlessCode(const MachOWriter::LayoutPlan &Named) {
+  const std::string Fix =
+      Named.SectionOrdinalsFit
+          ? "Link the input with " + headerPadOption(Named) + ", or pass"
+          : "All 255 Mach-O section ordinals are in use. Pass";
+  return createStringError(
+      errc::no_space_on_device,
+      "no room for the section header of the new code. " + Fix +
+          " --macho-allow-sectionless to emit the code without a section or "
+          "symbols; llvm-strip, llvm-objcopy and other section-based tools "
+          "drop sectionless code without a diagnostic");
+}
+
+/// Only --macho-allow-sectionless lets the optimizer emit code without a
+/// section header.
+static bool allowsSectionlessCode() { return opts::MachOAllowSectionless; }
+
+Expected<MachORewriteInstance::CodeSectionPlan>
+MachORewriteInstance::planCodeSections(uint64_t UnwindInfoSize) {
+  CodeSectionPlan Plan;
+  if (UnwindInfoSize <= UINT32_MAX)
+    Plan.UnwindInfoSize = UnwindInfoSize;
+  Expected<MachOWriter::LayoutPlan> NamedOrErr = planLayout(1);
+  if (!NamedOrErr)
+    return NamedOrErr.takeError();
+  const MachOWriter::LayoutPlan &Named = *NamedOrErr;
+  Expected<MachOWriter::LayoutPlan> BareOrErr = planLayout(0);
+  if (!BareOrErr)
+    return BareOrErr.takeError();
+  const MachOWriter::LayoutPlan &Bare = *BareOrErr;
+  const auto &Minimum = Bare;
+  const uint64_t MinCommands = MachOWriter::getSegmentCommandSize(0);
+  // A segment without a section takes no section ordinal.
+  if (!Minimum.SectionOrdinalsFit)
+    return createStringError(errc::invalid_argument,
+                             "internal error: no section ordinal for a new "
+                             "segment that has no section");
+  if (!Minimum.Fits) {
+    Expected<MachOWriter::LayoutPlan> All =
+        planLayout(1, Plan.UnwindInfoSize.value_or(0));
+    if (!All)
+      return All.takeError();
+    return createRejection(
+        "Mach-O layout",
+        createStringError(
+            errc::no_space_on_device,
+            Twine("no room for the load command of a new segment: ") +
+                Twine(Minimum.LoadCommandSpace) + " bytes are free, " +
+                Twine(MinCommands) + " are required. Link the input with " +
+                headerPadOption(*All)));
+  }
+  // The new code gets a section if the load commands have room for its
+  // header. Only --macho-allow-sectionless lets the optimizer do without
+  // one, and only if they have none: the 80 bytes of the header are not
+  // traded for more functions.
+  CodeSections = Named.Fits;
+  Plan.UnwindCapacity =
+      CodeSections ? Named.UnwindCapacity : Bare.UnwindCapacity;
+  return Plan;
+}
+
+Error MachORewriteInstance::requireCodeSection(
+    const CodeSectionPlan &Plan) const {
+  if (CodeSections || allowsSectionlessCode() ||
+      llvm::none_of(BC->getOutputBinaryFunctions(),
+                    [&](const BinaryFunction *Function) {
+                      return BC->shouldEmit(*Function);
+                    }))
+    return Error::success();
+  Expected<MachOWriter::LayoutPlan> Named =
+      planLayout(1, Plan.UnwindInfoSize.value_or(0));
+  if (!Named)
+    return Named.takeError();
+  return createRejection("Mach-O layout", rejectSectionlessCode(*Named));
+}
+
+Expected<std::optional<std::string>>
+MachORewriteInstance::getHeaderPadForAll(const CodeSectionPlan &Plan) const {
+  if (!Plan.UnwindInfoSize)
+    return std::nullopt;
+  Expected<MachOWriter::LayoutPlan> All =
+      planLayout(CodeSections, *Plan.UnwindInfoSize);
+  if (!All)
+    return All.takeError();
+  if (!All->SectionOrdinalsFit)
+    return std::nullopt;
+  return headerPadOption(*All);
+}
+
+class MachORewriteInstance::SelectOutputFunctions final
+    : public BinaryFunctionPass {
+  MachORewriteInstance &RI;
+
+public:
+  explicit SelectOutputFunctions(MachORewriteInstance &RI)
+      : BinaryFunctionPass(false), RI(RI) {}
+
+  const char *getName() const override { return "finalize-emitted-functions"; }
+
+  Error runOnFunctions(BinaryContext &BC) override {
+    Error E = RI.limitUnwindInfo();
+    // The pass manager prints the statistics of a pass before it returns the
+    // error of the pass: a rejection terminates llvm-bolt here. The pass
+    // manager checks that functions were only removed from the output.
+    return exitOnRejection(BC, std::move(E));
+  }
+};
+
 Error MachORewriteInstance::runOptimizationPasses() {
   // An error of a pass that is not fatal is printed, and the run continues.
-  return handleErrors(BinaryFunctionPassManager::runAllPasses(*BC),
+  return handleErrors(BinaryFunctionPassManager::runAllPasses(
+                          *BC, std::make_unique<SelectOutputFunctions>(*this)),
                       [&](std::unique_ptr<BOLTError> E) -> Error {
                         if (E->isFatal())
                           return Error(std::move(E));
@@ -962,6 +1094,37 @@ Error MachORewriteInstance::createNewSegments(MachOWriter::Segment &Code) {
   return Error::success();
 }
 
+Error MachORewriteInstance::chooseCodeSections(uint64_t NumEmitted,
+                                               uint64_t UnwindInfoSize) {
+  // Recheck with the actual table before committing to a section and symbols.
+  Expected<MachOWriter::LayoutPlan> NamedOrErr = planLayout(1, UnwindInfoSize);
+  if (!NamedOrErr)
+    return NamedOrErr.takeError();
+  const MachOWriter::LayoutPlan &Named = *NamedOrErr;
+  CodeSections = NewCodeEndAddress != NewSegmentAddress && Named.Fits;
+  const bool HasSymbols = CodeSections != 0;
+  // The estimate of the table has the entries of the table: the same
+  // functions in the same order. No input is known for which the table
+  // needs more room than its estimate; none has a test.
+  if (NumEmitted && !HasSymbols && !opts::MachOAllowSectionless)
+    return createStringError(
+        errc::invalid_argument,
+        "internal error: the unwind table of the new code has " +
+            Twine(UnwindInfoSize) + " bytes, and its estimate fit into " +
+            Twine(Named.UnwindCapacity));
+  if (!HasSymbols && NumEmitted) {
+    BC->outs() << "BOLT-INFO: the new code has no section or symbols. ";
+    if (Named.SectionOrdinalsFit)
+      BC->outs() << "Link the input with " << headerPadOption(Named)
+                 << " to fit a code section. ";
+    else
+      BC->outs() << "All 255 Mach-O section ordinals are in use. ";
+    BC->outs() << "Section-based strip and edit tools cannot preserve "
+                  "sectionless code\n";
+  }
+  return Error::success();
+}
+
 void MachORewriteInstance::addCodeSections(MachOWriter::Segment &Code) const {
   if (!CodeSections)
     return;
@@ -980,43 +1143,30 @@ Error MachORewriteInstance::finalizeLinkedCode() {
   uint64_t NumEmitted = 0;
   for (const BinaryFunction *Function : BC->getAllBinaryFunctions())
     NumEmitted += Function->isEmitted();
-  if (NumEmitted == 0) {
-    Expected<MachOWriter::LayoutPlan> Minimum = planLayout(0, 0);
-    if (!Minimum)
-      return Minimum.takeError();
-    if (!Minimum->Fits)
-      return createRejection(
-          "Mach-O layout",
-          createStringError(errc::no_space_on_device,
-                            Twine("no room for the load command of a new "
-                                  "segment: ") +
-                                Twine(Minimum->LoadCommandSpace) +
-                                " bytes are free, " +
-                                Twine(MachOWriter::getSegmentCommandSize(0)) +
-                                " are required"));
+  if (NumEmitted == 0)
     BC->errs() << "BOLT-WARNING: no functions were emitted: the output runs "
                   "the code of the input\n";
-  }
 
   MachOWriter::Segment Code;
   if (Error E = createNewSegments(Code))
     return E;
 
-  uint64_t NumRedirected = 0;
-  if (NumEmitted) {
-    auto Table = Unwind.buildLinkedUnwindInfo();
+  std::string BaseTable;
+  if (NumEmitted && Unwind.hasInputTable()) {
+    Expected<std::string> Table = Unwind.buildLinkedUnwindInfo();
     if (!Table)
       return Table.takeError();
-    auto Named = planLayout(1, Table->size());
-    if (!Named)
-      return Named.takeError();
-    if (!Named->Fits || !Named->SectionOrdinalsFit)
-      return createRejection(
-          "no room for the new code, its section or the compact unwind table");
-    CodeSections = 1;
+    BaseTable = std::move(*Table);
+  }
+  if (Error E = chooseCodeSections(NumEmitted, BaseTable.size()))
+    return E;
+
+  uint64_t NumRedirected = 0;
+  if (NumEmitted) {
     if (Error E = redirectEntries(NumRedirected))
       return E;
-    Writer->setUnwindInfo(std::move(*Table));
+    if (!BaseTable.empty())
+      Writer->setUnwindInfo(std::move(BaseTable));
     addCodeSections(Code);
     NewSegments.push_back(std::move(Code));
   }

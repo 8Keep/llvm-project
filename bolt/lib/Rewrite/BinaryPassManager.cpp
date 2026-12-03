@@ -45,6 +45,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/Timer.h"
 #include "llvm/Support/raw_ostream.h"
+#include <algorithm>
 #include <memory>
 #include <numeric>
 
@@ -369,7 +370,64 @@ Error BinaryFunctionPassManager::runPasses() {
   return Error::success();
 }
 
-Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
+namespace {
+/// A pass that runs the pass that a rewriter passes to runAllPasses() for the
+/// point after the final assignment of sections, and that checks what is
+/// allowed at that point. The pass may remove functions from the output. It
+/// must not add a function, change the order of the others or the number of
+/// their instructions, not counting pseudo instructions: branch relaxation,
+/// which runs after it, depends on the functions of the output and on their
+/// sizes. The check runs when the pass has returned without an error. What it
+/// finds is a defect of the pass, not a property of the input.
+class OutputSelection final : public BinaryFunctionPass {
+  std::unique_ptr<BinaryFunctionPass> Pass;
+
+public:
+  explicit OutputSelection(std::unique_ptr<BinaryFunctionPass> Pass)
+      : BinaryFunctionPass(Pass->printPass()), Pass(std::move(Pass)) {}
+
+  const char *getName() const override { return Pass->getName(); }
+
+  bool shouldPrint(const BinaryFunction &BF) const override {
+    return Pass->shouldPrint(BF);
+  }
+
+  Error runOnFunctions(BinaryContext &BC) override {
+    const BinaryFunctionListType Before = BC.getOutputBinaryFunctions();
+    std::vector<unsigned> NumInstructions;
+    NumInstructions.reserve(Before.size());
+    for (const BinaryFunction *Function : Before)
+      NumInstructions.push_back(Function->getNumNonPseudos());
+
+    Error E = Pass->runOnFunctions(BC);
+    // The pass manager checks after the run whether to print the functions.
+    PrintPass = Pass->printPass();
+    if (E)
+      return E;
+
+    auto Next = Before.begin();
+    for (const BinaryFunction *Function : BC.getOutputBinaryFunctions()) {
+      Next = std::find(Next, Before.end(), Function);
+      if (Next == Before.end())
+        return createFatalBOLTError(
+            Twine("BOLT-ERROR: internal error: the pass ") + getName() +
+            " added the function " + Function->getPrintName() +
+            " to the output or changed the order of the output\n");
+      if (Function->getNumNonPseudos() !=
+          NumInstructions[Next - Before.begin()])
+        return createFatalBOLTError(
+            Twine("BOLT-ERROR: internal error: the pass ") + getName() +
+            " changed the number of non-pseudo instructions of the function " +
+            Function->getPrintName() + "\n");
+      ++Next;
+    }
+    return Error::success();
+  }
+};
+} // namespace
+
+Error BinaryFunctionPassManager::runAllPasses(
+    BinaryContext &BC, std::unique_ptr<BinaryFunctionPass> SelectOutput) {
   BinaryFunctionPassManager Manager(BC);
 
   if (BC.isAArch64())
@@ -542,6 +600,13 @@ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
 
   // Assign each function an output section.
   Manager.registerPass(std::make_unique<AssignSections>());
+
+  // The point for the pass of a rewriter that knows only now which functions
+  // the output has room for. Without such a pass none is registered, so the
+  // later passes keep their numbers.
+  if (SelectOutput)
+    Manager.registerPass(
+        std::make_unique<OutputSelection>(std::move(SelectOutput)));
 
   if (BC.isAArch64()) {
     Manager.registerPass(

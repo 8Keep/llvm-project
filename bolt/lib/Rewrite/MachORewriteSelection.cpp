@@ -56,6 +56,14 @@ void MachORewriteInstance::skipFunction(BinaryFunction &Function,
   Unwind.forgetFunction(Function);
 }
 
+void MachORewriteInstance::removeSkippedFromOutput() {
+  BinaryFunctionListType OutputFunctions = BC->getOutputBinaryFunctions();
+  llvm::erase_if(OutputFunctions, [&](const BinaryFunction *Function) {
+    return !BC->shouldEmit(*Function);
+  });
+  BC->updateOutputBinaryFunctions(std::move(OutputFunctions));
+}
+
 Error MachORewriteInstance::collectCodeReferences() {
   auto isCode = [&](uint64_t Address) {
     ErrorOr<BinarySection &> Section = BC->getSectionForAddress(Address);

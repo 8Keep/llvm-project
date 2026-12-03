@@ -33,6 +33,28 @@
 # RUN: FileCheck %s --check-prefix=READER --implicit-check-not=BOLT- < %t.stderr
 # RUN: FileCheck %s --check-prefixes=START,PROFILE,END < %t.log
 
+## No room for the load command of the new segment. BOLT finds it in the pass
+## that fixes which functions are emitted, after the passes that print what
+## they found about the profile.
+# RUN: %macho_lld_nopad -headerpad 0 %t.o -o %t.nopad
+# RUN: not %macho_bolt %t.nopad -o %t.out > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,PASSES --implicit-check-not=BOLT-ERROR < %t.stdout
+# RUN: FileCheck %s --check-prefixes=NOPAD,END --implicit-check-not=BOLT-INFO < %t.stderr
+# RUN: not %macho_bolt %t.nopad -o %t.out --log-file=%t.log > %t.stdout 2> %t.stderr
+# RUN: count 0 < %t.stdout
+# RUN: FileCheck %s --allow-empty --check-prefix=TERMINAL < %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,PASSES,NOPAD,END < %t.log
+
+## Room for the load command, but not for the header of a section.
+# RUN: %macho_lld_nopad -headerpad 0x60 %t.o -o %t.tight
+# RUN: not %macho_bolt %t.tight -o %t.out > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,PASSES --implicit-check-not=BOLT-ERROR < %t.stdout
+# RUN: FileCheck %s --check-prefixes=TIGHT,END --implicit-check-not=BOLT-INFO < %t.stderr
+# RUN: not %macho_bolt %t.tight -o %t.out --log-file=%t.log > %t.stdout 2> %t.stderr
+# RUN: count 0 < %t.stdout
+# RUN: FileCheck %s --allow-empty --check-prefix=TERMINAL < %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,PASSES,TIGHT,END < %t.log
+
 ## An option that is not supported for a Mach-O file. BOLT rejects it when
 ## it reads the options.
 # RUN: not %macho_bolt %t.exe -o %t.out --inline-memcpy > %t.stdout 2> %t.stderr
@@ -108,6 +130,8 @@
 # RESERVED: {{^}}BOLT-ERROR: the input defines the symbol __BOLT_reserved. Names that start with __BOLT_ are reserved
 # READER:   expected decimal number
 # PROFILE:  {{^}}BOLT-ERROR: 'cannot pre-process profile':
+# NOPAD:    {{^}}BOLT-ERROR: 'Mach-O layout': no room for the load command of a new segment: {{[0-9]+}} bytes are free, 72 are required. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}}.
+# TIGHT:    {{^}}BOLT-ERROR: 'Mach-O layout': no room for the section header of the new code. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}}, or pass --macho-allow-sectionless
 # OPTION:   {{^}}BOLT-ERROR: -[[OPTION]] is not supported for Mach-O files
 # REG-REASSIGN: {{^}}BOLT-ERROR: reg-reassign is specific to X86
 # THREE-WAY:    {{^}}BOLT-ERROR: three way branch is supported only on X86

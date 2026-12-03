@@ -17,7 +17,7 @@
 # RUN: %macho_lld_nopad %t.computed.o -headerpad 0x20 -o %t.tight
 # RUN: not %macho_bolt %t.tight -o /dev/null 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=NOTHING
-# NOTHING: {{^}}BOLT-ERROR: 'Mach-O layout': no room for the load command of a new segment: {{[0-9]+}} bytes are free, 72 are required.{{$}}
+# NOTHING: {{^}}BOLT-ERROR: 'Mach-O layout': no room for the load command of a new segment: {{[0-9]+}} bytes are free, 72 are required. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}}.{{$}}
 
   .text
   .globl _main

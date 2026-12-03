@@ -1,4 +1,6 @@
-## Check the pass numbers in the names of the AArch64 ELF graph dumps.
+## Check that the slot for a pass of a rewriter after the final assignment of
+## sections takes no pass number for an ELF input. The names of the dump files
+## show the numbers of the passes on either side of the slot.
 # RUN: llvm-mc -triple=aarch64 -filetype=obj %s -o %t.o
 # RUN: ld.lld --emit-relocs %t.o -o %t.exe
 # RUN: rm -rf %t.dir && mkdir %t.dir
