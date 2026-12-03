@@ -15,10 +15,17 @@
 #include "bolt/Core/JumpTable.h"
 #include "bolt/Core/Linker.h"
 #include "bolt/Utils/CommandLineOpts.h"
+#include "llvm/BinaryFormat/ELF.h"
+#include "llvm/BinaryFormat/MachO.h"
 #include "llvm/MC/MCStreamer.h"
+#include "llvm/Object/Archive.h"
+#include "llvm/Object/ELFObjectFile.h"
+#include "llvm/Object/MachO.h"
+#include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Errc.h"
+#include "llvm/Support/MemoryBuffer.h"
 
 using namespace llvm;
 using namespace bolt;
@@ -52,6 +59,69 @@ StringRef InstrumentationRuntimeLibrary::getRuntimeFileName() const {
                  opts::RuntimeInstrumentationLib.getNumOccurrences()
              ? StringRef(opts::RuntimeInstrumentationLib)
              : StringRef(ABI.ArchiveName);
+}
+
+/// Return true if \p Section has instructions and is loaded. A section of
+/// an ELF file can have instructions and not be loaded; a section of a
+/// Mach-O file can have instructions and data.
+static bool isLoadedCode(const object::SectionRef &Section) {
+  const object::ObjectFile *File = Section.getObject();
+  if (File->isELF())
+    return Section.isText() &&
+           (object::ELFSectionRef(Section).getFlags() & ELF::SHF_ALLOC) != 0;
+  if (const auto *MachO = dyn_cast<object::MachOObjectFile>(File)) {
+    const DataRefImpl Ref = Section.getRawDataRefImpl();
+    const uint32_t Flags = MachO->is64Bit() ? MachO->getSection64(Ref).flags
+                                            : MachO->getSection(Ref).flags;
+    return (Flags & (MachO::S_ATTR_PURE_INSTRUCTIONS |
+                     MachO::S_ATTR_SOME_INSTRUCTIONS)) != 0;
+  }
+  return Section.isText();
+}
+
+/// Return the size of the code sections of \p Object, each with the padding
+/// of its alignment, or the size of the file if it is not an object file.
+static uint64_t getSizeOfCodeSections(MemoryBufferRef Object) {
+  Expected<std::unique_ptr<object::ObjectFile>> File =
+      object::ObjectFile::createObjectFile(Object);
+  if (!File) {
+    consumeError(File.takeError());
+    return Object.getBufferSize();
+  }
+  uint64_t Size = 0;
+  for (const object::SectionRef &Section : (*File)->sections())
+    if (isLoadedCode(Section))
+      Size += Section.getSize() + Section.getAlignment().value();
+  return Size;
+}
+
+uint64_t
+InstrumentationRuntimeLibrary::getRuntimeSizeBound(StringRef ToolPath) const {
+  const std::string Path = findLibPath(ToolPath, getRuntimeFileName());
+  if (Path.empty())
+    return 0;
+  ErrorOr<std::unique_ptr<MemoryBuffer>> Buffer = MemoryBuffer::getFile(
+      Path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+  if (!Buffer)
+    return 0;
+  Expected<std::unique_ptr<object::Archive>> Archive =
+      object::Archive::create((*Buffer)->getMemBufferRef());
+  if (!Archive) {
+    consumeError(Archive.takeError());
+    return getSizeOfCodeSections((*Buffer)->getMemBufferRef());
+  }
+  // A member of a thin archive is a file of its own.
+  uint64_t Size = 0;
+  Error Err = Error::success();
+  for (const object::Archive::Child &Member : (*Archive)->children(Err)) {
+    Expected<MemoryBufferRef> Object = Member.getMemoryBufferRef();
+    if (Object)
+      Size += getSizeOfCodeSections(*Object);
+    else
+      consumeError(Object.takeError());
+  }
+  consumeError(std::move(Err));
+  return Size;
 }
 
 Error InstrumentationRuntimeLibrary::adjustCommandLineOptions(

@@ -30,6 +30,10 @@
 # RUN: %clang %macho_cflags -c %t.nofunc.s -o %t.nofunc.o
 # RUN: %macho_lld_nopad -headerpad 0x1000 %t.nofunc.o -o %t.nofunc
 # RUN: %if bolt-runtime-darwin-arm64 %{ not %macho_bolt %t.nofunc -instrument -o %t.out 2>&1 | FileCheck %s --check-prefix=NOFUNC %}
+## The same image without room for the two segment commands. Room would not
+## help, and the message names none.
+# RUN: %macho_lld_nopad -headerpad 0x20 %t.nofunc.o -o %t.nofunc.tight
+# RUN: %if bolt-runtime-darwin-arm64 %{ not %macho_bolt %t.nofunc.tight -instrument -o %t.out 2>&1 | FileCheck %s --check-prefix=NOFUNC --implicit-check-not=headerpad %}
 ## A plain copy of an eligible function can still have no unwind section.
 ## Startup code cannot: there is no section in which to record its frame.
 # RUN: %macho_bolt %t.none --macho-no-unwind-functions=all -o %t.opt | FileCheck %s --check-prefix=PLAIN

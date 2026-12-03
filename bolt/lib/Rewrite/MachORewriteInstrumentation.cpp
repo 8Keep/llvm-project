@@ -29,6 +29,22 @@
 #include "llvm/Support/Errc.h"
 #include "llvm/Support/MemoryBuffer.h"
 
+namespace opts {
+
+using namespace llvm;
+
+cl::opt<bool> MachOInstrumentPartial(
+    "macho-instrument-partial",
+    cl::desc(
+        "instrument an arm64 Mach-O file although the file has no room for "
+        "the new code of all functions or for the redirection of all their "
+        "entries: execution of the other functions, and of original code "
+        "that is entered through the other entries, is not counted. Without "
+        "this option BOLT stops and says how to link the input for that room"),
+    cl::init(false), cl::cat(BoltInstrCategory));
+
+} // namespace opts
+
 namespace llvm {
 namespace bolt {
 
@@ -41,6 +57,10 @@ void MachORewriteInstance::setInstrumentationRuntime() {
 }
 
 Error MachORewriteInstance::planInstrumentation() {
+  if (opts::MachOInstrumentPartial && !opts::Instrument)
+    return createStringError(
+        errc::invalid_argument,
+        "--macho-instrument-partial requires --instrument");
   if (opts::MachOAllowSectionless && opts::Instrument)
     return createStringError(
         errc::invalid_argument,

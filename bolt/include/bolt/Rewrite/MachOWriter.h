@@ -146,6 +146,9 @@ public:
     /// False if the image would have more than 255 sections, the most that
     /// a symbol can name. More room for load commands does not help then.
     bool SectionOrdinalsFit = true;
+    /// True if the unwind table has to stay at its address: room after the load
+    /// commands cannot hold a larger one.
+    bool KeepsUnwindAddress = false;
   };
 
   /// Determine whether write() has room for \p Request. Nothing is changed or

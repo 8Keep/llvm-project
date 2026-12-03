@@ -107,6 +107,12 @@ public:
   build(ArrayRef<CompactUnwindEntry> Entries, uint64_t EndAddress,
         uint64_t ImageBase, PageChoice Pages = PageChoice::MostEntries);
 
+  /// Return an upper bound of the size of the table that build() makes for
+  /// \p NumEntries entries, of which \p NumExceptionTables have an
+  /// exception table, whatever their encodings and addresses are and
+  /// however the pages are chosen.
+  static uint64_t getMaxSize(uint64_t NumEntries, uint64_t NumExceptionTables);
+
   /// Return true if \p Encoding directs the unwinder to use DWARF CFI from
   /// __eh_frame for the range.
   static bool isDwarfEncoding(uint32_t Encoding, bool IsAArch64);

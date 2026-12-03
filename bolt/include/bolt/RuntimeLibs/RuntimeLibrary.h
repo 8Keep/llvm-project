@@ -72,6 +72,10 @@ protected:
   /// in the install libdir or runtime libdir.
   static std::string getLibPath(StringRef ToolPath, StringRef LibFileName);
 
+  /// Return the path that getLibPath() returns, or an empty string where
+  /// getLibPath() terminates llvm-bolt because it finds no file.
+  static std::string findLibPath(StringRef ToolPath, StringRef LibFileName);
+
   /// Load a static runtime library specified by \p LibPath.
   static void loadLibrary(StringRef LibPath, BOLTLinker &Linker,
                           BOLTLinker::SectionsMapper MapSections);

@@ -9,9 +9,24 @@
 # RUN:   | FileCheck %s
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.exe && %t.bolt %}
 
-# CHECK: BOLT-INFO: the unwind table has room for the new code of [[#MOVED:]] out of 8001 functions that have unwind information. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} for a table that describes all of them
+# CHECK: BOLT-INFO: the unwind table has room for the new code of [[#MOVED:]] out of 8001 functions that have unwind information. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions
 # CHECK: BOLT-INFO: [[#MOVED]] out of 8001 functions
 # CHECK: BOLT-INFO:   [[#8001-MOVED]] functions ({{.*}}% of the code) are skipped: no room in the unwind table
+
+## Instrumentation creates descriptors before the final pass budgets unwind.
+## A strict subset must link and be reachable even though other descriptors
+## refer to functions that the final pass leaves at their input addresses.
+## Such a run has to be requested.
+# RUN: %if bolt-runtime-darwin-arm64 %{ %macho_bolt %t.exe -instrument --macho-instrument-partial --macho-reuse-unwind-entries=0 -o %t.instr | FileCheck %s --check-prefix=INSTR %}
+# INSTR: Number of function descriptors: 8001
+# INSTR: the unwind table has room for the new code of [[#FIT:]] out of 8001 functions that have unwind information.
+# INSTR: [[#8001-FIT]] functions ({{.*}}) are skipped: no room in the unwind table
+# INSTR: entry redirects: [[#FIT]] direct, 0 via branch islands, 0 not redirected
+# RUN: %if bolt-runtime-darwin-arm64 %{ llvm-objdump --macho --private-headers %t.instr > %t.headers && llvm-objdump --macho --unwind-info %t.instr >> %t.headers && FileCheck %s --check-prefix=STARTUP < %t.headers %}
+# STARTUP: entryoff [[#ENTRY:]]
+# STARTUP: function offset=0x[[#%.8x,ENTRY]], encoding{{(\[[0-9]+\])?}}=0x02000000
+# STARTUP-NEXT: {{.*}}function offset=0x[[#%.8x,ENTRY+4]], encoding{{(\[[0-9]+\])?}}=0x02006000
+# STARTUP-NEXT: {{.*}}encoding{{(\[[0-9]+\])?}}=0x04000000
 
 ## The table has room for all functions if it leaves out the entries of the
 ## code of the input that no longer runs: every function is emitted

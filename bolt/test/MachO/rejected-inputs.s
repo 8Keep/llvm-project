@@ -55,6 +55,20 @@
 # RUN: FileCheck %s --allow-empty --check-prefix=TERMINAL < %t.stderr
 # RUN: FileCheck %s --check-prefixes=START,PASSES,TIGHT,END < %t.log
 
+## A pointer in the data to the start of the unwind table: the table cannot
+## be replaced. BOLT finds it in the pass that fixes which functions are
+## emitted, when it looks for room for the table of the new code. The line
+## of the error starts a line of its own.
+# RUN: %clang %macho_cflags -c %s -o %t.table.o -Wa,--defsym,TABLE=1
+# RUN: %macho_lld %t.table.o -o %t.table
+# RUN: not %macho_bolt %t.table -o %t.out > %t.stdout 2> %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,PASSES --implicit-check-not=BOLT-ERROR < %t.stdout
+# RUN: FileCheck %s --check-prefixes=TABLE,END --implicit-check-not=BOLT-INFO < %t.stderr
+# RUN: not %macho_bolt %t.table -o %t.out --log-file=%t.log > %t.stdout 2> %t.stderr
+# RUN: count 0 < %t.stdout
+# RUN: FileCheck %s --allow-empty --check-prefix=TERMINAL < %t.stderr
+# RUN: FileCheck %s --check-prefixes=START,PASSES,TABLE,END < %t.log
+
 ## An option that is not supported for a Mach-O file. BOLT rejects it when
 ## it reads the options.
 # RUN: not %macho_bolt %t.exe -o %t.out --inline-memcpy > %t.stdout 2> %t.stderr
@@ -139,8 +153,9 @@
 # RESERVED: {{^}}BOLT-ERROR: the input defines the symbol __BOLT_reserved. Names that start with __BOLT_ are reserved
 # READER:   expected decimal number
 # PROFILE:  {{^}}BOLT-ERROR: 'cannot pre-process profile':
-# NOPAD:    {{^}}BOLT-ERROR: 'Mach-O layout': no room for the load command of a new segment: {{[0-9]+}} bytes are free, 72 are required. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}}.
-# TIGHT:    {{^}}BOLT-ERROR: 'Mach-O layout': no room for the section header of the new code. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}}, or pass --macho-allow-sectionless
+# NOPAD:    {{^}}BOLT-ERROR: 'Mach-O layout': no room for the load command of a new segment: {{[0-9]+}} bytes are free, 72 are required. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions.{{$}}
+# TIGHT:    {{^}}BOLT-ERROR: 'Mach-O layout': no room for the section header of the new code. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions, or pass --macho-allow-sectionless
+# TABLE:    {{^}}BOLT-ERROR: 'cannot plan Mach-O layout': Mach-O writer: cannot replace referenced or patched original __unwind_info.
 # OPTION:   {{^}}BOLT-ERROR: -[[OPTION]] is not supported for Mach-O files
 # REG-REASSIGN: {{^}}BOLT-ERROR: reg-reassign is specific to X86
 # THREE-WAY:    {{^}}BOLT-ERROR: three way branch is supported only on X86
@@ -169,4 +184,9 @@ __BOLT_reserved:
   .cfi_startproc
   ret
   .cfi_endproc
+.endif
+.ifdef TABLE
+  .section __DATA,__data
+  .p2align 3
+  .quad section$start$__TEXT$__unwind_info
 .endif

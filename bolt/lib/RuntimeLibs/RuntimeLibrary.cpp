@@ -94,6 +94,22 @@ std::string RuntimeLibrary::getLibPath(StringRef ToolPath,
   exit(1);
 }
 
+std::string RuntimeLibrary::findLibPath(StringRef ToolPath,
+                                        StringRef LibFileName) {
+  if (llvm::sys::fs::exists(LibFileName))
+    return std::string(LibFileName);
+  SmallString<128> LibPath = getLibPathNextToTool(ToolPath, LibFileName);
+  if (llvm::sys::fs::exists(LibPath))
+    return std::string(LibPath);
+  if (llvm::sys::fs::is_symlink_file(ToolPath)) {
+    SmallString<256> RealPath;
+    llvm::sys::fs::real_path(ToolPath, RealPath);
+    if (llvm::ErrorOr<std::string> P = llvm::sys::findProgramByName(RealPath))
+      return findLibPath(*P, LibFileName);
+  }
+  return std::string();
+}
+
 void RuntimeLibrary::loadLibrary(StringRef LibPath, BOLTLinker &Linker,
                                  BOLTLinker::SectionsMapper MapSections) {
   ErrorOr<std::unique_ptr<MemoryBuffer>> MaybeBuf =

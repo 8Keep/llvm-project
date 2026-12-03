@@ -2025,6 +2025,9 @@ TEST(MachOWriter, UnwindReferenceAtDataEnd) {
     }
     auto W = MachOWriter::create((*In)->object());
     ASSERT_THAT_EXPECTED(W, Succeeded());
+    // The plan says that room after the load commands cannot hold a larger
+    // table.
+    EXPECT_EQ(plan(**W).KeepsUnwindAddress, Case == "raw pointer");
     if (Case == "raw pointer") {
       // The same address must still denote a live table. A bigger table may
       // not use the header, even when paired with a branch island request.

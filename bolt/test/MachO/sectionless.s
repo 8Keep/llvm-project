@@ -21,10 +21,11 @@
 # RUN: cmp %t.tight %t.saved
 # RUN: echo earlier | cmp - %t.out
 # RUN: %{no-tmp} %t.out
-# REJECT: BOLT-ERROR: 'Mach-O layout': no room for the section header of the new code. Link the input with -Wl,-headerpad,0xa0, or pass --macho-allow-sectionless to emit the code without a section or symbols; llvm-strip, llvm-objcopy and other section-based tools drop sectionless code without a diagnostic.
+# REJECT: BOLT-ERROR: 'Mach-O layout': no room for the section header of the new code. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions, or pass --macho-allow-sectionless to emit the code without a section or symbols; llvm-strip, llvm-objcopy and other section-based tools drop sectionless code without a diagnostic.
 
 ## The pad that the error names is enough for all the new code.
-# RUN: %{link} -headerpad 0xa0 -o %t.fit
+# RUN: %python %S/Inputs/headerpad-value.py %t.log > %t.pad
+# RUN: %{link} -headerpad %{readfile:%t.pad} -o %t.fit
 # RUN: %{bolt} %t.fit -o %t.fit.out | FileCheck %s --check-prefix=NAMED --implicit-check-not='no section or symbols' --implicit-check-not='are skipped'
 # RUN: llvm-objdump --macho --private-headers %t.fit.out | FileCheck %s --check-prefix=NAMED-HEADERS
 # RUN: llvm-nm %t.fit.out | FileCheck %s --check-prefix=NAMED-SYMBOLS
@@ -45,7 +46,7 @@
 # RUN: llvm-objdump --macho --private-headers %t.bare | FileCheck %s --check-prefix=BARE-HEADERS
 # RUN: llvm-nm %t.bare | FileCheck %s --check-prefix=BARE-SYMBOLS --implicit-check-not='s _main'
 # RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.bare %}
-# BARE: BOLT-INFO: the new code has no section or symbols. Link the input with -Wl,-headerpad,0xa0 to fit a code section. Section-based strip and edit tools cannot preserve sectionless code{{$}}
+# BARE: BOLT-INFO: the new code has no section or symbols. Link the input with -Wl,-headerpad,0x{{[0-9a-f]+}} to make room for all functions. Section-based strip and edit tools cannot preserve sectionless code{{$}}
 # BARE: entry redirects: 3 direct, 0 via branch islands, 0 not redirected
 # BARE-HEADERS:      segname __BOLT
 # BARE-HEADERS:      nsects 0
