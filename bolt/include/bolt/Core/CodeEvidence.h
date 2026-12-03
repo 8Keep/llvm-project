@@ -59,6 +59,31 @@ public:
     return SystemImports.count(Address);
   }
 
+  /// A range of addresses that the file describes, for example with an entry
+  /// of an unwind table. It ends where the next range starts.
+  struct Range {
+    uint64_t Address;
+    /// The file says that the bytes of the range are instructions.
+    bool IsCode;
+    /// The file says that a function starts where the range starts.
+    bool IsFunctionStart;
+  };
+
+  /// Record the ranges that the file describes, in address order, and the
+  /// address at which the last one ends.
+  void setRanges(std::vector<Range> Ranges, uint64_t EndAddress);
+
+  /// Return true if the file says that the bytes at \p Address are
+  /// instructions.
+  bool isKnownCode(uint64_t Address) const;
+
+  /// Return true if the file says that the code at the two addresses belongs to
+  /// different functions, whatever the symbols say: a function starts after the
+  /// lower address and not after the higher one, or the higher address is after
+  /// everything that the file describes and the lower one is in code that it
+  /// describes.
+  bool areInDifferentFunctions(uint64_t From, uint64_t To) const;
+
   /// Record the ranges of addresses in code sections that the file marks as
   /// data. The ranges must be sorted by address and have non-decreasing end
   /// addresses (e.g. disjoint ranges, as emitted by Mach-O linkers), which
@@ -99,8 +124,13 @@ public:
   }
 
 private:
+  /// Return the range that \p Address is in, if there is one.
+  const Range *getRangeFor(uint64_t Address) const;
+
   DenseSet<uint64_t> ImportStubs;
   DenseSet<uint64_t> SystemImports;
+  std::vector<Range> Ranges;
+  uint64_t RangesEndAddress{0};
   std::vector<std::pair<uint64_t, uint64_t>> DataInCode;
   DenseSet<uint64_t> PointersIntoCode;
   DenseSet<uint64_t> PointersToCodeEnds;

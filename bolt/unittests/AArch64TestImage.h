@@ -102,6 +102,11 @@ inline uint32_t ldrIndexed(unsigned Rt, unsigned Rn, unsigned Rm) {
 inline uint32_t ldrbIndexed(unsigned Rt, unsigned Rn, unsigned Rm) {
   return 0x38606800 | (Rm << 16) | (Rn << 5) | Rt;
 }
+/// add Rd, Rn, Rm, lsl #Shift (64 bits).
+inline uint32_t addShifted(unsigned Rd, unsigned Rn, unsigned Rm,
+                           unsigned Shift) {
+  return 0x8b000000 | (Rm << 16) | (Shift << 10) | (Rn << 5) | Rd;
+}
 /// The field of a PC-relative load.
 inline uint32_t literalField(uint64_t From, uint64_t To) {
   return (((To - From) >> 2) & 0x7ffff) << 5;
@@ -156,6 +161,12 @@ inline uint32_t ldxr(unsigned Rt, unsigned Rn) {
 inline uint32_t ld1(unsigned Vt, unsigned Rn) {
   return 0x4c407000 | (Rn << 5) | Vt;
 }
+/// cmp Rn, #Imm (64 bits).
+inline uint32_t cmpImm(unsigned Rn, unsigned Imm) {
+  return 0xf100001f | (Imm << 10) | (Rn << 5);
+}
+/// The condition "unsigned higher" of bcond().
+constexpr unsigned CondHI = 8;
 } // namespace a64
 
 class AArch64TestImage {

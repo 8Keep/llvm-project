@@ -12,6 +12,7 @@ add_bolt_unittest(PassTests
   FarStubSafety.cpp
   Instrumentation.cpp
   InstructionRuns.cpp
+  JumpTableBoundsAnalysis.cpp
   LivenessAnalysis.cpp
   LoadsFromCode.cpp
   LongJmp.cpp

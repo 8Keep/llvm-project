@@ -256,6 +256,9 @@ TEST(AArch64RawCodeHandlerTest, IndirectKinds) {
 TEST(AArch64RawCodeHandlerTest, ExceptionAndSystemKinds) {
   EXPECT_EQ(kind(Svc), InstKind::SystemCall);
   EXPECT_EQ(kind(0xd4000001), InstKind::SystemCall);
+  // hvc #0 and smc #0x10.
+  EXPECT_EQ(kind(0xd4000002), InstKind::HypervisorCall);
+  EXPECT_EQ(kind(0xd4000203), InstKind::HypervisorCall);
   EXPECT_EQ(kind(Brk1), InstKind::Trap);
   EXPECT_EQ(kind(0xd4200000), InstKind::Trap);
   EXPECT_EQ(kind(0xd43e0020), InstKind::Trap);
@@ -273,6 +276,13 @@ TEST(AArch64RawCodeHandlerTest, ExceptionAndSystemKinds) {
   EXPECT_EQ(kind(Nop), InstKind::NoOp);
   // yield, paciasp, bti c and pacia1716 are hints, not no-ops.
   for (uint32_t Word : {0xd503203fu, 0xd503233fu, 0xd503245fu, 0xd503211fu})
+    EXPECT_EQ(kind(Word), InstKind::Other) << Word;
+
+  // sysl x4, #3, c1, c2, #1, and the lowest and highest words of sysl.
+  for (uint32_t Word : {0xd52b1224u, 0xd5280000u, 0xd52fffffu})
+    EXPECT_EQ(kind(Word), InstKind::SystemResult) << Word;
+  // sys, msr and mrs.
+  for (uint32_t Word : {0xd5087620u, 0xd51bd040u, 0xd53bd040u, 0xd5300000u})
     EXPECT_EQ(kind(Word), InstKind::Other) << Word;
 
   // add x0, x0, x1, mov x0, x1, mov x0, #0 and ldr x0, [x1]. Words that

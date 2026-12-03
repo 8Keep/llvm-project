@@ -39,6 +39,61 @@ TEST(CodeEvidence, ImportStubs) {
   EXPECT_FALSE(Evidence.isSystemImport(0x1010));
 }
 
+TEST(CodeEvidence, Ranges) {
+  CodeEvidence Evidence;
+  // Nothing is known about an input whose rewriter records nothing.
+  EXPECT_FALSE(Evidence.isKnownCode(0x1000));
+  EXPECT_FALSE(Evidence.areInDifferentFunctions(0x1000, 0x2000));
+
+  // Two functions, bytes that the file does not describe as code, and a
+  // third function. The description ends at 0x1400.
+  Evidence.setRanges({{0x1000, true, true},
+                      {0x1100, true, true},
+                      {0x1200, false, false},
+                      {0x1300, true, true}},
+                     0x1400);
+  EXPECT_FALSE(Evidence.isKnownCode(0xfff));
+  EXPECT_TRUE(Evidence.isKnownCode(0x1000));
+  EXPECT_TRUE(Evidence.isKnownCode(0x10ff));
+  EXPECT_TRUE(Evidence.isKnownCode(0x1100));
+  EXPECT_FALSE(Evidence.isKnownCode(0x1200));
+  EXPECT_FALSE(Evidence.isKnownCode(0x12ff));
+  EXPECT_TRUE(Evidence.isKnownCode(0x1300));
+  EXPECT_TRUE(Evidence.isKnownCode(0x13ff));
+  EXPECT_FALSE(Evidence.isKnownCode(0x1400));
+  EXPECT_FALSE(Evidence.isKnownCode(0x2000));
+
+  // A function starts after the lower address and not after the higher
+  // one.
+  EXPECT_FALSE(Evidence.areInDifferentFunctions(0x1000, 0x10ff));
+  EXPECT_TRUE(Evidence.areInDifferentFunctions(0x1000, 0x1100));
+  EXPECT_TRUE(Evidence.areInDifferentFunctions(0x1100, 0x1000));
+  EXPECT_TRUE(Evidence.areInDifferentFunctions(0x10ff, 0x1100));
+  EXPECT_FALSE(Evidence.areInDifferentFunctions(0x1100, 0x1100));
+  EXPECT_TRUE(Evidence.areInDifferentFunctions(0x1000, 0x13ff));
+  EXPECT_TRUE(Evidence.areInDifferentFunctions(0x800, 0x1000));
+  EXPECT_FALSE(Evidence.areInDifferentFunctions(0x800, 0xfff));
+  // The start of bytes that are not described as code is not the start of
+  // a function.
+  EXPECT_FALSE(Evidence.areInDifferentFunctions(0x1100, 0x1250));
+  EXPECT_FALSE(Evidence.areInDifferentFunctions(0x1200, 0x12ff));
+  EXPECT_TRUE(Evidence.areInDifferentFunctions(0x1100, 0x1300));
+  EXPECT_TRUE(Evidence.areInDifferentFunctions(0x1250, 0x1500));
+  // What follows the description is not a part of the code that it
+  // describes.
+  EXPECT_FALSE(Evidence.areInDifferentFunctions(0x1300, 0x13ff));
+  EXPECT_TRUE(Evidence.areInDifferentFunctions(0x1300, 0x1400));
+  EXPECT_TRUE(Evidence.areInDifferentFunctions(0x5000, 0x1380));
+  EXPECT_FALSE(Evidence.areInDifferentFunctions(0x1400, 0x5000));
+  EXPECT_FALSE(Evidence.areInDifferentFunctions(0x1250, 0x1280));
+
+  // A range of code that is a part of a function.
+  Evidence.setRanges({{0x1000, true, true}, {0x1100, true, false}}, 0x1200);
+  EXPECT_TRUE(Evidence.isKnownCode(0x1180));
+  EXPECT_FALSE(Evidence.areInDifferentFunctions(0x1000, 0x1180));
+  EXPECT_TRUE(Evidence.areInDifferentFunctions(0x1180, 0x1200));
+}
+
 TEST(CodeEvidence, DataInCode) {
   CodeEvidence Evidence;
   EXPECT_FALSE(Evidence.hasDataInCode(0, UINT64_MAX));
@@ -60,6 +115,9 @@ TEST(CodeEvidenceDeathTest, InputThatIsNotSorted) {
   // The queries search the ranges: the rewriter has to record them in address
   // order.
   CodeEvidence Evidence;
+  EXPECT_DEATH(
+      Evidence.setRanges({{0x1100, true, true}, {0x1000, true, true}}, 0x1200),
+      "the ranges have to be sorted");
   EXPECT_DEATH(Evidence.setDataInCode({{0x1100, 0x1101}, {0x1010, 0x1018}}),
                "the ranges have to be sorted");
 }

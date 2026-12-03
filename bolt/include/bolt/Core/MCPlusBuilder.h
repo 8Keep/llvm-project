@@ -1930,6 +1930,81 @@ public:
     return false;
   }
 
+  /// Registers of the instructions that compute the destination of a branch
+  /// from an entry of a jump table, and the size of an entry in bytes.
+  struct JumpTableDispatch {
+    MCPhysReg DestReg{0};
+    MCPhysReg ScratchReg{0};
+    MCPhysReg TableReg{0};
+    MCPhysReg IndexReg{0};
+    unsigned EntrySize{0};
+  };
+
+  /// Match the instructions that compute the destination of a branch from an
+  /// entry of a jump table that holds offsets from a base address: \p BaseInst
+  /// sets DestReg to the base address, \p LoadInst loads the entry number
+  /// IndexReg of the table at TableReg into ScratchReg, and \p AddInst adds the
+  /// offset to DestReg.
+  virtual bool matchJumpTableDispatch(const MCInst &BaseInst,
+                                      const MCInst &LoadInst,
+                                      const MCInst &AddInst,
+                                      JumpTableDispatch &Dispatch) const {
+    return false;
+  }
+
+  /// If \p Inst is a branch to the address in a register that has no other
+  /// effect, return the register.
+  virtual MCPhysReg getIndirectBranchReg(const MCInst &Inst) const {
+    return getNoRegister();
+  }
+
+  /// Return true if \p Inst, located at \p InstAddress, sets \p Reg to the
+  /// address \p Target. \p UsesPrevInst says whether the address also depends
+  /// on \p PrevInst, the instruction that is executed right before \p Inst
+  /// (null if it is not known).
+  virtual bool matchAddressMaterialization(const MCInst *PrevInst,
+                                           const MCInst &Inst,
+                                           uint64_t InstAddress, MCPhysReg &Reg,
+                                           uint64_t &Target,
+                                           bool &UsesPrevInst) const {
+    return false;
+  }
+
+  /// Return true if \p Inst sets the register \p To to the bits \p Mask of the
+  /// register \p From and clears its other bits.
+  virtual bool matchRegisterMask(const MCInst &Inst, MCPhysReg &From,
+                                 MCPhysReg &To, uint64_t &Mask) const {
+    return false;
+  }
+
+  /// Return the bits of the register \p Reg that can be set after \p Inst has
+  /// written it.
+  virtual uint64_t getWrittenBitsMask(const MCInst &Inst, MCPhysReg Reg) const {
+    return ~0ULL;
+  }
+
+  /// Return true if the conditional branch \p Branch, which depends on the
+  /// flags that \p Compare sets, is taken (\p IsTaken) or not taken only if
+  /// the unsigned value of the bits \p Mask of \p Reg is lower than a limit
+  /// at \p Compare. The limit is \p Limit if \p LimitReg is not a register,
+  /// and the value of the bits \p Mask of \p LimitReg plus \p Limit
+  /// otherwise.
+  virtual bool matchUnsignedBound(const MCInst &Compare, const MCInst &Branch,
+                                  bool IsTaken, MCPhysReg &Reg, uint64_t &Mask,
+                                  uint64_t &Limit, MCPhysReg &LimitReg) const {
+    return false;
+  }
+
+  /// Return false if \p Inst is known to leave the condition flags as they
+  /// are.
+  virtual bool mayChangeFlags(const MCInst &Inst) const { return true; }
+
+  /// Return true if \p Inst sets \p Reg to the constant \p Value.
+  virtual bool matchConstantMove(const MCInst &Inst, MCPhysReg &Reg,
+                                 uint64_t &Value) const {
+    return false;
+  }
+
   virtual int getShortJmpEncodingSize() const {
     llvm_unreachable("not implemented");
   }

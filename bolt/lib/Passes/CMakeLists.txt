@@ -23,6 +23,7 @@ add_llvm_library(LLVMBOLTPasses
   Instrumentation.cpp
   InstructionRuns.cpp
   JTFootprintReduction.cpp
+  JumpTableBoundsAnalysis.cpp
   LongJmp.cpp
   LoopInversionPass.cpp
   LivenessAnalysis.cpp
