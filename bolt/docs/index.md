@@ -16,6 +16,7 @@ paper](https://research.fb.com/publications/bolt-a-practical-binary-optimizer-fo
 Getting Started <GettingStarted>
 Optimizing Clang <OptimizingClang>
 Optimizing Linux Kernel <OptimizingLinux>
+Optimizing macOS Binaries <OptimizingMacOS>
 Code Heatmaps <Heatmaps>
 ```
 
@@ -28,6 +29,8 @@ Code Heatmaps <Heatmaps>
 Command-Line Reference <CommandLineArgumentReference>
 Profile Formats <profiles>
 AArch64 Optimization Status <BOLTAArch64OptimizationStatus>
+Mach-O Assumptions <MachOAssumptions>
+Mach-O Limits <MachOLimits>
 ```
 
 # Design Documentation
@@ -40,5 +43,6 @@ BOLT Address Translation <BAT>
 Binary Analysis <BinaryAnalysis>
 Adding a New Backend <NewBackend>
 Pointer Authentication <PointerAuthDesign>
+Mach-O Rewriting <MachODesign>
 ORC-Based Linker <RuntimeLibrary>
 ```

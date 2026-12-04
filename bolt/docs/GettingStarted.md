@@ -5,7 +5,9 @@
 BOLT operates on X86-64 and AArch64 ELF binaries. At the minimum, the
 binaries should have an unstripped symbol table, and, to get maximum
 performance gains, they should be linked with relocations
-(`--emit-relocs` or `-q` linker flag).
+(`--emit-relocs` or `-q` linker flag). Support for arm64 macOS (Mach-O)
+binaries is experimental and works differently: see
+{doc}`OptimizingMacOS`.
 
 BOLT disassembles functions and reconstructs the control flow graph
 (CFG) before it runs optimizations. Since this is a nontrivial task,
@@ -50,7 +52,7 @@ Alternatively, you can build BOLT manually using the steps below.
 BOLT heavily uses LLVM libraries, and by design, it is built as one of
 LLVM tools. The build process is not much different from a regular LLVM
 build. The following instructions are assuming that you are running
-under Linux.
+under Linux; {doc}`OptimizingMacOS` has the notes for a Mac.
 
 Start with cloning LLVM repo:
 
