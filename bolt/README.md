@@ -18,6 +18,10 @@ they should be linked with relocations (`--emit-relocs` or `-q` linker flag).
 > inconsistent with the rewritten instructions, you must disable these
 > relaxations with the `--no-relax` linker flag.
 
+Support for arm64 macOS (Mach-O) binaries is experimental and works
+differently: see
+[Optimizing macOS Binaries with BOLT](docs/OptimizingMacOS.md).
+
 BOLT disassembles functions and reconstructs the control flow graph (CFG)
 before it runs optimizations. Since this is a nontrivial task,
 especially when indirect branches are present, we rely on certain heuristics
@@ -50,7 +54,9 @@ Alternatively, you can build BOLT manually using the steps below.
 
 BOLT heavily uses LLVM libraries, and by design, it is built as one of LLVM
 tools. The build process is not much different from a regular LLVM build.
-The following instructions are assuming that you are running under Linux.
+The following instructions are assuming that you are running under Linux;
+[Optimizing macOS Binaries with BOLT](docs/OptimizingMacOS.md) has the notes
+for a Mac.
 
 Start with cloning LLVM repo:
 

@@ -273,6 +273,48 @@
 
   Match profile with function hash
 
+- `--macho-allow-sectionless`
+
+  Let the optimizer emit the new code of an arm64 Mach-O file without a section
+  or symbols if the load commands have no room for a section header. llvm-strip,
+  llvm-objcopy and other tools that rebuild a file from its sections drop such
+  code without a diagnostic. Without this option BOLT stops and says how to link
+  the input for that room
+
+- `--macho-exact-jump-tables`
+
+  After a jump table branch of a Mach-O input file, leave the two registers that
+  compute the destination with the values that the code of the input gives them,
+  also where no code that reads them was found
+
+- `--macho-indirect-targets-read-x16=<value>`
+
+  The code of a Mach-O input file that is reached through a register and assumed
+  to read x16, which a long-jump stub changes: a function that branches to such
+  code is skipped
+  - `none`: no code: it keeps the rules for calls, as the code that compilers
+  generate does
+  - `branches`: the code that a branch through a register goes to
+  - `all`: the code that a branch or a call through a register goes to
+
+- `--macho-keep-uuid`
+
+  Keep the UUID of a Mach-O input file instead of giving the output a new one
+
+- `--macho-reuse-unwind-entries`
+
+  If the unwind table of an arm64 Mach-O file has no room for the new code of
+  all functions, leave out the entries of the original code that BOLT expects
+  not to run: more functions get new code. If the program enters such code in a
+  way that BOLT does not see, it can no longer unwind from there
+
+- `--macho-strict-jump-tables`
+
+  Use a jump table of a Mach-O input file only if the code limits the index of
+  its branch. Without the option, BOLT assumes that a table without such a limit
+  starts at its address and ends where what follows cannot be an entry or where
+  another jump table starts, which holds for code that a compiler generated
+
 - `--max-data-relocations=<uint>`
 
   Maximum number of data relocations to process
@@ -699,6 +741,16 @@
   threshold means fewer functions to process. E.g threshold of 90 means only top
   10 percent of functions with profile will be processed.
 
+- `--macho-no-unwind-functions=<value>`
+
+  Functions of a Mach-O input file without unwind information that BOLT emits
+  - `none`: none
+  - `called`: the entry point of the program and functions that are called
+  directly, from a function that is not skipped when BOLT examines the calls or
+  from a function found this way. A later check can still skip the caller
+  - `all`: all that have a symbol. This asserts that the symbols in the code
+  sections of the file are functions and not data that the program reads
+
 - `--match-with-call-graph`
 
   Match functions with call graph
@@ -973,6 +1025,15 @@
   Path to instrumented binary in case if /proc/self/map_files is not accessible
   due to access restriction issues
 
+- `--instrumentation-dump-function=<input symbol>`
+
+  Replace an arm64 Mach-O int(void) function, by its exact input symbol, with a
+  repeatable cumulative profile dump (0 on success); the function must have a
+  dedicated entry address, not one shared by linker folding or deduplication,
+  and must not be entered by falling through from the preceding code (including
+  a return from a preceding call). Use --instrumentation-file-append-pid for
+  forked processes
+
 - `--instrumentation-file=<string>`
 
   File name where instrumented profile will be saved (default: /tmp/prof.fdata)
@@ -996,6 +1057,21 @@
 
   Wait until all forks of instrumented process will finish (use with
   instrumentation-sleep-time option)
+
+- `--macho-instrument-partial`
+
+  Instrument an arm64 Mach-O file although the file has no room for the new code
+  of all functions or for the redirection of all their entries: execution of the
+  other functions, and of original code that is entered through the other
+  entries, is not counted. Without this option BOLT stops and says how to link
+  the input for that room
+
+- `--macho-instrument-posix-exit`
+
+  Dump the Mach-O instrumentation profile before the executable's verified POSIX
+  _exit stub; do not use if the stub can run in a signal handler or a vfork
+  child before exec. Use --instrumentation-file-append-pid for separate fork-
+  child profiles
 
 ### BOLT printing options:
 
