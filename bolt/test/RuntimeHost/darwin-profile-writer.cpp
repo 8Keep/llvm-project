@@ -30,6 +30,14 @@ static jmp_buf Recovery;
 
 #include "darwin/instr.cpp"
 
+// Two recorders saw the same empty list. One published before the other
+// tried its CAS. Model the interleaving without depending on scheduling.
+extern "C" void recordCompetingTargets(uint64_t Target) {
+  auto *Head = Sites[0];
+  __bolt_instr_record_indirect(Target, 0);
+  recordIndirectTarget(Target, 0, Head);
+}
+
 [[noreturn]] void abortDump(DarwinRecoveryPoint *) { longjmp(Recovery, 1); }
 
 #else
@@ -104,6 +112,7 @@ void (*__bolt_ind_tailcall_counter_func_pointer)();
 void __bolt_instr_indirect_call() {}
 void __bolt_instr_indirect_tailcall() {}
 void __bolt_instr_record_indirect(uint64_t Target, uint64_t Site);
+void recordCompetingTargets(uint64_t Target);
 void __bolt_instr_registration_failed();
 void __bolt_instr_setup();
 void __bolt_instr_fini();
@@ -259,6 +268,7 @@ static const char *const Cases[] = {"publishes",
                                     "no-load-address",
                                     "no-target-storage",
                                     "targets",
+                                    "target-race",
                                     "target-storage-full",
                                     "registration-failed"};
 
@@ -284,7 +294,7 @@ static int run() {
   // Room for the list of the one call and for no target, or for two.
   if (is("no-target-storage"))
     __bolt_instr_max_size = 8;
-  if (is("target-storage-full"))
+  if (is("target-storage-full") || is("target-race"))
     __bolt_instr_max_size = 8 + 2 * 24;
 
   // Before the setup nothing is recorded, and code of the program does not
@@ -300,6 +310,11 @@ static int run() {
   CHECK(!__bolt_ind_call_counter_func_pointer == SetupFails);
   CHECK(!__bolt_ind_tailcall_counter_func_pointer == SetupFails);
   __bolt_instr_max_size = 1 << 20;
+  if (is("target-race")) {
+    // Two slots must accommodate two distinct targets, even after a race.
+    recordCompetingTargets(Slide + 0x40);
+    __bolt_instr_record_indirect(Slide + 0x44, 0);
+  }
   if (is("targets") || is("target-storage-full")) {
     // The call reaches leaf four times and two other addresses, one of them
     // twice. A call from a site that the tables do not have is not recorded.
@@ -358,7 +373,12 @@ static int run() {
     // profile has the first two and the runtime says that it is incomplete.
     // No call with a counter enters main: the seven executions of its entry
     // are entries from unknown callers.
-    if (is("targets"))
+    if (is("target-race"))
+      CHECK(Profile == "1 main 0 1 main 4 0 7\n"
+                       "1 main 8 0 [unknown] 0 0 1\n"
+                       "1 main 8 1 leaf 0 0 2\n"
+                       "0 [unknown] 0 1 main 0 0 7\n");
+    else if (is("targets"))
       CHECK(Profile == "1 main 0 1 main 4 0 7\n"
                        "1 main 8 0 [unknown] 0 0 1\n"
                        "1 main 8 0 [unknown] 0 0 2\n"

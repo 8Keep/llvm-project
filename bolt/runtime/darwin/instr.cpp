@@ -232,6 +232,80 @@ bool publishProfile(uint64_t PID) {
   return Published;
 }
 
+// A recorder that loses a race to publish the same target has a spare
+// node. It was never visible to a reader of Sites. Only these unpublished
+// nodes can be recycled, and later reservations can be in use above them.
+IndirectTarget *SpareTargets;
+
+void recycleTargets(IndirectTarget *First) {
+  IndirectTarget *Last = First;
+  while (Last->Next)
+    Last = Last->Next;
+  auto *Head = __atomic_load_n(&SpareTargets, __ATOMIC_RELAXED);
+  do {
+    Last->Next = Head;
+  } while (!__atomic_compare_exchange_n(&SpareTargets, &Head, First, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+IndirectTarget *reserveTarget() {
+  // Take ownership before reading Next. A concurrent recorder (including
+  // a signal handler) can otherwise take a node and change its link while
+  // we are trying to pop it. Return the rest of the chain immediately.
+  if (__atomic_load_n(&SpareTargets, __ATOMIC_RELAXED)) {
+    if (auto *First =
+            __atomic_exchange_n(&SpareTargets, nullptr, __ATOMIC_ACQUIRE)) {
+      if (First->Next)
+        recycleTargets(First->Next);
+      return First;
+    }
+  }
+  uint32_t Index = __atomic_load_n(&NumAllocated, __ATOMIC_RELAXED);
+  while (Index < Capacity) {
+    if (__atomic_compare_exchange_n(&NumAllocated, &Index, Index + 1, false,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      return Targets + Index;
+  }
+  return nullptr;
+}
+
+void recordIndirectTarget(uint64_t Target, uint64_t Site,
+                          IndirectTarget *Head) {
+  IndirectTarget *Fresh = nullptr;
+  for (;;) {
+    for (auto *N = Head; N; N = N->Next) {
+      if (N->Target == Target) {
+        __atomic_fetch_add(&N->Count, uint64_t(1), __ATOMIC_RELAXED);
+        if (Fresh) {
+          Fresh->Next = nullptr;
+          recycleTargets(Fresh);
+        }
+        return;
+      }
+    }
+    if (!Fresh) {
+      Fresh = reserveTarget();
+      if (!Fresh) {
+        // The last available node may have just been published here.
+        auto *Current = __atomic_load_n(&Sites[Site], __ATOMIC_ACQUIRE);
+        if (Current != Head) {
+          Head = Current;
+          continue;
+        }
+        __atomic_store_n(&LostTargets, true, __ATOMIC_RELAXED);
+        return;
+      }
+      Fresh->Target = Target;
+      Fresh->Count = 1;
+    }
+    Fresh->Next = Head;
+    if (__atomic_compare_exchange_n(&Sites[Site], &Head, Fresh, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return;
+    // Recheck the winner's target before trying to publish again.
+  }
+}
+
 } // namespace
 
 // The caller reserves its red zone, saves its original registers, and passes
@@ -242,40 +316,11 @@ __bolt_instr_record_indirect(uint64_t Target, uint64_t Site) {
   if (__atomic_load_n(&State, __ATOMIC_ACQUIRE) != Collecting ||
       Site >= __bolt_instr_num_ind_calls)
     return;
-  IndirectTarget *Fresh = nullptr;
-  IndirectTarget *Head = __atomic_load_n(&Sites[Site], __ATOMIC_ACQUIRE);
-  for (;;) {
-    for (auto *N = Head; N; N = N->Next) {
-      if (N->Target == Target) {
-        __atomic_fetch_add(&N->Count, uint64_t(1), __ATOMIC_RELAXED);
-        return;
-      }
-    }
-    if (!Fresh) {
-      uint32_t Index = __atomic_load_n(&NumAllocated, __ATOMIC_RELAXED);
-      do {
-        if (Index >= Capacity) {
-          __atomic_store_n(&LostTargets, true, __ATOMIC_RELAXED);
-          return;
-        }
-      } while (!__atomic_compare_exchange_n(&NumAllocated, &Index, Index + 1,
-                                            false, __ATOMIC_RELAXED,
-                                            __ATOMIC_RELAXED));
-      Fresh = Targets + Index;
-      Fresh->Target = Target;
-      Fresh->Count = 1;
-    }
-    Fresh->Next = Head;
-    if (__atomic_compare_exchange_n(&Sites[Site], &Head, Fresh, false,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-      return;
-    // On a race, recheck the list: only one counter for this (site, target)
-    // pair may be published. An unpublished candidate can be reused on retry.
-  }
+  recordIndirectTarget(Target, Site,
+                       __atomic_load_n(&Sites[Site], __ATOMIC_ACQUIRE));
 }
 
-// A host test of the profile writer supplies the next two functions, which
-// are code of the target machine (bolt/test/RuntimeHost/darwin-profile-writer.cpp).
+// The scripted host test supplies these two target-specific functions.
 #if !defined(BOLT_DARWIN_SYSCALL_TEST)
 extern "C" __attribute__((naked)) void __bolt_instr_indirect_call() {
   asm volatile("stp x29, x30, [sp, #-16]!\n"
@@ -338,9 +383,9 @@ static void setupDarwin(bool Forks) {
   // dyld has already run constructors (which can even have started threads).
   __atomic_store_n(&State, Collecting, __ATOMIC_RELEASE);
   __atomic_store_n(&__bolt_ind_call_counter_func_pointer,
-                   __bolt_instr_indirect_call, __ATOMIC_RELEASE);
+                   &__bolt_instr_indirect_call, __ATOMIC_RELEASE);
   __atomic_store_n(&__bolt_ind_tailcall_counter_func_pointer,
-                   __bolt_instr_indirect_tailcall, __ATOMIC_RELEASE);
+                   &__bolt_instr_indirect_tailcall, __ATOMIC_RELEASE);
 }
 
 extern "C" void __bolt_instr_setup() { setupDarwin(false); }
