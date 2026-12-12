@@ -95,6 +95,14 @@ static bool hasPagecacheTHPSupport() {
   return false;
 }
 
+static void adviseHugePages(uint8_t *From, size_t Size) {
+  // The raw syscall returns -errno on failure. Huge pages are optional, so
+  // keep running with ordinary pages if the kernel rejects the advice.
+  const int Ret = __madvise(From, Size, 14 /* MADV_HUGEPAGE */);
+  if (Ret < 0)
+    reportNumber("[hugify] MADV_HUGEPAGE failed with errno ", -Ret, 10);
+}
+
 static void hugifyForOldKernel(uint8_t *From, uint8_t *To) {
   const size_t Size = To - From;
 
@@ -125,11 +133,7 @@ static void hugifyForOldKernel(uint8_t *From, uint8_t *To) {
     reportError(Msg, sizeof(Msg));
   }
 
-  // Mark the hot code page to be huge page.
-  if (__madvise(From, Size, 14 /* MADV_HUGEPAGE */) == -1) {
-    char Msg[] = "[hugify] setting MADV_HUGEPAGE is failed\n";
-    reportError(Msg, sizeof(Msg));
-  }
+  adviseHugePages(From, Size);
 
   // Copy the hot code back.
   memcpy(From, Mem, Size);
@@ -161,11 +165,7 @@ extern "C" void __bolt_hugify_self_impl() {
     return;
   }
 
-  if (__madvise(From, (To - From), 14 /* MADV_HUGEPAGE */) == -1) {
-    char Msg[] = "[hugify] failed to allocate large page\n";
-    // TODO: allow user to control the failure behavior.
-    reportError(Msg, sizeof(Msg));
-  }
+  adviseHugePages(From, To - From);
 }
 
 /// This is hooking ELF's entry, it needs to save all machine state.
