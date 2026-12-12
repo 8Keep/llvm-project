@@ -1,3 +1,5 @@
+// REQUIRES: native, system-linux || system-darwin
+
 // The profile writer of the arm64 Darwin runtime, built for the host and run
 // on a scripted kernel: where the profile goes, the temporary file and its
 // rename, what a failure leaves, and what a thread does that finds another

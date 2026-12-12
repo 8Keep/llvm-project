@@ -1,3 +1,5 @@
+// REQUIRES: native, system-linux || system-darwin
+
 // Check the system calls of the Darwin runtime
 // (bolt/runtime/sys_darwin_aarch64.h) on any host. The expected Darwin arm64
 // syscall numbers come from the macOS 27.0 SDK's <sys/syscall.h>. A scripted

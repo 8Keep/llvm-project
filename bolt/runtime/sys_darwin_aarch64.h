@@ -44,7 +44,7 @@ namespace {
 
 #endif
 
-// A host test (bolt/test/runtime/darwin-syscalls.cpp) supplies the trap and
+// A host test (bolt/test/RuntimeHost/darwin-syscalls.cpp) supplies the trap and
 // the dump writer's nonlocal exit, the two machine-dependent parts.
 #if defined(BOLT_DARWIN_SYSCALL_TEST)
 int64_t darwinSyscall(uint64_t Number, uint64_t A0 = 0, uint64_t A1 = 0,

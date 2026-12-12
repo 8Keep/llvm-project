@@ -275,7 +275,7 @@ __bolt_instr_record_indirect(uint64_t Target, uint64_t Site) {
 }
 
 // A host test of the profile writer supplies the next two functions, which
-// are code of the target machine (bolt/test/runtime/darwin-profile-writer.cpp).
+// are code of the target machine (bolt/test/RuntimeHost/darwin-profile-writer.cpp).
 #if !defined(BOLT_DARWIN_SYSCALL_TEST)
 extern "C" __attribute__((naked)) void __bolt_instr_indirect_call() {
   asm volatile("stp x29, x30, [sp, #-16]!\n"
