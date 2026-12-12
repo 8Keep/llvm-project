@@ -1,0 +1,10 @@
+## An optional profile can be absent or name only unrelated functions.
+## Neither case has a percentile to compute.
+# RUN: %clang %macho_cflags -O2 -c %S/unsupported-options.c -o %t.o
+# RUN: %macho_lld %t.o -o %t.exe
+# RUN: llvm-bolt %t.exe --lite-threshold-pct=100 -o %t.out 2>&1 | FileCheck %s
+# RUN: echo "0 [unknown] 0 1 _unrelated 0 0 1" > %t.fdata
+# RUN: llvm-bolt %t.exe --data %t.fdata --lite-threshold-pct=100 -o %t.other 2>&1 \
+# RUN:   | FileCheck %s
+# CHECK: BOLT-WARNING: ignoring -lite-threshold-pct: no profile data to rank
+# CHECK-NOT: BOLT-INFO: limiting processing to functions
