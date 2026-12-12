@@ -1,0 +1,5 @@
+## Diagnose tool selection and execution failures before resolving symbols.
+# RUN: not link_fdata %s %s %t.out --nmtool %t.missing 2>&1 | FileCheck %s --check-prefix=MISSING
+# RUN: not link_fdata %s %s %t.out 2>&1 | FileCheck %s --check-prefix=INVALID
+# MISSING: error: cannot find symbol reader
+# INVALID: error: {{.*}}nm{{.*}} failed ({{[1-9][0-9]*}}):

@@ -94,11 +94,13 @@ with open(args.input, "r") as f:
 # llvm-nm can be a symlink to the llvm multicall tool, and nm can be a symlink
 # to llvm-nm. Ignore .exe on Windows host.
 nm_path = shutil.which(args.nmtool)
+if nm_path is None:
+    parser.error(f"cannot find symbol reader '{args.nmtool}'")
 is_llvm_nm = any(
     os.path.basename(path).startswith("llvm-nm")
     for path in (nm_path, os.path.realpath(nm_path))
 )
-nm_output = subprocess.run(
+nm = subprocess.run(
     [
         args.nmtool,
         "--defined-only",
@@ -107,10 +109,13 @@ nm_output = subprocess.run(
     ],
     text=True,
     capture_output=True,
-).stdout
+)
+if nm.returncode:
+    parser.error(f"{args.nmtool} failed ({nm.returncode}): {nm.stderr.strip()}")
+
 # Populate symbol map
 symbols = {}
-for symline in nm_output.splitlines():
+for symline in nm.stdout.splitlines():
     fields = symline.split(maxsplit=2)
     if len(fields) < 3:
         continue
