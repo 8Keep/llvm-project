@@ -7,7 +7,7 @@
 ##
 ## https://github.com/llvm/llvm-project/pull/221344
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: split-file %s %t
 # RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown %t/main.s \

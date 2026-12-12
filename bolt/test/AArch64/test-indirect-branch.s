@@ -3,7 +3,7 @@
 
 // clang-format off
 
-// REQUIRES: system-linux, asserts
+// REQUIRES: system-linux || system-darwin, asserts
 
 // RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown -mattr=+pauth %s -o %t.o
 // RUN: %clang %cflags --target=aarch64-unknown-linux %t.o -o %t.exe -Wl,-q

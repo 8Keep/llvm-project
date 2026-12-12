@@ -2,7 +2,7 @@
 ## --reorder-functions algorithms to pin specific functions first
 ## while remaining functions are ordered by the selected algorithm.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown %s -o %t.o
 # RUN: link_fdata %s %t.o %t.fdata

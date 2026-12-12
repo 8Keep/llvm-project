@@ -2,7 +2,7 @@
 ## cluster range, but a thunk at the start of cluster 1 is exactly 64 bytes
 ## from A. The equality case must allow that final backward hop.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -Wl,-q -Wl,-e,A %s -o %t -nostdlib
 # RUN: link_fdata --no-lbr %s %t %t.fdata

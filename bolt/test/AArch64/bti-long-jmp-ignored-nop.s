@@ -1,7 +1,7 @@
 # This test checks the situation where LongJmp adds a stub targeting an ignored (skipped) function.
 # As far_away_func has a nop at entry, BOLT can patch it to a BTI.
 
-# REQUIRES: system-linux, asserts
+# REQUIRES: system-linux || system-darwin, asserts
 
 # RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown \
 # RUN:   -mattr=+bti -aarch64-mark-bti-property %s -o %t.o

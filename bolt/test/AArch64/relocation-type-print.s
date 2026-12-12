@@ -1,6 +1,6 @@
 ## Verify that llvm-bolt correctly prints relocation types.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -nostartfiles %s -o %t.exe -Wl,-q,--no-relax
 # RUN: llvm-bolt %t.exe --print-cfg --print-relocations -o %t.bolt \

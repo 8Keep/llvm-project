@@ -1,7 +1,7 @@
 ## Scanning first recursively scans third, which references first again.
 ## Each scan must retain its own symbolizer for the references that follow.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -triple=aarch64 -filetype=obj %s -o %t.o
 # RUN: ld.lld --emit-relocs -e _start %t.o -o %t.exe

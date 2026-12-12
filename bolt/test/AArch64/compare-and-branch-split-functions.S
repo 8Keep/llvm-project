@@ -1,7 +1,7 @@
 # Check that function splitting handles short range conditional
 # branches without requiring a corresponding relocation type.
 
-# REQUIRES: system-linux, asserts
+# REQUIRES: system-linux || system-darwin, asserts
 
 # RUN: %clang %cflags -march=armv9-a+cmpbr -Wl,-q %s -o %t -DNUM_NOPS=0
 # RUN: link_fdata --no-lbr %s %t %t.fdata

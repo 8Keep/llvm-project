@@ -2,7 +2,7 @@
 // S + A - P = Value
 // S = P - A + Value
 
-// REQUIRES: system-linux
+// REQUIRES: system-linux || system-darwin
 
 // RUN: %clang %cflags -nostartfiles -nostdlib %s -o %t.exe -mlittle-endian \
 // RUN:     -Wl,-q -Wl,-z,max-page-size=4 -Wl,--no-relax

@@ -1,7 +1,7 @@
 /// Check that BOLT copies over the file name entries from the original line
 /// table as is, without deduplicating entries, or changing any indices.
 
-// REQUIRES: system-linux
+// REQUIRES: system-linux || system-darwin
 // RUN: %clang %cflags %s -o %t.exe -Wl,-q
 // RUN: llvm-bolt %t.exe -o %t.bolt --update-debug-sections
 // RUN: llvm-dwarfdump --debug-line %t.exe | FileCheck %s

@@ -7,7 +7,7 @@
 ## the caller; once the veneer is gone, the entry point has to go too unless
 ## something else still branches there.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple=aarch64-linux %s -o %t.o
 # RUN: ld.lld %t.o -o %t.exe -q --entry=_start --fix-cortex-a53-843419

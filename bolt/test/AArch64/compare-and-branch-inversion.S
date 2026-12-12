@@ -4,7 +4,7 @@
 # transformation bails. If liveness analysis proves that the condition flags
 # are dead we can replace the branch with cmp + b.cc
 
-# REQUIRES: system-linux, asserts
+# REQUIRES: system-linux || system-darwin, asserts
 
 # RUN: %clang %cflags -march=armv9-a+cmpbr -Wl,-q %s -o %t
 # RUN: link_fdata --no-lbr %s %t %t.fdata

@@ -14,7 +14,7 @@
 ## E creates a backward long thunk to A in cluster 4. D can reuse it from the
 ## adjacent cluster boundary, but C needs a separate thunk in cluster 2.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -Wl,-q -Wl,-e,A %s -o %t -nostdlib
 # RUN: link_fdata --no-lbr %s %t %t.fdata

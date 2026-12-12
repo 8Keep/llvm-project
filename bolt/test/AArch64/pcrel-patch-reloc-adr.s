@@ -4,7 +4,7 @@
 ## live in separate sections, so the assembler cannot resolve the ADR and emits
 ## a relocation for it.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown %s -o %t.o
 # RUN: llvm-readobj -r %t.o | FileCheck %s --check-prefix=CHECK-RELOC

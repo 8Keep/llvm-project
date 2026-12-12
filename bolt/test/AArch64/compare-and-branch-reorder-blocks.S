@@ -2,7 +2,7 @@
 # conditional branches works even if the target is beyond 1KB and
 # the branch condition may or may not be inverted.
 
-# REQUIRES: system-linux, asserts
+# REQUIRES: system-linux || system-darwin, asserts
 
 # RUN: %clang %cflags -march=armv9-a+cmpbr -Wl,-q %s -o %t -DNUM_NOPS=0 -DIMM=0
 # RUN: link_fdata --no-lbr %s %t %t.fdata

@@ -2,7 +2,7 @@
 ## for compact code model. Without the relaxation, the branches below are out
 ## of range after reordering and llvm-bolt fails with JITLink error.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown %s -o %t.o
 # RUN: llvm-strip --strip-unneeded %t.o

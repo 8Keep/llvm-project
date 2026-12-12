@@ -1,7 +1,7 @@
 # This test checks that inlining functions with the pauth-lr variants of
 # fused pointer-auth-and-return instructions is properly handled by BOLT.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -march=armv9.5-a+pauth-lr -O0 %s -o %t.exe -Wl,-q
 # RUN: llvm-bolt --inline-all --print-inline  --print-only=_Z3barP1A  \

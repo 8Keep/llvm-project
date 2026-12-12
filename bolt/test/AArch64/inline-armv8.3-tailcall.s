@@ -3,7 +3,7 @@
 # Because _Z3barP1A ends in a tailcall, we don't remove the return instruction
 # from the inlined block. Therefore, we should see a retaa, and not an autiasp.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown -mattr=+v8.3a %s -o %t.o
 # RUN: %clang %cflags -O0 %t.o -o %t.exe -Wl,-q

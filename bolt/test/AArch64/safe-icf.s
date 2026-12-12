@@ -1,6 +1,6 @@
 # Test BOLT can do safe ICF for AArch64.
 
-# REQUIRES: system-linux,asserts
+# REQUIRES: system-linux || system-darwin,asserts
 
 # RUN: %clang %cflags -x assembler-with-cpp %s -o %t1.so -Wl,-q \
 # RUN:    -Wl,-z,notext -DREF_BY_NON_CONTROL_FLOW_INSTR

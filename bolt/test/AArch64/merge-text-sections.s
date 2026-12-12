@@ -3,7 +3,7 @@
 ## recording the name and start address each folded section had before
 ## the merge.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 ## The .cfi_* directives give the input an .eh_frame, which BOLT lays out
 ## immediately after the new code, so the merged section is followed by an

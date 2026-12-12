@@ -6,7 +6,7 @@
 ## In-layout calls use short thunk chains when their targets lack BTI.
 ## Calls to targets with BTI can use long thunks.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple aarch64-unknown-unknown \
 # RUN:   -mattr=+bti -aarch64-mark-bti-property %s -o %t.o

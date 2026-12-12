@@ -3,7 +3,7 @@
 ## size and must not get split fragment (.cold.N) symbols, otherwise the output
 ## cannot be read back by BOLT ("parent function not found for $x.cold.0").
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %s %cflags -Wl,-q -o %t
 # RUN: link_fdata --no-lbr %s %t %t.fdata

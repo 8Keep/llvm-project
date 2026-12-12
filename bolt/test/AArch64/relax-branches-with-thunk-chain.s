@@ -17,7 +17,7 @@
 ##     cluster 1 (~112MiB), .text:       A, pad_hot_0, B, pad_hot_1
 ##     cluster 2 (~112MiB), .text:       C, pad_hot_2, D, pad_hot_3
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: %clang %cflags -Wl,-q -Wl,-e,A %s -o %t -nostdlib
 # RUN: link_fdata --no-lbr %s %t %t.fdata

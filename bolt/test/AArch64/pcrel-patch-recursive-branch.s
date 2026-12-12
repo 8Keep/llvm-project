@@ -1,7 +1,7 @@
 ## Invalid external branch targets also cause recursive scans. A later ADR in
 ## the skipped function must still keep its target at the original address.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -triple=aarch64 -filetype=obj %s -o %t.o
 # RUN: ld.lld --emit-relocs -e _start %t.o -o %t.exe
