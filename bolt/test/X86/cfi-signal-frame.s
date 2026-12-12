@@ -1,7 +1,7 @@
 ## Check that BOLT preserves the signal frame CIE augmentation ("S") of
 ## functions marked with .cfi_signal_frame.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: %clang %cflags %t.o -o %t.exe -Wl,-q -nostdlib

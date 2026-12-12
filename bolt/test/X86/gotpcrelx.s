@@ -1,4 +1,4 @@
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 ## Check that BOLT correctly handles different types of instructions with
 ## R_X86_64_GOTPCRELX or R_X86_64_REX_GOTPCRELX relocations and different

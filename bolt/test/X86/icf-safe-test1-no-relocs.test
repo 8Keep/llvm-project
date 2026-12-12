@@ -1,6 +1,6 @@
 ## Check that BOLT reports an error for a binary with no relocations with the --icf=safe option.
 
-# REQUIRES: system-linux, asserts
+# REQUIRES: system-linux || system-darwin, asserts
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %s -o %t1.o
 # RUN: %clang %cflags %t1.o -o %t.exe
 # RUN: not llvm-bolt --no-threads %t.exe --icf=safe -o %t.bolt 2>&1 | FileCheck --check-prefix=SAFEICFCHECK %s

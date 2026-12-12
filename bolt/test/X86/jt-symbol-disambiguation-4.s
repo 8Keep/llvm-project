@@ -7,7 +7,7 @@
 ## an offset calculation related to the global variable 'c' and should remain
 ## unaffected by the jump table.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: %clang %cflags -no-pie %t.o -o %t.exe -Wl,-q

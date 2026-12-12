@@ -3,7 +3,7 @@
 ## trying to fetch input to output maps on injected functions and
 ## crashing.
 
-REQUIRES: system-linux
+REQUIRES: system-linux || system-darwin
 
 RUN: %clang %cflags -no-pie -g %p/Inputs/patch-entries.c -fuse-ld=lld -o %t.exe \
 RUN:   -Wl,-q -I%p/../Inputs

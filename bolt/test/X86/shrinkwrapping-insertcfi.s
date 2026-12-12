@@ -1,7 +1,7 @@
 ## This test reproduces the issue with inserting updated CFI in shrink wrapping
 ## into the first basic block.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: link_fdata %s %t.o %t.fdata

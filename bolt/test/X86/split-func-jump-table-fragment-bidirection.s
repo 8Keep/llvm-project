@@ -3,7 +3,7 @@
 ## of them has split jump table. As a result, all of them will be marked as
 ## non-simple function.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: llvm-strip --strip-unneeded %t.o

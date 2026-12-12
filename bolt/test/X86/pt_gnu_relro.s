@@ -1,4 +1,4 @@
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 ## Check that BOLT recognizes PT_GNU_RELRO segment and marks respective sections
 ## accordingly.

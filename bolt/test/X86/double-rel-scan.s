@@ -3,7 +3,7 @@
 ## with it. The test checks that the update happens in the function that
 ## is not being optimized/relocated by BOLT.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %s -o %t.o
 # RUN: ld.lld %t.o -o %t.exe -q --image-base=0x80000 --Ttext=0x80000

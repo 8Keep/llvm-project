@@ -34,7 +34,7 @@
 ## DW_AT_decl_file of main and the DW_AT_call_file of the inlined qux refer to
 ## the duplicates.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -dwarf-version=4 -filetype=obj -triple x86_64-unknown-linux %s -o %t.o
 # RUN: %clang %cflags %t.o -o %t.exe -Wl,-q

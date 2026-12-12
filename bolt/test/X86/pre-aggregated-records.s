@@ -3,7 +3,7 @@
 ## for invalid record types and malformed hex addresses. Closes e2e gaps that
 ## were previously only exercised by unit tests.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: ld.lld %t.o -o %t

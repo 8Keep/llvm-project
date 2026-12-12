@@ -1,7 +1,7 @@
 ## This reproduces an issue where the function is split into three fragments
 ## and all fragments access the same jump table.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: llvm-strip --strip-unneeded %t.o

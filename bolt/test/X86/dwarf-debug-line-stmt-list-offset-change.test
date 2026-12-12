@@ -1,4 +1,4 @@
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 ## Check that BOLT updates DW_AT_stmt_list correctly for TUs when both objects are built with DWARF5.
 

@@ -7,7 +7,7 @@
 ## 2. Functions not processed: When BOLT doesn't process functions (using
 ##    --funcs with nonexistent function), original debug info is preserved
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: split-file %s %t
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %t/multi-cu-file1.s -o %t/multi-cu-file1.o

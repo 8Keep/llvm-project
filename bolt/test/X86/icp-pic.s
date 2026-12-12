@@ -1,4 +1,4 @@
-# REQUIRES: system-linux, x86-registered-target
+# REQUIRES: system-linux || system-darwin, x86-registered-target
 
 ## Verify that x86 ICP materializes the promoted target address with a
 ## PC-relative LEA instruction, automatically for PIE inputs.

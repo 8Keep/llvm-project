@@ -2,7 +2,7 @@
 ## index order, which happens when the block layout differs from the source
 ## order.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 # RUN: split-file %s %t
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %t/main.s -o %t.o
 # RUN: %clang %cflags %t.o -o %t.exe -Wl,-q -nostdlib

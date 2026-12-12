@@ -29,7 +29,7 @@
 ## The fix is enabled through --accurate-debug-ranges and should track all dwarf
 ## inline scopes, translating them accordingly.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 ## Build a DSO so the exta/extb/extc calls go through the PLT.
 # RUN: echo 'long exta(long x){return x+1;} long extb(long x){return x+2;} long extc(long x){return x+3;}' \

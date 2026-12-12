@@ -3,7 +3,7 @@
 ## instruction and the function does arithmetic with stack addresses).
 
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown \
 # RUN:   %s -o %t.o

@@ -1,4 +1,4 @@
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 ## Check that BOLT correctly parses and updates the Linux kernel __bug_table
 ## section.

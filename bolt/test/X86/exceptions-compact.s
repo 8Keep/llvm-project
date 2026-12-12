@@ -1,7 +1,7 @@
 ## Check that llvm-bolt is able to overwrite LSDA in ULEB128 format in-place for
 ## all types of binaries.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %s -o %t.o
 # RUN: ld.lld --no-pie %t.o -o %t.exe -q

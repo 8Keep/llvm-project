@@ -1,7 +1,7 @@
 ## This reproduces a bug with converting an unknown control flow jump table with
 ## entries pointing to code in function and its cold fragment.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: llvm-strip --strip-unneeded %t.o

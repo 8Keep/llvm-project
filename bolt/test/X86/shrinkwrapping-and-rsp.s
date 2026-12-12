@@ -1,7 +1,7 @@
 ## This checks that shrink wrapping does attempt at accessing stack elements
 ## using RSP when the function is aligning RSP and changing offsets.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown \
 # RUN:   %s -o %t.o

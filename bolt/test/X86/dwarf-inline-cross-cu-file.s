@@ -4,7 +4,7 @@
 ## file #0 in directory #0, "./inc", of its DWARF 5 line table. BOLT inlines
 ## helper() into main(), whose CU is DWARF 5 in one run and DWARF 4 in the other.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: rm -rf %t && split-file %s %t
 # RUN: cd %t/inc && llvm-mc -g -dwarf-version=5 -fdebug-compilation-dir=./inc \

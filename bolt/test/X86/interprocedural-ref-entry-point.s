@@ -15,7 +15,7 @@
 #  } catch (...) {}
 # }
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: %clangxx %cxxflags -no-pie %t.o -o %t.exe -Wl,-q

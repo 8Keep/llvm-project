@@ -1,7 +1,7 @@
 ## Test that BOLT errs when detecting the target 
 ## of a direct call/branch is a invalid instruction
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 # RUN: rm -rf %t && mkdir -p %t && cd %t
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %s -o main.o
 # RUN: %clang %cflags -pie -Wl,-q %t/main.o -o main.exe

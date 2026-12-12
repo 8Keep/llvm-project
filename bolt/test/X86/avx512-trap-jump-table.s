@@ -1,7 +1,7 @@
 ## Check that a function with a jump table that traps on entry due to AVX-512
 ## isn't ignored in strict or use-old-text mode.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: %clang %cflags %t.o -o %t.exe -no-pie -Wl,-q

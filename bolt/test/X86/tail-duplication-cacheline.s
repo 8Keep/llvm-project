@@ -1,7 +1,7 @@
 ## This reproduces a bug in TailDuplication::isInCacheLine
 ## with accessing BlockLayout past bounds (unreachable blocks).
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown \
 # RUN:   %s -o %t.o

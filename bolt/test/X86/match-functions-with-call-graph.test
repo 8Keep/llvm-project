@@ -1,6 +1,6 @@
 ## Tests blocks matching by called function names in inferStaleProfile.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 # RUN: split-file %s %t
 # RUN: %clangxx %cxxflags %t/main.cpp -o %t.exe -Wl,-q -nostdlib
 # RUN: llvm-bolt %t.exe -o %t.out --data %t/yaml --profile-ignore-hash -v=1 \

@@ -3,7 +3,7 @@
 ## destination, e.g. by placing it in a different code fragment, then the link
 ## step will fail.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: link_fdata %s %t.o %t.fdata

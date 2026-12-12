@@ -2,7 +2,7 @@
 ## when it is located at a high offset in the ELF file.
 
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: yaml2obj %s -o %t.so
 # RUN: llvm-bolt %t.so -o %t.so.bolt 2>&1 | FileCheck %s

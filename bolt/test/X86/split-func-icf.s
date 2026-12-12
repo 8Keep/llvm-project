@@ -3,7 +3,7 @@
 ## The fragment is only reachable through a jump table, so all functions must be
 ## ignored.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: llvm-strip --strip-unneeded %t.o

@@ -6,7 +6,7 @@
 ## but with buildid prefixes on external addresses (e.g. deadbeef:addr instead
 ## of X:addr).
 
-REQUIRES: system-linux
+REQUIRES: system-linux || system-darwin
 
 RUN: yaml2obj %p/Inputs/blarge.yaml &> %t.exe
 

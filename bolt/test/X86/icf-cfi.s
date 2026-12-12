@@ -4,7 +4,7 @@
 ## entry (CIE initial instructions plus FDE instructions before the first
 ## advance) are not in the instruction stream.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
 # RUN: %clang %cflags %t.o -o %t.exe -Wl,-q

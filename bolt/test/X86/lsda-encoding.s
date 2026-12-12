@@ -3,7 +3,7 @@
 ## 2. Disabling auto-detection with --large-code-model=0
 ## 3. Forcing large code model with --large-code-model flag
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 ## Build two variants: one with .ltext section, one without.
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux \

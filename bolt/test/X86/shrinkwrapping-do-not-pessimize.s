@@ -6,7 +6,7 @@
 ## shrink wrapping is unlikely to be able to cleanly move PUSH instructions,
 ## inserting additional store instructions.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown \
 # RUN:   %s -o %t.o
