@@ -1,0 +1,9 @@
+## Entry redirection uses stub insertion for short conditional branches.
+## Check both paths of the rewritten TBZ on an arm64 Mac.
+# RUN: %clang %macho_cflags -c %S/../Inputs/align-stub.S -o %t.o
+# RUN: %macho_lld %t.o -o %t.exe
+# RUN: llvm-bolt %t.exe -o %t.bolt --data %S/../Inputs/align-stub.fdata \
+# RUN:   --align-blocks | FileCheck %s
+# RUN: %if system-darwin && host={{(aarch64|arm64)-.*}} %{ %t.bolt && %t.bolt arg %}
+# CHECK: BOLT-INFO: Inserted 1 stubs in the hot area
+# CHECK: BOLT-INFO: entry redirects: 1 direct

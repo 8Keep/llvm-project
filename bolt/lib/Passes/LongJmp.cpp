@@ -340,26 +340,37 @@ void LongJmpPass::updateStubGroups() {
   update(ColdStubGroups);
 }
 
-void LongJmpPass::tentativeBBLayout(const BinaryFunction &Func) {
+// The assembler aligns a block before emitting its label. Use the same
+// padding for the size of a fragment and the addresses of its branches.
+// A section's base is aligned to every block in it, so section-relative
+// offsets suffice when sizing the section.
+static uint64_t layoutBlocks(
+    const BinaryFunction &Func, const FunctionFragment &FF, uint64_t Offset,
+    DenseMap<const BinaryBasicBlock *, uint64_t> *Addresses = nullptr) {
   const BinaryContext &BC = Func.getBinaryContext();
-  uint64_t HotDot = HotAddresses[&Func];
-  uint64_t ColdDot = ColdAddresses[&Func];
-  // See BinaryEmitter::emitFunctionBody() for what precedes the code of a
-  // fragment.
-  for (const FunctionFragment &FF : Func.getLayout().getSplitFragments())
-    if (Func.hasLandingPadPadding(FF))
-      ColdDot += BC.MIB->getTrapFillValue().size();
-  bool Cold = false;
-  for (const BinaryBasicBlock *BB : Func.getLayout().blocks()) {
-    if (Cold || BB->isCold()) {
-      Cold = true;
-      BBAddresses[BB] = ColdDot;
-      ColdDot += BC.computeCodeSize(BB->begin(), BB->end());
-    } else {
-      BBAddresses[BB] = HotDot;
-      HotDot += BC.computeCodeSize(BB->begin(), BB->end());
+  if (Func.hasLandingPadPadding(FF))
+    Offset += BC.MIB->getTrapFillValue().size();
+  for (const BinaryBasicBlock *BB : FF) {
+    if (BC.shouldEmitBlockAlignment(*BB)) {
+      const uint64_t Pad = offsetToAlignment(Offset, BB->getAlign());
+      const uint32_t Limit = BB->getAlignmentMaxBytes();
+      if (!Limit || Pad <= Limit)
+        Offset += Pad;
     }
+    if (Addresses)
+      (*Addresses)[BB] = Offset;
+    Offset += BC.computeCodeSize(BB->begin(), BB->end());
   }
+  return Offset;
+}
+
+void LongJmpPass::tentativeBBLayout(const BinaryFunction &Func) {
+  const FunctionLayout &Layout = Func.getLayout();
+  layoutBlocks(Func, Layout.getMainFragment(), HotAddresses[&Func],
+               &BBAddresses);
+  uint64_t ColdDot = ColdAddresses[&Func];
+  for (const FunctionFragment &FF : Layout.getSplitFragments())
+    ColdDot = layoutBlocks(Func, FF, ColdDot, &BBAddresses);
 }
 
 void LongJmpPass::tentativeLayoutRelocMode(
@@ -432,6 +443,16 @@ void LongJmpPass::tentativeLayoutRelocMode(
   // Lay out the fragments of each section relative to the section start.
   for (OutputSection &Section : Sections) {
     Section.Alignment = getSectionAlignment(Section);
+    // Aligner records the maximum function and island alignment before
+    // it assigns the block alignments. A block can require more.
+    if (BC.AlignBlocks || BC.PreserveBlocksAlignment) {
+      for (const OutputFragment &Fragment : Section.Fragments)
+        for (const BinaryBasicBlock *BB : Fragment.BF->getLayout().blocks())
+          if (BB->isSplit() == Fragment.IsCold &&
+              BC.shouldEmitBlockAlignment(*BB))
+            Section.Alignment =
+                std::max<uint64_t>(Section.Alignment, BB->getAlignment());
+    }
     uint64_t Offset = 0;
     for (OutputFragment &Fragment : Section.Fragments) {
       BinaryFunction &Func = *Fragment.BF;
@@ -442,17 +463,19 @@ void LongJmpPass::tentativeLayoutRelocMode(
                                   : Func.getMaxAlignmentBytes()))
         Offset += Pad;
       Fragment.Offset = Offset;
-      if (Fragment.IsCold)
-        Offset += Func.estimateColdSize();
-      else
-        Offset += Func.isSplit() ? Func.estimateHotSize() : Func.estimateSize();
+      const FunctionLayout &Layout = Func.getLayout();
+      if (Fragment.IsCold) {
+        for (const FunctionFragment &FF : Layout.getSplitFragments())
+          Offset = layoutBlocks(Func, FF, Offset);
+      } else {
+        Offset = layoutBlocks(Func, Layout.getMainFragment(), Offset);
+      }
 
       if (uint64_t IslandSize = Func.estimateConstantIslandSize()) {
         Offset = alignTo(Offset, Func.getConstantIslandAlignment());
         Offset += IslandSize;
       }
       if (Func.hasLiteralCopies()) {
-        const FunctionLayout &Layout = Func.getLayout();
         if (!Fragment.IsCold)
           Offset = Func.layoutLiteralCopies(Layout.getMainFragment(), Offset);
         else

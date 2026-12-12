@@ -1,0 +1,9 @@
+## Block alignment pushes the target of TBZ out of range. The legacy
+## relaxation pass has to insert a stub before emission.
+# RUN: %clang %cflags %S/../../Inputs/align-stub.S -Wl,-q,-e,_main -o %t.exe
+# RUN: llvm-bolt %t.exe -o %t.before --data %S/../../Inputs/align-stub.fdata \
+# RUN:   | FileCheck %s --check-prefix=PLAIN
+# RUN: llvm-bolt %t.exe -o %t.after --data %S/../../Inputs/align-stub.fdata \
+# RUN:   --align-blocks | FileCheck %s --check-prefix=ALIGNED
+# PLAIN: BOLT-INFO: Inserted 0 stubs in the hot area
+# ALIGNED: BOLT-INFO: Inserted 1 stubs in the hot area
