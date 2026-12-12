@@ -1,6 +1,6 @@
 ## Check that merge-fdata correctly handles merging two fdata files with both boltedcollection and no_lbr tags.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: split-file %s %t
 # RUN: merge-fdata %t/a.fdata %t/b.fdata -o %t/merged.fdata

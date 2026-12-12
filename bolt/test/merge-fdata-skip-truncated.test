@@ -1,6 +1,6 @@
 ## Check that merge-fdata skips truncated lines with a warning
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: split-file %s %t
 # RUN: merge-fdata %t/a.fdata %t/b.fdata -o %t/merged.fdata 2>&1 | \

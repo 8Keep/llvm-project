@@ -1,7 +1,7 @@
 ## Test that merge-fdata correctly handles YAML header with an uninitialized
 ## fields. a.yaml does not have hash-func set and it used to crash merge-fdata.
 
-# REQUIRES: system-linux
+# REQUIRES: system-linux || system-darwin
 
 # RUN: split-file %s %t
 # RUN: not merge-fdata %t/a.yaml %t/b.yaml 2>&1 | FileCheck %s
